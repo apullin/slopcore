@@ -17,7 +17,8 @@ module sha512_block (
     output logic         done
 );
   logic [63:0] h [8];
-  logic [63:0] w [80];
+  logic [63:0] w [16];
+  logic [63:0] kw_q;
   logic [63:0] a, b, c, d, e, f, g, hh;
   logic [6:0]  round;
 
@@ -132,16 +133,14 @@ module sha512_block (
     endcase
   endfunction
 
-  logic [63:0] w_exp, w_cur, t1, t2;
-  assign w_exp = ssig1(w[round - 7'd2]) + w[round - 7'd7] +
-                 ssig0(w[round - 7'd15]) + w[round - 7'd16];
-  assign w_cur = (round < 7'd16) ? w[round] : w_exp;
-  assign t1 = hh + bsig1(e) + ch(e, f, g) + kconst(round) + w_cur;
+  logic [63:0] w_exp, t1, t2;
+  assign w_exp = ssig1(w[14]) + w[9] + ssig0(w[1]) + w[0];
+  assign t1 = hh + bsig1(e) + ch(e, f, g) + kw_q;
   assign t2 = bsig0(a) + maj(a, b, c);
 
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
-      busy <= 1'b0; done <= 1'b0; digest_out <= '0; round <= '0;
+      busy <= 1'b0; done <= 1'b0; digest_out <= '0; round <= '0; kw_q <= '0;
     end else if (start && !busy) begin
       busy <= 1'b1; done <= 1'b0; round <= '0;
       if (!cont) begin
@@ -168,21 +167,24 @@ module sha512_block (
       for (int i = 0; i < 16; i++) begin
         w[i] <= block_in[1023 - 64 * i -: 64];
       end
+      kw_q <= 64'h428a2f98d728ae22 + block_in[1023:960];
     end else if (busy) begin
-      if (round >= 7'd16) w[round] <= w_exp;
-      hh <= g; g <= f; f <= e; e <= d + t1;
-      d <= c; c <= b; b <= a; a <= t1 + t2;
-      if (round == 7'd79) begin
+      if (round < 7'd80) begin
+        for (int i = 0; i < 15; i++) w[i] <= w[i + 1];
+        w[15] <= w_exp;
+        kw_q <= kconst(round + 7'd1) + w[1];
+        hh <= g; g <= f; f <= e; e <= d + t1;
+        d <= c; c <= b; b <= a; a <= t1 + t2;
+        round <= round + 7'd1;
+      end else begin
         busy <= 1'b0; done <= 1'b1;
-        digest_out <= {h[0] + (t1 + t2), h[1] + a, h[2] + b,
-                       h[3] + c, h[4] + (d + t1), h[5] + e,
-                       h[6] + f, h[7] + g};
-        h[0] <= h[0] + (t1 + t2); h[1] <= h[1] + a;
-        h[2] <= h[2] + b;         h[3] <= h[3] + c;
-        h[4] <= h[4] + (d + t1);  h[5] <= h[5] + e;
-        h[6] <= h[6] + f;         h[7] <= h[7] + g;
+        digest_out <= {h[0] + a, h[1] + b, h[2] + c, h[3] + d,
+                       h[4] + e, h[5] + f, h[6] + g, h[7] + hh};
+        h[0] <= h[0] + a; h[1] <= h[1] + b;
+        h[2] <= h[2] + c; h[3] <= h[3] + d;
+        h[4] <= h[4] + e; h[5] <= h[5] + f;
+        h[6] <= h[6] + g; h[7] <= h[7] + hh;
       end
-      round <= round + 7'd1;
     end else begin
       done <= 1'b0;
     end

@@ -12,7 +12,8 @@ module sha256_block (
     output logic        done
 );
   logic [31:0] h [8];
-  logic [31:0] w [64];
+  logic [31:0] w [16];
+  logic [31:0] kw_q;
   logic [31:0] a, b, c, d, e, f, g, hh;
   logic [6:0]  round;
 
@@ -79,20 +80,14 @@ module sha256_block (
     endcase
   endfunction
 
-  logic [5:0]  ridx;
-  logic [31:0] w_exp, w_cur, t1, t2;
-  assign ridx = round[5:0];
-  assign w_exp = ssig1(w[(ridx - 6'd2) & 6'd63]) +
-                 w[(ridx - 6'd7) & 6'd63] +
-                 ssig0(w[(ridx - 6'd15) & 6'd63]) +
-                 w[(ridx - 6'd16) & 6'd63];
-  assign w_cur = (round < 7'd16) ? w[ridx] : w_exp;
-  assign t1 = hh + bsig1(e) + ch(e, f, g) + kconst(ridx) + w_cur;
+  logic [31:0] w_exp, t1, t2;
+  assign w_exp = ssig1(w[14]) + w[9] + ssig0(w[1]) + w[0];
+  assign t1 = hh + bsig1(e) + ch(e, f, g) + kw_q;
   assign t2 = bsig0(a) + maj(a, b, c);
 
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
-      busy <= 1'b0; done <= 1'b0; digest_out <= '0; round <= '0;
+      busy <= 1'b0; done <= 1'b0; digest_out <= '0; round <= '0; kw_q <= '0;
     end else if (start && !busy) begin
       busy <= 1'b1; done <= 1'b0; round <= '0;
       h[0] <= 32'h6a09e667; h[1] <= 32'hbb67ae85;
@@ -105,19 +100,20 @@ module sha256_block (
       for (int i = 0; i < 16; i++) begin
         w[i] <= block_in[511 - 32 * i -: 32];
       end
+      kw_q <= 32'h428a2f98 + block_in[511:480];
     end else if (busy) begin
-      if (round >= 7'd16) begin
-        w[ridx] <= w_exp;  // store for use by later rounds
-      end
-      hh <= g; g <= f; f <= e; e <= d + t1;
-      d <= c; c <= b; b <= a; a <= t1 + t2;
-      if (round == 7'd63) begin
+      if (round < 7'd64) begin
+        for (int i = 0; i < 15; i++) w[i] <= w[i + 1];
+        w[15] <= w_exp;
+        kw_q <= kconst(round[5:0] + 6'd1) + w[1];
+        hh <= g; g <= f; f <= e; e <= d + t1;
+        d <= c; c <= b; b <= a; a <= t1 + t2;
+        round <= round + 7'd1;
+      end else begin
         busy <= 1'b0; done <= 1'b1;
-        digest_out <= {h[0] + (t1 + t2), h[1] + a, h[2] + b,
-                       h[3] + c, h[4] + (d + t1), h[5] + e,
-                       h[6] + f, h[7] + g};
+        digest_out <= {h[0] + a, h[1] + b, h[2] + c, h[3] + d,
+                       h[4] + e, h[5] + f, h[6] + g, h[7] + hh};
       end
-      round <= round + 7'd1;
     end else begin
       done <= 1'b0;
     end

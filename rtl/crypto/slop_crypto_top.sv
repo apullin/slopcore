@@ -38,7 +38,7 @@ module slop_crypto_top (
   logic [1:0]   modsel;
   logic         sha_start, fld_start, done_sticky;
 
-  logic [255:0] modulus;
+  logic [255:0] modulus_q;
   logic [255:0] sha_digest, fld_result;
   logic         sha_busy, sha_done, fld_busy, fld_done;
   logic         any_busy;
@@ -54,8 +54,6 @@ module slop_crypto_top (
   logic [5:0] hs_optr;
   logic [31:0] hs_out_word;
   logic       hs_wr_blocked;
-  assign modulus = (modsel == 2'd0) ? SECP_P :
-                   (modsel == 2'd1) ? C25519_P : mod_regs;
   assign any_busy = sha_busy | fld_busy;
 
   // Registers are little-endian (DIN0 first); SHA-256 wants the first
@@ -74,7 +72,7 @@ module slop_crypto_top (
   ec_field u_fld (
       .clk(clk), .rst_n(rst_n), .start(fld_start),
       .op(ctrl[7:6]), .a(din[255:0]), .b(din[511:256]),
-      .mod(modulus), .result(fld_result),
+      .mod(modulus_q), .result(fld_result),
       .busy(fld_busy), .done(fld_done));
 
   slop_hash_stream u_hash (
@@ -108,6 +106,7 @@ module slop_crypto_top (
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
       din <= '0; mod_regs <= '0; ctrl <= '0; modsel <= '0;
+      modulus_q <= SECP_P;
       dout <= '0; hs_optr <= '0;
       sha_start <= 1'b0; fld_start <= 1'b0; done_sticky <= 1'b0;
       s_axi_bvalid <= 1'b0; s_axi_bresp <= '0;
@@ -135,7 +134,11 @@ module slop_crypto_top (
               end
             end
           end
-          8'h68: modsel <= s_axi_wdata[1:0];
+          8'h68: begin
+            modsel <= s_axi_wdata[1:0];
+            modulus_q <= (s_axi_wdata[1:0] == 2'd0) ? SECP_P :
+                         (s_axi_wdata[1:0] == 2'd1) ? C25519_P : mod_regs;
+          end
           A_HCTRL: if (s_axi_wdata[1:0] != 2'b00) hs_optr <= '0;
           A_HOPTR: hs_optr <= s_axi_wdata[5:0];
           default: begin
@@ -146,6 +149,10 @@ module slop_crypto_top (
                          s_axi_awaddr < 8'h8c) begin
               mod_regs[32 * ((s_axi_awaddr - 8'h6c) >> 2) +: 32] <=
                   s_axi_wdata;
+              if (modsel >= 2'd2) begin
+                modulus_q[32 * ((s_axi_awaddr - 8'h6c) >> 2) +: 32] <=
+                    s_axi_wdata;
+              end
             end
           end
         endcase
