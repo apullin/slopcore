@@ -309,7 +309,8 @@ int main(int argc, char** argv) {
       }
     }
     dut->final();
-    if (cov_path != nullptr) context.coveragep()->write(cov_path);
+    if (cov_path != nullptr && std::strncmp(cov_path, "nocov", 5) != 0)
+      context.coveragep()->write(cov_path);
     return rc;
   };
 

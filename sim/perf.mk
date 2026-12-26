@@ -38,7 +38,7 @@
 CONFIG   ?= default
 MEM      ?= soc axi
 BENCHES  ?=
-JOBS     ?= 4
+JOBS     ?= $(CORE_JOBS)
 REPEAT   ?= 1
 ITER     ?=
 VARIANTS ?=

@@ -78,8 +78,9 @@ lint: ## Verilator lint on all synthesizable RTL
 	verilator --lint-only -Wall -Wno-DECLFILENAME --top-module slop_axi_memeng -GAXI_DATA_W=64 rtl/fpga/slop_axi_memeng.sv
 	verilator --lint-only -Wall -Wno-DECLFILENAME --top-module slop_axi_decerr rtl/fpga/slop_axi_decerr.sv
 
+SIM_JOBS ?= $(shell n=$$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4); echo $$(( n > 12 ? 12 : n )))
 core-test: ## In-house core C++ Verilator TBs + directed asm + coverage (issue #18)
-	$(MAKE) -C sim
+	$(MAKE) -C sim -j $(SIM_JOBS)
 
 riscv-tests: ## Stage gate: upstream riscv-tests rv64ui/um on the in-house core (#18)
 	$(MAKE) -C sim riscv-tests

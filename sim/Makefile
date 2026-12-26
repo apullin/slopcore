@@ -95,8 +95,9 @@ TESTS    := rv64i_directed rv64m_directed md_directed md_irq_directed md_kill_di
         crypto sha256 sha512 keccak ecfield cryptotop hashstream sochash core-mdcomb srammacro directed-bins \
         axibridge fpgatop-quick fpgatop-f2-quick fpgatop fpgatop-rvtests fpgatop-hello \
         fpgaocl-quick fpgaocl examples examples-bins fpgatop-examples fpgatop-f2-examples
-all: alu muldiv muldiv_mc decoder regfile csr plic mmu fpu fpu-ds1 bext rvc vec vec-xinit icache dcache core core-ds1 core-mdcomb core-xinit srammacro axibridge fpgatop-quick fpgatop-f2-quick fpgatop-f2-examples fpgaocl-quick \
-     examples fpgatop-example-hello fpgatop-example-timer_irq coverage
+ALL_TESTS := alu muldiv muldiv_mc decoder regfile csr plic mmu fpu fpu-ds1 bext rvc vec vec-xinit icache dcache core core-ds1 core-mdcomb core-xinit srammacro axibridge fpgatop-quick fpgatop-f2-quick fpgatop-f2-examples fpgaocl-quick \
+             examples fpgatop-example-hello fpgatop-example-timer_irq
+all: $(ALL_TESTS) coverage
 
 ## ---- Stage gate: upstream riscv-tests (not part of `all`) -------------
 # Caches on, seeded random bus latency/gaps/backpressure.
@@ -642,15 +643,15 @@ FPGA_FW := $(addprefix $(SOCFW)/,fpga_smoke_test.bin hash_soc_test.bin \
 # fpgatop-rvtests / fpgatop-hello are separate. `all` (core-test) runs
 # the SDK examples on soc_rtl_tb (~35 s) and hello + timer_irq through
 # the FPGA top (a few seconds).
-fpgatop-quick: $(BUILD)/fpga_top_tb $(BUILD)/fpga_top_tb_w512 $(FPGA_FW)
-	cd $(BUILD) && for tb in fpga_top_tb fpga_top_tb_w512; do \
-	  ./$$tb 50000000 $(FPGA_AXI_ARGS) --reset-mid 3000000 --rerun 1 \
-	    --load 0x80000000=$(SOCFW)/fpga_smoke_test.bin \
-	    --uart-in $(abspath $(ROOT)/sw/fpga-tests/fpga_smoke_uart_in.txt) \
-	    --exit-string "FPGA SMOKE PASS" || exit 1; \
-	done
+fpgatop-quick-smoke-%: $(BUILD)/% $(FPGA_FW)
+	cd $(BUILD) && ./$* 50000000 $(FPGA_AXI_ARGS) --reset-mid 3000000 --rerun 1 \
+	  --load 0x80000000=$(SOCFW)/fpga_smoke_test.bin \
+	  --uart-in $(abspath $(ROOT)/sw/fpga-tests/fpga_smoke_uart_in.txt) \
+	  --exit-string "FPGA SMOKE PASS"
+fpgatop-quick-hash: $(BUILD)/fpga_top_tb $(FPGA_FW)
 	cd $(BUILD) && ./fpga_top_tb 50000000 $(FPGA_AXI_ARGS) --engine-test \
 	  --load 0x80000000=$(SOCFW)/hash_soc_test.bin --exit-string "SOC HASH PASS"
+fpgatop-quick: fpgatop-quick-smoke-fpga_top_tb fpgatop-quick-smoke-fpga_top_tb_w512 fpgatop-quick-hash
 
 # The F2 map (fpgatop-f2-quick is in `all`): memory engine across 4 GiB
 # and the DDR4/HBM boundary; f2_platform_test with the TX FIFO drained
@@ -660,25 +661,32 @@ fpgatop-quick: $(BUILD)/fpga_top_tb $(BUILD)/fpga_top_tb_w512 $(FPGA_FW)
 # stride (mailbox) over all of DDR4 and HBM.
 F2_RTC_NS := 1761091200000000000
 F2_MAILBOX := 0x80080000
-fpgatop-f2-quick: $(BUILD)/fpga_top_tb_f2 $(SOCFW)/f2_platform_test.bin $(SOCFW)/hash_soc_test.bin \
-		$(SOCFW)/f2_memtest.bin
+$(SOCFW)/f2_pmem_marker.bin: | $(BUILD)
+	@mkdir -p $(SOCFW)
+	printf 'PMEMDISK' > $@
+fpgatop-f2-quick-1: $(BUILD)/fpga_top_tb_f2 $(SOCFW)/f2_platform_test.bin
 	cd $(BUILD) && ./fpga_top_tb_f2 20000000 $(FPGA_AXI_ARGS) --engine-test --rtc-ns $(F2_RTC_NS) \
 	  --uart-pop 3 --check-bursts 64 --finisher \
 	  --load 0x80000000=$(SOCFW)/f2_platform_test.bin --fail-string "F2 PLATFORM FAIL"
+fpgatop-f2-quick-2: $(BUILD)/fpga_top_tb_f2 $(SOCFW)/f2_platform_test.bin
 	cd $(BUILD) && ./fpga_top_tb_f2 20000000 $(FPGA_AXI_ARGS) --rtc-ns $(F2_RTC_NS) --finisher \
 	  --poke $(F2_MAILBOX)=0x1 --expect-err 0x1480000000 \
 	  --load 0x80000000=$(SOCFW)/f2_platform_test.bin --fail-string "F2 PLATFORM FAIL"
+fpgatop-f2-quick-3: $(BUILD)/fpga_top_tb_f2 $(SOCFW)/f2_platform_test.bin
 	cd $(BUILD) && ./fpga_top_tb_f2 20000000 $(FPGA_AXI_ARGS) --rtc-ns $(F2_RTC_NS) --finisher \
 	  --poke $(F2_MAILBOX)=0x100 --expect-fin 0x2a3333 \
 	  --load 0x80000000=$(SOCFW)/f2_platform_test.bin --fail-string "F2 PLATFORM FAIL"
-	printf 'PMEMDISK' > $(SOCFW)/f2_pmem_marker.bin
+fpgatop-f2-quick-4: $(BUILD)/fpga_top_tb_f2 $(SOCFW)/f2_platform_test.bin $(SOCFW)/f2_pmem_marker.bin
 	cd $(BUILD) && ./fpga_top_tb_f2 40000000 $(FPGA_AXI_ARGS) --rtc-ns $(F2_RTC_NS) --finisher \
 	  --poke $(F2_MAILBOX)=0x202 --load 0xC80000000=$(SOCFW)/f2_pmem_marker.bin \
 	  --load 0x80000000=$(SOCFW)/f2_platform_test.bin --fail-string "F2 PLATFORM FAIL"
+fpgatop-f2-quick-5: $(BUILD)/fpga_top_tb_f2 $(SOCFW)/hash_soc_test.bin
 	cd $(BUILD) && ./fpga_top_tb_f2 50000000 $(FPGA_AXI_ARGS) \
 	  --load 0x80000000=$(SOCFW)/hash_soc_test.bin --exit-string "SOC HASH PASS"
+fpgatop-f2-quick-6: $(BUILD)/fpga_top_tb_f2 $(SOCFW)/f2_memtest.bin
 	cd $(BUILD) && ./fpga_top_tb_f2 200000000 $(FPGA_AXI_ARGS) --finisher --poke $(F2_MAILBOX)=0x0618 \
 	  --load 0x80000000=$(SOCFW)/f2_memtest.bin --fail-string "F2 MEMTEST FAIL"
+fpgatop-f2-quick: fpgatop-f2-quick-1 fpgatop-f2-quick-2 fpgatop-f2-quick-3 fpgatop-f2-quick-4 fpgatop-f2-quick-5 fpgatop-f2-quick-6
 # SDK examples through the FPGA top (64-bit AXI, DDR-like latency):
 # the same binaries and pass/fail strings as `examples`.
 FPGATOP_EXAMPLES ?= $(EXAMPLES)
@@ -840,7 +848,7 @@ $(BUILD)/core_tb_xinit: $(ROOT)/tb/cpp/core_tb.cpp $(ROOT)/tb/cpp/mbus_model.h $
 
 core-xinit: $(BUILD)/core_tb_xinit $(addprefix $(BUILD)/,$(addsuffix .bin,$(TESTS)))
 	for s in 1 3; do \
-	  JOBS=$(CORE_JOBS) CORE_TB=./core_tb_xinit bash $(ROOT)/sim/run_directed_par.sh xinit$$s $(CORE_RAND_ARGS) \
+	  JOBS=$(CORE_JOBS) CORE_TB=./core_tb_xinit COV_PREFIX=nocov bash $(ROOT)/sim/run_directed_par.sh xinit$$s $(CORE_RAND_ARGS) \
 	    +verilator+rand+reset+2 +verilator+seed+$$s || exit 1; \
 	done
 
@@ -925,28 +933,27 @@ $(BUILD)/%cache_tb_fpga: $(ROOT)/tb/cpp/%cache_tb.cpp $(ROOT)/tb/cpp/mbus_model.
 	  -o $(abspath $@) $(CACHE_RTL) \
 	  $(abspath $(ROOT)/tb/cpp/$*cache_tb.cpp)
 
-srammacro: $(addprefix $(BUILD)/vec_tb_,$(SRAM_MACROS)) $(addprefix $(BUILD)/core_tb_,$(SRAM_MACROS)) \
-           $(addprefix $(BUILD)/soc_rtl_tb_,$(SRAM_MACROS)) \
-           $(BUILD)/dcache_tb_oreg $(BUILD)/icache_tb_oreg \
-           $(BUILD)/dcache_tb_fpga $(BUILD)/icache_tb_fpga \
-           $(addprefix $(BUILD)/,$(addsuffix .bin,$(TESTS))) $(SOCFW)/crypto_soc_test.bin
+srammacro-cache: $(BUILD)/dcache_tb_oreg $(BUILD)/icache_tb_oreg $(BUILD)/dcache_tb_fpga $(BUILD)/icache_tb_fpga
 	cd $(BUILD) && for c in dcache icache; do \
-	  COV_FILE=nocov_$${c}_oreg.dat ./$${c}_tb_oreg > srammacro.log 2>&1 || { cat srammacro.log; exit 1; }; \
-	  tail -1 srammacro.log | sed "s/$$/ [SRAM_OREG]/"; \
-	  COV_FILE=nocov_$${c}_fpga.dat ./$${c}_tb_fpga > srammacro.log 2>&1 || { cat srammacro.log; exit 1; }; \
-	  tail -1 srammacro.log | sed "s/$$/ [FPGA_TIMING]/"; \
-	done; \
-	for m in $(SRAM_MACROS); do \
-	  ./vec_tb_$$m > srammacro.log 2>&1 || { cat srammacro.log; exit 1; }; \
-	  tail -1 srammacro.log | sed "s/$$/ [SRAM macro $$m]/"; \
-	  JOBS=$(CORE_JOBS) CORE_TB=./core_tb_$$m COV_PREFIX=nocov bash $(abspath $(ROOT))/sim/run_directed_par.sh $$m $(CORE_RAND_ARGS) \
-	    > srammacro_core_$$m.log 2>&1 || { tail -40 srammacro_core_$$m.log; exit 1; }; \
-	  echo "CORE TB PASS: $$(grep -c 'CORE TB PASS' srammacro_core_$$m.log) directed runs, 0 FAIL [SRAM macro $$m]"; \
-	  ./soc_rtl_tb_$$m 400000000 $(CORE_RAND_ARGS) \
-	    --load 0x80000000=$(abspath $(SOCFW))/crypto_soc_test.bin \
-	    --exit-string "SOC CRYPTO PASS" > srammacro.log 2>&1 || { tail -20 srammacro.log; exit 1; }; \
-	  tail -1 srammacro.log | sed "s/$$/ [SRAM macro $$m]/"; \
+	  COV_FILE=nocov_$${c}_oreg.dat ./$${c}_tb_oreg > srammacro_$${c}_oreg.log 2>&1 || { cat srammacro_$${c}_oreg.log; exit 1; }; \
+	  tail -1 srammacro_$${c}_oreg.log | sed "s/$$/ [SRAM_OREG]/"; \
+	  COV_FILE=nocov_$${c}_fpga.dat ./$${c}_tb_fpga > srammacro_$${c}_fpga.log 2>&1 || { cat srammacro_$${c}_fpga.log; exit 1; }; \
+	  tail -1 srammacro_$${c}_fpga.log | sed "s/$$/ [FPGA_TIMING]/"; \
 	done
+$(addprefix srammacro-vec-,$(SRAM_MACROS)): srammacro-vec-%: $(BUILD)/vec_tb_%
+	cd $(BUILD) && ./vec_tb_$* > srammacro_vec_$*.log 2>&1 || { cat srammacro_vec_$*.log; exit 1; }
+	@tail -1 $(BUILD)/srammacro_vec_$*.log | sed "s/$$/ [SRAM macro $*]/"
+$(addprefix srammacro-core-,$(SRAM_MACROS)): srammacro-core-%: $(BUILD)/core_tb_% $(addprefix $(BUILD)/,$(addsuffix .bin,$(TESTS)))
+	cd $(BUILD) && JOBS=$(CORE_JOBS) CORE_TB=./core_tb_$* COV_PREFIX=nocov bash $(abspath $(ROOT))/sim/run_directed_par.sh $* $(CORE_RAND_ARGS) \
+	  > srammacro_core_$*.log 2>&1 || { tail -40 $(BUILD)/srammacro_core_$*.log; exit 1; }
+	@echo "CORE TB PASS: $$(grep -c 'CORE TB PASS' $(BUILD)/srammacro_core_$*.log) directed runs, 0 FAIL [SRAM macro $*]"
+$(addprefix srammacro-soc-,$(SRAM_MACROS)): srammacro-soc-%: $(BUILD)/soc_rtl_tb_% $(SOCFW)/crypto_soc_test.bin
+	cd $(BUILD) && ./soc_rtl_tb_$* 400000000 $(CORE_RAND_ARGS) \
+	  --load 0x80000000=$(abspath $(SOCFW))/crypto_soc_test.bin \
+	  --exit-string "SOC CRYPTO PASS" > srammacro_soc_$*.log 2>&1 || { tail -20 $(BUILD)/srammacro_soc_$*.log; exit 1; }
+	@tail -1 $(BUILD)/srammacro_soc_$*.log | sed "s/$$/ [SRAM macro $*]/"
+srammacro: srammacro-cache $(addprefix srammacro-vec-,$(SRAM_MACROS)) \
+           $(addprefix srammacro-core-,$(SRAM_MACROS)) $(addprefix srammacro-soc-,$(SRAM_MACROS))
 
 ## ---- FPU_DS_BITS=1 core build: FP directed suites ---------------------
 $(BUILD)/core_tb_ds1: $(ROOT)/tb/cpp/core_tb.cpp $(ROOT)/tb/cpp/mbus_model.h $(CPU_RTL) $(CPU_INC) | $(BUILD) $(OBJ)
@@ -971,6 +978,10 @@ core-ds1: $(BUILD)/core_tb_ds1 $(BUILD)/fp_directed.bin $(BUILD)/fp_stall_direct
 # relative to sim/, where verilator was invoked.
 # Every cov_*.dat written by this build's runs (globbed at recipe
 # time; the merged output is excluded so it never feeds back).
+# When invoked via `all` under -j, wait for all cov_*.dat producers first.
+ifneq ($(filter all,$(MAKECMDGOALS))$(if $(MAKECMDGOALS),,all),)
+coverage: $(ALL_TESTS)
+endif
 coverage:
 	@rm -f $(BUILD)/cov_merged.dat
 	@verilator_coverage --write $(BUILD)/cov_merged.dat $$(ls $(BUILD)/cov_*.dat | grep -v cov_merged)

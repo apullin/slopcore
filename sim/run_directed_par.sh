@@ -21,7 +21,11 @@ cat > "$D/one" <<'EOF'
 #!/bin/bash
 # one N COV_FILE ARGS...
 log=$D/$1.log
-export COV_FILE=$2
+if [ "${COV_PREFIX:-cov}" = "nocov" ]; then
+  unset COV_FILE
+else
+  export COV_FILE=$2
+fi
 shift 2
 if "$TB" "$@" > "$log" 2>&1 && grep -q 'CORE TB PASS' "$log"; then
   echo "PASS $1" >> "$D/results"
@@ -32,8 +36,17 @@ fi
 EOF
 chmod +x "$D/record" "$D/one"
 CORE_TB=$D/record bash "$HERE/run_directed.sh" "$@" > "$D/list.log"
-export D TB TAG
+export D TB TAG COV_PREFIX=${COV_PREFIX:-cov}
 awk '{ print NR, $0 }' "$D/jobs" | xargs -P "$JOBS" -L 1 "$D/one"
+if [ "${COV_PREFIX}" != "nocov" ] && command -v verilator_coverage >/dev/null 2>&1; then
+  shopt -s nullglob
+  dats=( "${COV_PREFIX}"_*_"${TAG}".dat )
+  if [ "${#dats[@]}" -gt 0 ]; then
+    verilator_coverage --write "${COV_PREFIX}_directed_${TAG}.dat" "${dats[@]}"
+    rm -f "${dats[@]}"
+  fi
+  shopt -u nullglob
+fi
 total=$(wc -l < "$D/jobs")
 awk -v t="$TAG" '$1 == "PASS" { n[$2]++ } END { for (p in n) printf "CORE TB PASS %s [%s] (%d runs)\n", p, t, n[p] }' "$D/results" | sort
 pass=$(grep -c '^PASS' "$D/results" || true)
