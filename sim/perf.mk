@@ -67,10 +67,12 @@ $(BUILD)/fpga_top_tb_%: $(ROOT)/tb/cpp/fpga_top_tb.cpp $(AXI_TB_H) $(FPGA_RTL) $
 	  -CFLAGS -I$(abspath $(ROOT)/tb/cpp) \
 	  -o $(abspath $@) $(FPGA_RTL) $(abspath $(ROOT)/tb/cpp/fpga_top_tb.cpp)
 
+PERF_OUT_ABS := $(if $(filter /%,$(PERF_OUT)),$(PERF_OUT),$(abspath $(ROOT)/$(PERF_OUT)))
+
 .PHONY: perf
 perf: $(PERF_TB_FILES)
 	python3 $(abspath $(ROOT))/scripts/perf_run.py --root $(abspath $(ROOT)) \
-	  --out $(PERF_OUT) --benches "$(BENCHES)" --jobs $(JOBS) --repeat $(REPEAT) \
+	  --out $(PERF_OUT_ABS) --benches "$(BENCHES)" --jobs $(JOBS) --repeat $(REPEAT) \
 	  $(if $(ITER),--iterations $(ITER)) --riscv-prefix $(RISCV_PREFIX) \
 	  $(if $(strip $(VARIANTS)),--variants "$(VARIANTS)") \
 	  $(if $(MAX_CYCLES),--max-cycles $(MAX_CYCLES)) \

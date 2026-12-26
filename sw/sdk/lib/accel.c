@@ -11,23 +11,60 @@ static void wait_done(void) {
 }
 
 void slop_sha256_block(const uint32_t block[16], uint32_t h[8]) {
-  for (int i = 0; i < 16; i++) SLOP_REG32(SLOP_DIN(i)) = block[i];
+  volatile uint32_t *din = &SLOP_REG32(SLOP_DIN(0));
+  din[0] = block[0];   din[1] = block[1];   din[2] = block[2];   din[3] = block[3];
+  din[4] = block[4];   din[5] = block[5];   din[6] = block[6];   din[7] = block[7];
+  din[8] = block[8];   din[9] = block[9];   din[10] = block[10]; din[11] = block[11];
+  din[12] = block[12]; din[13] = block[13]; din[14] = block[14]; din[15] = block[15];
   SLOP_REG32(SLOP_CTRL) = 1u | (SLOP_ENG_SHA256 << 4);
   wait_done();
   /* DOUT0 is the low word of the digest read as a 256-bit number,
    * i.e. H7; DOUT7 is H0. */
-  for (int i = 0; i < 8; i++) h[7 - i] = SLOP_REG32(SLOP_DOUT(i));
+  volatile uint32_t *dout = &SLOP_REG32(SLOP_DOUT(0));
+  h[7] = dout[0]; h[6] = dout[1]; h[5] = dout[2]; h[4] = dout[3];
+  h[3] = dout[4]; h[2] = dout[5]; h[1] = dout[6]; h[0] = dout[7];
 }
 
+__attribute__((optimize("no-tree-vectorize")))
 int slop_sha256(const void *msg, size_t len, uint8_t digest[32]) {
   const uint8_t *m = (const uint8_t *)msg;
   if (len > SLOP_SHA256_MAX_LEN) return -1;
-  uint32_t block[16] = {0}, h[8];
-  for (size_t i = 0; i < len; i++) block[i >> 2] |= (uint32_t)m[i] << (24 - 8 * (i & 3));
-  block[len >> 2] |= 0x80u << (24 - 8 * (len & 3));
+  uint32_t block[16], h[8];
+  size_t nw = len >> 2;
+  if ((((uintptr_t)m) & 3) == 0) {
+    const uint32_t *mw = (const uint32_t *)m;
+    for (size_t i = 0; i < nw; i++) block[i] = __builtin_bswap32(mw[i]);
+  } else {
+    for (size_t i = 0; i < nw; i++) {
+      const uint8_t *p = m + 4 * i;
+      block[i] = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+                 ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+    }
+  }
+  uint32_t tail = 0;
+  for (size_t rem = nw << 2; rem < len; rem++) {
+    tail |= (uint32_t)m[rem] << (24 - 8 * (rem & 3));
+  }
+  tail |= 0x80u << (24 - 8 * (len & 3));
+  block[nw] = tail;
+  for (size_t i = nw + 1; i < 15; i++) block[i] = 0;
   block[15] = (uint32_t)len * 8u;
   slop_sha256_block(block, h);
-  for (int i = 0; i < 32; i++) digest[i] = (uint8_t)(h[i >> 2] >> (24 - 8 * (i & 3)));
+  if ((((uintptr_t)digest) & 3) == 0) {
+    uint32_t *dw = (uint32_t *)digest;
+    dw[0] = __builtin_bswap32(h[0]); dw[1] = __builtin_bswap32(h[1]);
+    dw[2] = __builtin_bswap32(h[2]); dw[3] = __builtin_bswap32(h[3]);
+    dw[4] = __builtin_bswap32(h[4]); dw[5] = __builtin_bswap32(h[5]);
+    dw[6] = __builtin_bswap32(h[6]); dw[7] = __builtin_bswap32(h[7]);
+  } else {
+    for (int i = 0; i < 8; i++) {
+      uint32_t w = h[i];
+      digest[4 * i + 0] = (uint8_t)(w >> 24);
+      digest[4 * i + 1] = (uint8_t)(w >> 16);
+      digest[4 * i + 2] = (uint8_t)(w >> 8);
+      digest[4 * i + 3] = (uint8_t)w;
+    }
+  }
   return 0;
 }
 
@@ -56,13 +93,29 @@ void slop_hash_update(const void *data, size_t len) {
     }
   }
   /* Whole words: HDATA stalls the store while the block buffer is
-   * full, so no status polling is needed here. */
-  if ((((uintptr_t)p) & 3) == 0) {
-    for (; len >= 4; len -= 4, p += 4) SLOP_REG32(SLOP_HDATA) = *(const uint32_t *)p;
+   * full, so no status polling is needed here. Load 64-bit doublewords
+   * when aligned to halve D$ read stalls and unroll loop overhead. */
+  volatile uint32_t *hdata = &SLOP_REG32(SLOP_HDATA);
+  if ((((uintptr_t)p) & 7) == 0) {
+    for (; len >= 32; len -= 32, p += 32) {
+      const uint64_t *q = (const uint64_t *)p;
+      uint64_t d0 = q[0], d1 = q[1], d2 = q[2], d3 = q[3];
+      *hdata = (uint32_t)d0; *hdata = (uint32_t)(d0 >> 32);
+      *hdata = (uint32_t)d1; *hdata = (uint32_t)(d1 >> 32);
+      *hdata = (uint32_t)d2; *hdata = (uint32_t)(d2 >> 32);
+      *hdata = (uint32_t)d3; *hdata = (uint32_t)(d3 >> 32);
+    }
+    for (; len >= 4; len -= 4, p += 4) *hdata = *(const uint32_t *)p;
+  } else if ((((uintptr_t)p) & 3) == 0) {
+    for (; len >= 16; len -= 16, p += 16) {
+      const uint32_t *q = (const uint32_t *)p;
+      *hdata = q[0]; *hdata = q[1]; *hdata = q[2]; *hdata = q[3];
+    }
+    for (; len >= 4; len -= 4, p += 4) *hdata = *(const uint32_t *)p;
   } else {
     for (; len >= 4; len -= 4, p += 4) {
-      SLOP_REG32(SLOP_HDATA) = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
-                                 ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+      *hdata = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+               ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
     }
   }
   while (len-- > 0) pend |= (uint32_t)*p++ << (8 * pend_n++);
@@ -87,10 +140,16 @@ int slop_hash_final(uint8_t *out, size_t outlen) {
   if (hash_mode != SLOP_HASH_SHAKE256 && outlen > per) return -1;
   hash_wait();
   size_t got = 0;
+  const int aligned_out = (((uintptr_t)out) & 3) == 0;
   for (;;) {
     for (size_t k = 0; k < per && got < outlen; k += 4) {
       uint32_t w = SLOP_REG32(SLOP_HDOUT);
-      for (int b = 0; b < 4 && got < outlen; b++) out[got++] = (uint8_t)(w >> (8 * b));
+      if (aligned_out && outlen - got >= 4) {
+        *(uint32_t *)(out + got) = w;
+        got += 4;
+      } else {
+        for (int b = 0; b < 4 && got < outlen; b++) out[got++] = (uint8_t)(w >> (8 * b));
+      }
     }
     if (got >= outlen) break;
     SLOP_REG32(SLOP_HCTRL) = SLOP_HCTRL_SQUEEZE;
@@ -106,10 +165,23 @@ int slop_hash(int mode, const void *msg, size_t len, uint8_t *out, size_t outlen
 }
 
 /* ---------------- 256-bit field unit ---------------- */
-static void write_fe(uintptr_t reg, const slop_fe_t *a) {
-  for (int i = 0; i < 8; i++) {
-    SLOP_REG32(reg + 4u * (unsigned)i) = (uint32_t)(a->v[i >> 1] >> (32 * (i & 1)));
-  }
+static inline void write_fe(uintptr_t reg, const slop_fe_t *a) {
+  volatile uint32_t *d = &SLOP_REG32(reg);
+  uint64_t v0 = a->v[0], v1 = a->v[1], v2 = a->v[2], v3 = a->v[3];
+  d[0] = (uint32_t)v0; d[1] = (uint32_t)(v0 >> 32);
+  d[2] = (uint32_t)v1; d[3] = (uint32_t)(v1 >> 32);
+  d[4] = (uint32_t)v2; d[5] = (uint32_t)(v2 >> 32);
+  d[6] = (uint32_t)v3; d[7] = (uint32_t)(v3 >> 32);
+}
+
+static inline void read_fe(slop_fe_t *r) {
+  volatile uint32_t *d = &SLOP_REG32(SLOP_DOUT(0));
+  uint32_t w0 = d[0], w1 = d[1], w2 = d[2], w3 = d[3];
+  uint32_t w4 = d[4], w5 = d[5], w6 = d[6], w7 = d[7];
+  r->v[0] = (uint64_t)w0 | ((uint64_t)w1 << 32);
+  r->v[1] = (uint64_t)w2 | ((uint64_t)w3 << 32);
+  r->v[2] = (uint64_t)w4 | ((uint64_t)w5 << 32);
+  r->v[3] = (uint64_t)w6 | ((uint64_t)w7 << 32);
 }
 
 void slop_fe_modsel(uint32_t sel) { SLOP_REG32(SLOP_MODSEL) = sel; }
@@ -120,14 +192,24 @@ void slop_fe_set_modulus(const slop_fe_t *m) {
 }
 
 static void fe_op(uint32_t op, const slop_fe_t *a, const slop_fe_t *b, slop_fe_t *r) {
-  write_fe(SLOP_DIN(0), a); /* A = DIN0..7  */
-  write_fe(SLOP_DIN(8), b); /* B = DIN8..15 */
+  if (a == b) {
+    volatile uint32_t *d = &SLOP_REG32(SLOP_DIN(0));
+    uint64_t v0 = a->v[0], v1 = a->v[1], v2 = a->v[2], v3 = a->v[3];
+    uint32_t l0 = (uint32_t)v0, h0 = (uint32_t)(v0 >> 32);
+    uint32_t l1 = (uint32_t)v1, h1 = (uint32_t)(v1 >> 32);
+    uint32_t l2 = (uint32_t)v2, h2 = (uint32_t)(v2 >> 32);
+    uint32_t l3 = (uint32_t)v3, h3 = (uint32_t)(v3 >> 32);
+    d[0] = l0; d[1] = h0; d[2] = l1; d[3] = h1;
+    d[4] = l2; d[5] = h2; d[6] = l3; d[7] = h3;
+    d[8] = l0; d[9] = h0; d[10] = l1; d[11] = h1;
+    d[12] = l2; d[13] = h2; d[14] = l3; d[15] = h3;
+  } else {
+    write_fe(SLOP_DIN(0), a);
+    write_fe(SLOP_DIN(8), b);
+  }
   SLOP_REG32(SLOP_CTRL) = 1u | (SLOP_ENG_FIELD << 4) | (op << 6);
   wait_done();
-  for (int i = 0; i < 4; i++) {
-    r->v[i] = (uint64_t)SLOP_REG32(SLOP_DOUT(2 * i)) |
-              ((uint64_t)SLOP_REG32(SLOP_DOUT(2 * i + 1)) << 32);
-  }
+  read_fe(r);
 }
 
 void slop_fe_add(const slop_fe_t *a, const slop_fe_t *b, slop_fe_t *r) {

@@ -13,7 +13,7 @@
 	model = "Slopcore RV64 SoC on AWS F2 (VU47P)";
 
 	chosen {
-		bootargs = "console=ttyS0,115200 earlycon=sbi root=/dev/pmem0 rootfstype=ext4 ro rootwait no4lvl";
+		bootargs = "console=ttyS0,115200 earlycon=sbi root=/dev/pmem0 rootfstype=ext4 ro rootwait no4lvl dhash_entries=65536 ihash_entries=32768 thash_entries=4096";
 	};
 
 	cpus {

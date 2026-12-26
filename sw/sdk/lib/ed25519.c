@@ -9,9 +9,48 @@
 #include "slop.h"
 
 typedef slop_fe_t fe;
-#define fe_add slop_fe_add
-#define fe_sub slop_fe_sub
 #define fe_mul slop_fe_mul
+
+/* Fast branchless modular add/sub mod p = 2^255 - 19 in RV64 GPRs
+ * (avoids ~3,100 x 26-register MMIO round-trips per verify). */
+static inline void fe_add(const fe *a, const fe *b, fe *r) {
+  unsigned __int128 c = (unsigned __int128)a->v[0] + b->v[0];
+  uint64_t s0 = (uint64_t)c; c >>= 64;
+  c += (unsigned __int128)a->v[1] + b->v[1];
+  uint64_t s1 = (uint64_t)c; c >>= 64;
+  c += (unsigned __int128)a->v[2] + b->v[2];
+  uint64_t s2 = (uint64_t)c; c >>= 64;
+  uint64_t s3 = a->v[3] + b->v[3] + (uint64_t)c;
+  unsigned __int128 d = (unsigned __int128)s0 + 19u;
+  uint64_t t0 = (uint64_t)d; d >>= 64;
+  d += s1; uint64_t t1 = (uint64_t)d; d >>= 64;
+  d += s2; uint64_t t2 = (uint64_t)d; d >>= 64;
+  uint64_t t3 = s3 + (uint64_t)d;
+  uint64_t m = -(t3 >> 63);
+  r->v[0] = (s0 & ~m) | (t0 & m);
+  r->v[1] = (s1 & ~m) | (t1 & m);
+  r->v[2] = (s2 & ~m) | (t2 & m);
+  r->v[3] = (s3 & ~m) | ((t3 & 0x7fffffffffffffffULL) & m);
+}
+
+static inline void fe_sub(const fe *a, const fe *b, fe *r) {
+  unsigned __int128 d = (unsigned __int128)a->v[0] - b->v[0];
+  uint64_t s0 = (uint64_t)d; uint64_t bw = (uint64_t)(d >> 127);
+  d = (unsigned __int128)a->v[1] - b->v[1] - bw;
+  uint64_t s1 = (uint64_t)d; bw = (uint64_t)(d >> 127);
+  d = (unsigned __int128)a->v[2] - b->v[2] - bw;
+  uint64_t s2 = (uint64_t)d; bw = (uint64_t)(d >> 127);
+  d = (unsigned __int128)a->v[3] - b->v[3] - bw;
+  uint64_t s3 = (uint64_t)d; bw = (uint64_t)(d >> 127);
+  uint64_t m = -bw;
+  unsigned __int128 c = (unsigned __int128)s0 + (0xffffffffffffffedULL & m);
+  r->v[0] = (uint64_t)c; c >>= 64;
+  c += (unsigned __int128)s1 + m;
+  r->v[1] = (uint64_t)c; c >>= 64;
+  c += (unsigned __int128)s2 + m;
+  r->v[2] = (uint64_t)c; c >>= 64;
+  r->v[3] = s3 + (0x7fffffffffffffffULL & m) + (uint64_t)c;
+}
 
 static const fe kD = {{0x75eb4dca135978a3ULL, 0x00700a4d4141d8abULL,
                        0x8cc740797779e898ULL, 0x52036cee2b6ffe73ULL}};
@@ -27,12 +66,67 @@ static const fe kBt = {{0x6dde8ab3a5b7dda3ULL, 0x20f09f80775152f5ULL,
                         0x66ea4e8e64abe37dULL, 0x67875f0fd78b7665ULL}};
 static const fe kP = {{0xffffffffffffffedULL, 0xffffffffffffffffULL,
                        0xffffffffffffffffULL, 0x7fffffffffffffffULL}};
-static const fe kPm2 = {{0xffffffffffffffebULL, 0xffffffffffffffffULL,
-                         0xffffffffffffffffULL, 0x7fffffffffffffffULL}};
-static const fe kPm5d8 = {{0xfffffffffffffffdULL, 0xffffffffffffffffULL,
-                           0xffffffffffffffffULL, 0x0fffffffffffffffULL}};
 static const fe kL = {{0x5812631a5cf5d3edULL, 0x14def9dea2f79cd6ULL,
                        0x0000000000000000ULL, 0x1000000000000000ULL}};
+
+static inline void fe_sqrn(fe *r, const fe *x, int n) {
+  fe_mul(x, x, r);
+  for (int i = 1; i < n; i++) fe_mul(r, r, r);
+}
+
+/* Addition chain for z^((p-5)/8) = z^(2^252 - 3): 252S + 11M (vs 506M). */
+static void fe_pow_pm5d8(const fe *z, fe *out) {
+  fe t0, t1, t2;
+  fe_sqrn(&t0, z, 1);
+  fe_sqrn(&t1, &t0, 2);
+  fe_mul(z, &t1, &t1);
+  fe_mul(&t0, &t1, &t0);
+  fe_sqrn(&t0, &t0, 1);
+  fe_mul(&t1, &t0, &t0);
+  fe_sqrn(&t1, &t0, 5);
+  fe_mul(&t1, &t0, &t0);
+  fe_sqrn(&t1, &t0, 10);
+  fe_mul(&t1, &t0, &t1);
+  fe_sqrn(&t2, &t1, 20);
+  fe_mul(&t2, &t1, &t1);
+  fe_sqrn(&t1, &t1, 10);
+  fe_mul(&t1, &t0, &t0);
+  fe_sqrn(&t1, &t0, 50);
+  fe_mul(&t1, &t0, &t1);
+  fe_sqrn(&t2, &t1, 100);
+  fe_mul(&t2, &t1, &t1);
+  fe_sqrn(&t1, &t1, 50);
+  fe_mul(&t1, &t0, &t0);
+  fe_sqrn(&t0, &t0, 2);
+  fe_mul(&t0, z, out);
+}
+
+/* Addition chain for z^(p-2) = z^(2^255 - 21): 254S + 11M (vs 506M). */
+static void fe_pow_pm2(const fe *z, fe *out) {
+  fe t0, t1, t2, t3;
+  fe_sqrn(&t0, z, 1);
+  fe_sqrn(&t1, &t0, 2);
+  fe_mul(z, &t1, &t1);
+  fe_mul(&t0, &t1, &t0);
+  fe_sqrn(&t2, &t0, 1);
+  fe_mul(&t1, &t2, &t1);
+  fe_sqrn(&t2, &t1, 5);
+  fe_mul(&t2, &t1, &t1);
+  fe_sqrn(&t2, &t1, 10);
+  fe_mul(&t2, &t1, &t2);
+  fe_sqrn(&t3, &t2, 20);
+  fe_mul(&t3, &t2, &t2);
+  fe_sqrn(&t2, &t2, 10);
+  fe_mul(&t2, &t1, &t1);
+  fe_sqrn(&t2, &t1, 50);
+  fe_mul(&t2, &t1, &t2);
+  fe_sqrn(&t3, &t2, 100);
+  fe_mul(&t3, &t2, &t2);
+  fe_sqrn(&t2, &t2, 50);
+  fe_mul(&t2, &t1, &t1);
+  fe_sqrn(&t1, &t1, 5);
+  fe_mul(&t1, &t0, out);
+}
 
 static int bit(const fe *a, int i) { return (int)((a->v[i >> 6] >> (i & 63)) & 1); }
 static int is_zero(const fe *a) { return (a->v[0] | a->v[1] | a->v[2] | a->v[3]) == 0; }
@@ -135,7 +229,7 @@ static int pt_decode(pt *r, const uint8_t enc[32]) {
   fe_mul(&v3, &v3, &v7);
   fe_mul(&v7, &v, &v7);        /* v^7             */
   fe_mul(&u, &v7, &t);
-  slop_fe_pow(&t, &kPm5d8, &t);
+  fe_pow_pm5d8(&t, &t);
   fe_mul(&u, &v3, &x);
   fe_mul(&x, &t, &x);          /* candidate root  */
   fe_mul(&x, &x, &vx2);
@@ -157,7 +251,7 @@ static int pt_decode(pt *r, const uint8_t enc[32]) {
 
 static void pt_encode(const pt *p, uint8_t out[32]) {
   fe zi, x, y;
-  slop_fe_pow(&p->z, &kPm2, &zi);
+  fe_pow_pm2(&p->z, &zi);
   fe_mul(&p->x, &zi, &x);
   fe_mul(&p->y, &zi, &y);
   y.v[3] |= (x.v[0] & 1) << 63;
@@ -166,7 +260,7 @@ static void pt_encode(const pt *p, uint8_t out[32]) {
 
 int slop_ed25519_verify(const uint8_t pub[32], const void *msg, size_t len,
                          const uint8_t sig[64]) {
-  pt a, b, bma, acc;
+  pt a, b, acc;
   fe s, k, zero = {{0, 0, 0, 0}};
   uint8_t digest[64], enc[32];
 
@@ -183,28 +277,36 @@ int slop_ed25519_verify(const uint8_t pub[32], const void *msg, size_t len,
   slop_hash_final(digest, 64);
   reduce512(&k, digest);
 
-  /* Joint ladder over (S, k) with B, -A and B - A. */
+  /* 2-bit x 2-bit joint Shamir table T[4*sb + kb] = [sb]B + [kb](-A). */
+  pt tbl[16];
   fe_sub(&zero, &a.x, &a.x);
   fe_sub(&zero, &a.t, &a.t);
   b.x = kBx;
   b.y = kBy;
   slop_fe_set_u64(&b.z, 1);
   b.t = kBt;
-  pt_add(&b, &a, &bma);
-  acc.x = zero;
-  slop_fe_set_u64(&acc.y, 1);
-  slop_fe_set_u64(&acc.z, 1);
-  acc.t = zero;
-  for (int i = 255; i >= 0; i--) {
-    pt_dbl(&acc, &acc);
-    int sb = bit(&s, i), kb = bit(&k, i);
-    if (sb && kb) {
-      pt_add(&acc, &bma, &acc);
-    } else if (sb) {
-      pt_add(&acc, &b, &acc);
-    } else if (kb) {
-      pt_add(&acc, &a, &acc);
+  tbl[0].x = zero;
+  slop_fe_set_u64(&tbl[0].y, 1);
+  slop_fe_set_u64(&tbl[0].z, 1);
+  tbl[0].t = zero;
+  tbl[1] = a;
+  pt_dbl(&a, &tbl[2]);
+  pt_add(&tbl[2], &a, &tbl[3]);
+  tbl[4] = b;
+  pt_dbl(&b, &tbl[8]);
+  pt_add(&tbl[8], &b, &tbl[12]);
+  for (int sb = 1; sb <= 3; sb++) {
+    for (int kb = 1; kb <= 3; kb++) {
+      pt_add(&tbl[4 * sb], &tbl[kb], &tbl[4 * sb + kb]);
     }
+  }
+  acc = tbl[0];
+  for (int i = 254; i >= 0; i -= 2) {
+    pt_dbl(&acc, &acc);
+    pt_dbl(&acc, &acc);
+    int idx = (bit(&s, i + 1) << 3) | (bit(&s, i) << 2) |
+              (bit(&k, i + 1) << 1) | bit(&k, i);
+    if (idx) pt_add(&acc, &tbl[idx], &acc);
   }
   pt_encode(&acc, enc);
   uint8_t d = 0;
