@@ -125,12 +125,14 @@ module slop_crypto_top (
         s_axi_bvalid <= 1'b1; s_axi_bresp <= '0;
         case (s_axi_awaddr)
           8'h00: begin
-            ctrl <= s_axi_wdata; done_sticky <= 1'b0;
-            if (s_axi_wdata[0] && s_axi_wdata[5:4] == 2'd0) begin
-              sha_start <= 1'b1;
-            end
-            if (s_axi_wdata[0] && s_axi_wdata[5:4] == 2'd2) begin
-              fld_start <= 1'b1;
+            if (!any_busy && !sha_start && !fld_start) begin
+              ctrl <= s_axi_wdata; done_sticky <= 1'b0;
+              if (s_axi_wdata[0] && s_axi_wdata[5:4] == 2'd0) begin
+                sha_start <= 1'b1;
+              end
+              if (s_axi_wdata[0] && s_axi_wdata[5:4] == 2'd2) begin
+                fld_start <= 1'b1;
+              end
             end
           end
           8'h68: modsel <= s_axi_wdata[1:0];

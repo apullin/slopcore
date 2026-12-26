@@ -350,6 +350,26 @@ int main(int argc, char** argv) {
   }
   std::printf("PASS reserved engine 1 stays idle\n");
 
+  // Starting SHA-256 while ec_field mul is busy must be ignored so
+  // shared DOUT/done_sticky are not clobbered at cycle 64.
+  if (!write_field(0x08, c255_m2) || !write_field(0x28, c255_m2) ||
+      !wr(0x68, 1) || !wr(0x00, 0xa1)) {
+    return 1;
+  }
+  for (int i = 0; i < 4; ++i) tick();
+  if (!wr(0x00, 0x01)) return 1;  // attempted SHA-256 start while fld_busy
+  for (int i = 0; i < 70; ++i) tick();
+  if (!rd(0x04, &value)) return 1;
+  ++checks;
+  if ((value & 0x3u) != 0x1u) {
+    std::printf("FAIL busy CTRL guard: STATUS=%08x mid-mul (want 0x1)\n", value);
+    return 1;
+  }
+  if (!wait_done("busy-guarded field mul") || !read_dout(&got) ||
+      !check(got, Small(4), "busy-guarded field mul via AXI")) {
+    return 1;
+  }
+
   dut->final();
   if (cov_path != nullptr) context.coveragep()->write(cov_path);
   std::printf("TB_SLOP_CRYPTO_TOP PASS (%llu checks)\n",

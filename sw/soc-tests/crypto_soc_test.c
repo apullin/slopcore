@@ -249,13 +249,15 @@ int main(void) {
   fe_t z;
   sha256((const uint8_t *)"museRISC", 8, &z);
   if (!fe_eq(&z, &kZ)) fail(4);
+  fe_t zr = z;
+  if (bn_cmp(&zr, &kN) >= 0) bn_sub(&zr, &kN, &zr);
   fe_t w, u1, u2;
   /* Scalar inversion on the accelerator too: MODSEL=2
    * with MOD = group order n, then restore secp p. */
   crypto_write_fe(0x6c, &kN);
   CRYPTO[0x68 / 4] = 2;
   fe_pow(&kSigS, &kNminus2, &w);
-  fe_mul(&z, &w, &u1);
+  fe_mul(&zr, &w, &u1);
   fe_mul(&kSigR, &w, &u2);
   CRYPTO[0x68 / 4] = 0;
   puts("stage4a scalar inv ok\r\n");
@@ -276,6 +278,7 @@ int main(void) {
    * MOD regs still hold n. */
   fe_t zt = z;
   zt.v[0] ^= 1;
+  if (bn_cmp(&zt, &kN) >= 0) bn_sub(&zt, &kN, &zt);
   CRYPTO[0x68 / 4] = 2;
   fe_mul(&zt, &w, &u1);
   CRYPTO[0x68 / 4] = 0;
