@@ -82,7 +82,7 @@ module slop_dcache import slop_cache_pkg::*; #(
   typedef enum logic [3:0] {
     S_IDLE, S_LOOKUP, S_WB_RD, S_WB_BUS, S_WB_ACK, S_FILL_REQ, S_FILL,
     S_REPLAY, S_UNC_REQ, S_UNC_RSP, S_UNC_DONE, S_CLEAN, S_CLEAN_TAG,
-    S_RD, S_CLEAN_RD
+    S_RD, S_CLEAN_RD, S_CLEAN_DONE
   } state_e;
   // States after issuing the lookup / clean tag reads (S_RD and
   // S_CLEAN_RD are the SRAM_OREG read-latency wait).
@@ -102,7 +102,6 @@ module slop_dcache import slop_cache_pkg::*; #(
   logic [TAG_W-1:0] vtag_q;
   logic [BW:0]      cnt_q;
   logic [IDX_W-1:0] sc_set_q;
-  logic [WAY_W-1:0] sc_way_q;
   logic [63:0]      linebuf_q [BEATS];
   logic [63:0]      unc_rdata_q;   // registered uncached read data
 
@@ -174,21 +173,43 @@ module slop_dcache import slop_cache_pkg::*; #(
   end
   assign hit = |hit_vec;
 
-  logic sc_last, sc_dirty, req_cacheable;
-  assign sc_last = (sc_set_q == IDX_W'(SETS - 1)) &&
-                   (sc_way_q == WAY_W'(WAYS - 1));
-  assign sc_dirty = valid_q[sc_way_q][sc_set_q] && dirty_q[sc_way_q][sc_set_q];
+  // Dirty-bitmap priority encoders for fast DOP_CLEAN (FENCE.I):
+  // skips clean sets and clean ways instead of scanning SETS x WAYS.
+  logic [SETS-1:0]  set_dirty_vec;
+  logic [WAYS-1:0]  cur_way_dirty;
+  logic             any_dirty, cur_set_dirty;
+  logic [IDX_W-1:0] first_dirty_set;
+  logic [WAY_W-1:0] first_dirty_way;
+  always_comb begin
+    set_dirty_vec = '0;
+    for (int w = 0; w < int'(WAYS); w++) begin
+      set_dirty_vec |= (valid_q[w] & dirty_q[w]);
+      cur_way_dirty[w] = valid_q[w][sc_set_q] && dirty_q[w][sc_set_q];
+    end
+    first_dirty_set = '0;
+    for (int s = int'(SETS) - 1; s >= 0; s--) begin
+      if (set_dirty_vec[s]) first_dirty_set = IDX_W'(s);
+    end
+    first_dirty_way = '0;
+    for (int w = int'(WAYS) - 1; w >= 0; w--) begin
+      if (cur_way_dirty[w]) first_dirty_way = WAY_W'(w);
+    end
+  end
+  assign any_dirty = |set_dirty_vec;
+  assign cur_set_dirty = |cur_way_dirty;
+
+  logic req_cacheable;
   assign req_cacheable = pma_cacheable(req_addr_i, cache_en_i,
                                        C0_BASE, C0_SIZE, C1_BASE, C1_SIZE);
 
   // ---- Datapath / outputs ----
   // Response (kept out of the request-side block below: it never
   // depends on the incoming request).
-  // The uncached response is registered (S_UNC_DONE): no bus
-  // input reaches the core combinationally.
+  // The uncached and clean responses are registered: no bus input
+  // or clean-scan logic reaches the core combinationally.
   assign rsp_valid_o = ((state_q == S_LOOKUP) && hit) ||
                        (state_q == S_UNC_DONE) ||
-                       ((state_q == S_CLEAN) && !sc_dirty && sc_last);
+                       (state_q == S_CLEAN_DONE);
   assign rsp_rdata_o = (state_q == S_UNC_DONE) ? unc_rdata_q
                                               : data_rdata[hit_way];
   always_comb begin
@@ -270,9 +291,9 @@ module slop_dcache import slop_cache_pkg::*; #(
       end
       S_CLEAN: begin
         tag_addr = sc_set_q;
-        if (sc_dirty) tag_en[sc_way_q] = 1'b1;
+        if (cur_set_dirty) tag_en[first_dirty_way] = 1'b1;
       end
-      default: ;  // S_WB_ACK, S_UNC_RSP, S_UNC_DONE, S_CLEAN_TAG, S_RD, S_CLEAN_RD
+      default: ;  // S_WB_ACK, S_UNC_RSP, S_UNC_DONE, S_CLEAN_TAG, S_RD, S_CLEAN_RD, S_CLEAN_DONE
     endcase
   end
 
@@ -292,7 +313,6 @@ module slop_dcache import slop_cache_pkg::*; #(
       vtag_q <= '0;
       cnt_q <= '0;
       sc_set_q <= '0;
-      sc_way_q <= '0;
       unc_rdata_q <= 64'd0;
     end else begin
       unique case (state_q)
@@ -305,11 +325,11 @@ module slop_dcache import slop_cache_pkg::*; #(
             r_op_q <= req_op_i;
             r_wdata_q <= req_wdata_i;
             r_be_q <= req_be_i;
-            sc_set_q <= '0;
-            sc_way_q <= '0;
+            sc_set_q <= first_dirty_set;
           end
           if (req_valid_i) begin
-            if (req_op_i == DOP_CLEAN) state_q <= S_CLEAN;
+            if (req_op_i == DOP_CLEAN)
+              state_q <= any_dirty ? S_CLEAN : S_CLEAN_DONE;
             else if (req_cacheable) state_q <= S_RD_NEXT;
             else state_q <= S_UNC_REQ;
           end
@@ -382,16 +402,13 @@ module slop_dcache import slop_cache_pkg::*; #(
         end
         S_UNC_DONE: state_q <= S_IDLE;
         S_CLEAN: begin
-          if (sc_dirty) begin
-            victim_q <= sc_way_q;
+          if (cur_set_dirty) begin
+            victim_q <= first_dirty_way;
             state_q <= S_CLEAN_NEXT;
-          end else if (sc_last) begin
-            state_q <= S_IDLE;
-          end else if (sc_way_q == WAY_W'(WAYS - 1)) begin
-            sc_way_q <= '0;
-            sc_set_q <= sc_set_q + 1'b1;
+          end else if (any_dirty) begin
+            sc_set_q <= first_dirty_set;
           end else begin
-            sc_way_q <= sc_way_q + 1'b1;
+            state_q <= S_CLEAN_DONE;
           end
         end
         S_CLEAN_RD: state_q <= S_CLEAN_TAG;
@@ -400,11 +417,7 @@ module slop_dcache import slop_cache_pkg::*; #(
           cnt_q <= '0;
           state_q <= S_WB_RD;
         end
-        // Unreachable encodings recover to idle (excluded from
-        // line coverage: no legal state reaches it).
-        /* verilator coverage_off */
-        default: state_q <= S_IDLE;
-        /* verilator coverage_on */
+        S_CLEAN_DONE: state_q <= S_IDLE;
       endcase
     end
   end
