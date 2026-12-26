@@ -24,8 +24,8 @@ backed by a reproducible gate and a dated log in
 
 - **In-house RV64GCV core** — 5-stage in-order pipeline that runs up to two instructions per cycle, RV64IMAFDC + B +
   Zicond + scalar crypto (Zbk*/Zkn*), RVV 1.0 vector (Zve64d, VLEN 512),
-  M/S/U + H hypervisor, Sv39/Sv39x4, PMP, L1 I$/D$. riscv-tests 123/123,
-  RISC-V ACT 2,633/2,634 (one documented waiver; nine suites
+  M/S/U, Sv39, PMP, L1 I$/D$. riscv-tests 123/123,
+  RISC-V ACT 2,633/2,634 (one documented waiver; eight suites
   [not claimed](docs/COMPLIANCE.md)).
 - **Linux** — **Debian 13 with gcc 14 and glibc 2.41** on Linux 6.12
   LTS **on real AWS F2 FPGA hardware**, with the DDR4 and the HBM as two
@@ -48,9 +48,9 @@ backed by a reproducible gate and a dated log in
  |  +-----------------------------------------------------------------+  |
  |  | slop_cpu                                                        |  |
  |  |  5-stage core  IF ID EX MEM WB, branch prediction               |  |
- |  |  RV64IMAFDC B Zicond Zbk*/Zkn* H                                |  |
+ |  |  RV64IMAFDC B Zicond Zbk*/Zkn*                                  |  |
  |  |  RVV 1.0 (Zve64d, VLEN 512) on a multi-cycle shared FPU         |  |
- |  |  Sv39/Sv39x4 MMU, PMP, CSRs, traps                              |  |
+ |  |  Sv39 MMU, PMP, CSRs, traps                                     |  |
  |  |  L1 I$ + D$ (write-back)                                        |  |
  |  +---------------------+-------------------------------------------+  |
  |                        | memory bus                                   |
@@ -219,7 +219,7 @@ and status register is listed in [`docs/CSRS.md`](docs/CSRS.md).
 |---|---:|---|
 | `make core-test` (unit TBs, directed suites, SRAM-macro builds, FPGA top, examples) | PASS | `tb/cpp/`, `sw/core-tests/`, `sw/examples/` |
 | riscv-tests | 123/123 | [summary](docs/evidence/README.md) |
-| RISC-V ACT (scalar, priv, A/F/D/B/K/Zicond/C, Vx/Vls/Vf) | 2,633/2,634, 1 waiver; 9 suites not claimed | [`COMPLIANCE.md`](docs/COMPLIANCE.md) |
+| RISC-V ACT (scalar, priv, A/F/D/B/K/Zicond/C, Vx/Vls/Vf) | 2,633/2,634, 1 waiver; 8 suites not claimed | [`COMPLIANCE.md`](docs/COMPLIANCE.md) |
 | On-core crypto (RTL SoC): secp256k1 + Ed25519 verify, tamper reject | PASS | [summary](docs/evidence/README.md) |
 | Streaming hash engine (70 KATs + SoC firmware) | PASS | [summary](docs/evidence/README.md) |
 | Linux 6.6 (Verilator) | PASS to userspace | [summary](docs/evidence/README.md) |
@@ -242,7 +242,7 @@ mismatch at physical address 0, documented in the evidence index.
 - [x] **RV64I + M**, **A** (LR/SC, AMOs), **F/D**, **C** (Zca/Zcb/Zcd)
 - [x] **B + Zicond + scalar crypto** — Zba/Zbb/Zbc/Zbs, Zicond, Zbkb/Zbkc/Zbkx, Zkne/Zknd/Zknh
 - [x] **Privilege M/S/U**, precise traps, interrupts, PMP, **Sv39**
-- [x] **H hypervisor** — HS/VS/VU, two-stage Sv39x4; Linux KVM entry/exit smoke
+- [ ] **H hypervisor** — removed on 2026-12-26 to make the core smaller ([#206](https://github.com/bubblebabyboi/slopcore/issues/206)); no KVM and no RVA23 profile. The tag `last-with-hypervisor` has it
 - [x] **V vector** — RVV 1.0 Zve32x/Zve64x/Zve32f/Zve64f/Zve64d, VLEN 512 (full V and FP16 not claimed)
 
 ## Roadmap
@@ -297,11 +297,11 @@ docs/          Specs, guides, plans, and evidence/
   network: 25 of 25 acceptance checks and a save/reload of the disk on one
   `f2.6xlarge` with AFI `agfi-001832f8948ac0d11` (2026-12-26), and 25/25
   in QEMU shaped like the F2 platform. No SMP claim.
-  The KVM result is an entry/exit smoke with a tiny guest.
 - ACT and riscv-tests results apply to the configurations and evidence
   files linked above; unchecked items are future work.
-- The hash and field engine was removed on 2026-12-26. The nangate45 GDS
-  and the FPGA images published up to that date still contain it.
+- The hash and field engine and the hypervisor extension were removed on
+  2026-12-26. The nangate45 GDS and the FPGA images published up to that
+  date still contain them.
 
 ## Licence
 
