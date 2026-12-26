@@ -154,8 +154,10 @@ static void mock_release(void) {
     mock_uart_puts("MOCK SOC: stamp now '%s'\r\n", text);
   }
   mock_uart_puts("MOCK SOC: %s, power off\r\n", ok ? "images ok" : "image check failed");
-  mock_fin = true;
-  mock_fin_value = ok ? 0x5555u : (1u << 16) | 0x3333u;
+  if (!getenv("MOCK_NO_FINISHER")) {
+    mock_fin = true;
+    mock_fin_value = ok ? 0x5555u : (1u << 16) | 0x3333u;
+  }
 }
 
 // ---- memory engine -------------------------------------------------------

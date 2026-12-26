@@ -89,7 +89,8 @@ def fdt(timebase):
 
 def run(name, cwd, args, env_extra, timeout=120):
     log = os.path.join(T, f"mock-{name}.log")
-    env = dict(os.environ, MOCK_LOG=log, MOCK_CLK_KHZ="100000", **env_extra)
+    lock = os.path.join(T, "slot0.lock")
+    env = dict(os.environ, MOCK_LOG=log, MOCK_CLK_KHZ="100000", SLOP_HOST_LOCK=lock, **env_extra)
     t0 = time.monotonic()
     p = subprocess.run([BIN] + args, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                        capture_output=True, text=True, errors="replace", timeout=timeout)
@@ -240,6 +241,34 @@ with tempfile.TemporaryDirectory(prefix="slop-host-test-") as T:
           f"(relative to the working directory {data})" in err, f"exit 3 naming the path (got {rc})",
           err.strip()[-300:])
     check(case, not ev, "nothing touched", ev[:3])
+
+    # 7 --------------------------------------------------------------------
+    case = "7 SIGTERM holds the SoC cleanly, skips torn --save, and concurrent slot lock rejects"
+    print(case)
+    import signal
+    log7 = os.path.join(T, "mock-7.log")
+    lock7 = os.path.join(T, "slot0.lock")
+    saved7 = os.path.join(data, "saved7.ext4")
+    env7 = dict(os.environ, MOCK_LOG=log7, MOCK_CLK_KHZ="100000", MOCK_HOST_FLAGS="1",
+                MOCK_NO_FINISHER="1", SLOP_HOST_LOCK=lock7)
+    args7 = linux_args("", "slop-f2-100.dtb", "slop-debian-13-riscv64.ext4", "saved7.ext4", "dtb7.bin")
+    proc = subprocess.Popen([BIN] + args7, cwd=data, env=env7, stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    for _ in range(200):
+        if os.path.exists(log7) and "release boot_pc" in open(log7).read():
+            break
+        time.sleep(0.01)
+    # Second slop_host on the same slot lock must fail with exit 3 before touching the FPGA.
+    rc2, _, err2, ev2, _ = run("7b", data, args7, {"MOCK_HOST_FLAGS": "1"})
+    check(case, rc2 == 3 and "already in use" in err2 and not ev2,
+          f"concurrent slop_host rejected before touching FPGA (rc={rc2})")
+    proc.send_signal(signal.SIGTERM)
+    _, err7 = proc.communicate(timeout=10)
+    ev7 = open(log7).read().splitlines()
+    check(case, proc.returncode == 128 + signal.SIGTERM,
+          f"SIGTERM exit {128 + signal.SIGTERM} (got {proc.returncode})")
+    check(case, ev7 and ev7[-1] == "hold", f"SoC held in reset on signal (last={ev7[-1:]})")
+    check(case, not os.path.exists(saved7), "torn --save skipped on signal")
 
 bad = [f"{c}: {w}" for c, w, ok in results if not ok]
 print(f"\n{len(results) - len(bad)}/{len(results)} checks passed")

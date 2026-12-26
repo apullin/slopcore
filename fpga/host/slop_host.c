@@ -47,6 +47,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/stat.h>
@@ -181,9 +182,10 @@ static void wr64(uint64_t lo_off, uint64_t v) {
 }
 static uint64_t cycles(void) { return rd64(R_CYCLE_LO); }  // LO snapshots HI
 
-// ---- console (raw terminal) -------------------------------------------
+// ---- console (raw terminal) + signal handling -------------------------
 static struct termios tty_saved;
 static bool tty_raw;
+static volatile sig_atomic_t got_sig;
 static void restore_tty(void) {
   if (tty_raw) {
     tcsetattr(0, TCSAFLUSH, &tty_saved);
@@ -191,9 +193,17 @@ static void restore_tty(void) {
   }
 }
 static void on_signal(int sig) {
-  restore_tty();
-  signal(sig, SIG_DFL);
-  raise(sig);
+  if (!got_sig) got_sig = sig;
+}
+static void install_signals(void) {
+  struct sigaction sa;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_handler = on_signal;
+  sigemptyset(&sa.sa_mask);
+  sigaction(SIGINT, &sa, NULL);
+  sigaction(SIGTERM, &sa, NULL);
+  sigaction(SIGHUP, &sa, NULL);
+  signal(SIGPIPE, SIG_IGN);
 }
 static void make_raw(void) {
   if (!isatty(0)) return;
@@ -205,8 +215,6 @@ static void make_raw(void) {
   if (tcsetattr(0, TCSAFLUSH, &t) == 0) {
     tty_raw = true;
     atexit(restore_tty);
-    signal(SIGTERM, on_signal);
-    signal(SIGHUP, on_signal);
   }
 }
 
@@ -862,6 +870,22 @@ int main(int argc, char **argv) {
   if (no_markers) nexit = nfail = 0;
   check_paths(loads, nloads, saves, nsaves, log_path);
 
+#ifndef SV_TEST
+  int lock_fd = -1;
+  {
+    char lock_path[256];
+    const char *override_lock = getenv("SLOP_HOST_LOCK");
+    if (override_lock && *override_lock)
+      snprintf(lock_path, sizeof lock_path, "%s", override_lock);
+    else
+      snprintf(lock_path, sizeof lock_path, "/tmp/slop_host_slot%d.lock", slot);
+    lock_fd = open(lock_path, O_CREAT | O_RDWR, 0666);
+    if (lock_fd >= 0 && flock(lock_fd, LOCK_EX | LOCK_NB) != 0)
+      die(3, "slot %d already in use by another slop_host (%s)", slot, lock_path);
+  }
+#endif
+  install_signals();
+
   // ---- FPGA / AFI / clocks ------------------------------------------
   if (fpga_mgmt_init() != 0) die(3, "fpga_mgmt_init failed (run as root on an F2 instance?)");
   if (afi) {
@@ -1010,6 +1034,7 @@ int main(int argc, char **argv) {
   }
 
   FILE *logf = log_path ? fopen(log_path, "wb") : NULL;
+  const bool stdin_is_tty = use_stdin && isatty(0);
   if (use_stdin) fcntl(0, F_SETFL, fcntl(0, F_GETFL) | O_NONBLOCK);
   int rc = 2;
   const char *why = "timeout";
@@ -1069,8 +1094,15 @@ run_again:
   size_t rxn = 0, rxi = 0;
   unsigned spin = 0;
   bool detached = false;
+  bool stdin_open = use_stdin;
+  bool out_err = false;
   double last_status = 0, fin_seen = 0;
   for (;;) {
+    if (got_sig) {
+      rc = 1;
+      why = "interrupted by signal";
+      break;
+    }
     if (timeout > 0 && now_s() - t0 >= timeout) break;
     // Drain the UART (up to three bytes per read) while it has data.
     unsigned got = 0;
@@ -1081,7 +1113,7 @@ run_again:
         if (!n) break;
         for (unsigned b = 0; b < n; b++) {
           const char ch = (char)(d >> (8 * b));
-          fputc(ch, stdout);
+          if (fputc(ch, stdout) == EOF) out_err = true;
           if (logf) fputc(ch, logf);
           if (tlen == sizeof tail - 1) {
             memmove(tail, tail + sizeof tail / 2, sizeof tail / 2 - 1);
@@ -1107,7 +1139,7 @@ run_again:
         const uint32_t d = rd(R_TX_DATA);
         if (!(d & 0x80000000u)) break;
         const char ch = (char)(d & 0xFF);
-        fputc(ch, stdout);
+        if (fputc(ch, stdout) == EOF) out_err = true;
         if (logf) fputc(ch, logf);
         if (tlen == sizeof tail - 1) {
           memmove(tail, tail + sizeof tail / 2, sizeof tail / 2 - 1);
@@ -1126,25 +1158,35 @@ run_again:
         got++;
       }
     }
-    if (got) fflush(stdout);
+    if (got && fflush(stdout) == EOF) out_err = true;
+    if (out_err) {
+      rc = console ? 4 : 1;
+      why = "stdout closed";
+      break;
+    }
     if (rc != 2) break;
     // Keyboard / stdin -> UART RX.
     if (use_stdin) {
-      if (rxi == rxn) {
+      if (stdin_open && rxi == rxn) {
         ssize_t r = read(0, rxbuf, sizeof rxbuf);
-        rxn = r > 0 ? (size_t)r : 0;
-        rxi = 0;
-        if (console)
-          for (size_t k = 0; k < rxn; k++)
-            if (rxbuf[k] == 0x1d) {  // Ctrl-]
-              rxn = k;
-              detached = true;
-            }
+        if (r > 0) {
+          rxn = (size_t)r;
+          rxi = 0;
+          if (console)
+            for (size_t k = 0; k < rxn; k++)
+              if (rxbuf[k] == 0x1d) {  // Ctrl-]
+                rxn = k;
+                detached = true;
+              }
+        } else if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+          stdin_open = false;
+          if (console && stdin_is_tty) detached = true;
+        }
       }
       while (rxi < rxn && !(rd(R_RX_STATUS) & 0x80000000u)) wr(R_RX_DATA, rxbuf[rxi++]);
       if (detached && rxi == rxn) {
         rc = 4;
-        why = "console detached (Ctrl-])";
+        why = stdin_open ? "console detached (Ctrl-])" : "console hangup";
         break;
       }
     }
@@ -1211,9 +1253,17 @@ run_again:
         break;
       }
       if (!got) {
-        if (use_stdin) {
+        if (stdin_open) {
           struct pollfd pfd = {.fd = 0, .events = POLLIN};
-          poll(&pfd, 1, ++spin < 64 ? 0 : 1);
+          int pr = poll(&pfd, 1, ++spin < 64 ? 0 : 1);
+          if (pr > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) && !(pfd.revents & POLLIN)) {
+            stdin_open = false;
+            if (console && stdin_is_tty) {
+              rc = 4;
+              why = "console hangup";
+              break;
+            }
+          }
         } else {
           slop_usleep(++spin < 64 ? 20 : 200);
         }
@@ -1247,12 +1297,16 @@ run_again:
     for (int k = 0; !(rd(R_STATUS) & ST_IN_RESET); k++)
       if (k > 100000) break;
   }
-  for (int k = 0; k < nsaves; k++) {
+  for (int k = 0; !got_sig && k < nsaves; k++) {
     if (rc == 4 || keep_running) info("note: --save while the SoC runs (its L1 D$ may hold newer data)");
     save_range(&saves[k]);
   }
   fpga_pci_detach(ocl);
   fpga_pci_detach(pcis);
+#ifndef SV_TEST
+  if (lock_fd >= 0) close(lock_fd);
+#endif
+  if (got_sig) return 128 + (int)got_sig;
   if (rc == 0 && rc_mem) rc = 1;
   return rc;
 }

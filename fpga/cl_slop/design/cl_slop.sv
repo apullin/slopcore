@@ -170,7 +170,7 @@ module cl_slop
       cl_sh_flr_done     <= 1'b0;
     end else begin
       sh_cl_flr_assert_q <= sh_cl_flr_assert;
-      cl_sh_flr_done     <= sh_cl_flr_assert_q && !cl_sh_flr_done;
+      cl_sh_flr_done     <= sh_cl_flr_assert && !sh_cl_flr_assert_q;
     end
 
   logic ddr_ready;          // clk_main_a0
