@@ -98,7 +98,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
 
   logic [11:0] csr_addr;
   logic [63:0] csr_rdata, csr_rmw_rdata, csr_wdata, csr_src;
-  logic        csr_illegal, csr_we, csr_wr_intent;
+  logic        csr_illegal, csr_we, csr_wr_intent, csr_fetch_ctx;
   logic        sys_illegal;
   logic [2:0]  sys_op;
   logic [63:0] xret_pc;
@@ -444,7 +444,8 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   assign id_rs3 = ifid_instr_q[31:27];
   // One cycle behind a write of a privileged CSR (address bits 9:8
   // are its privilege level; user CSRs cannot change an interrupt).
-  assign csr_stall = ifid_valid_q && ex_csr_write && (idex_imm_q[9:8] != 2'b00);
+  assign csr_stall = ifid_valid_q && ex_csr_write && (idex_imm_q[9:8] != 2'b00) &&
+                     !csr_fetch_ctx;
   assign stall = lu_stall || csr_stall;
   assign lu_stall = idex_valid_q && idex_ctrl_q.mem_read &&
                  !idex_exc_q && ifid_valid_q && !ifid_exc_q &&
@@ -707,7 +708,8 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   assign csr_fflags_we = idex_valid_q && idex_ctrl_q.fp_op &&
                          !idex_exc_q && !ex_illegal && !trap_fire &&
                          !mem_exc && !mem_stall && fpu_done;
-  assign fp_dirty_ex = (csr_fflags_we && idex_ctrl_q.fp_rd) ||
+  assign fp_dirty_ex = (csr_fflags_we &&
+                        (idex_ctrl_q.fp_rd || (fpu_flags != 5'd0))) ||
                        vec_fflags_we;
   assign fp_dirty_mem = exmem_valid_q && exmem_ctrl_q.fp_rd &&
                         exmem_ctrl_q.mem_read && !exmem_exc_q &&
@@ -1325,8 +1327,14 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   assign ex_fencei = idex_valid_q && !idex_exc_q && !idex_rvc_q &&
                      (idex_instr_q[6:0] == 7'b0001111) &&
                      (idex_instr_q[14:12] == 3'b001);
-  // SFENCE/HFENCE, FENCE.I and xRET serialize: redirect and flush.
+  assign csr_fetch_ctx = (idex_imm_q[11:0] == 12'h180) ||       // satp
+                         (idex_imm_q[11:0] == 12'h280) ||       // vsatp
+                         (idex_imm_q[11:0] == 12'h680) ||       // hgatp
+                         (idex_imm_q[11:7] == 5'b00111);        // 380-3FF: PMP
+  // SFENCE/HFENCE, FENCE.I, xRET, and translation/PMP CSR writes
+  // serialize: redirect to the next instruction and flush IF/ID.
   assign ex_serialize = ex_ret || ex_fencei ||
+                        (ex_csr_write && csr_fetch_ctx && !csr_illegal) ||
                         (idex_valid_q &&
                          (idex_ctrl_q.sfence || idex_ctrl_q.hfence) &&
                          !idex_exc_q && !sys_illegal);
@@ -1377,11 +1385,11 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   assign ex_mispredict = (ex_taken != idex_pred_q) ||
                          (idex_ctrl_q.jalr && (jalr_target != idex_ptgt_q));
   assign jalr_target = (ex_rs1 + idex_imm_q) & ~64'd1;
-  assign flush = idex_valid_q && !idex_exc_q && !ex_illegal &&
+  assign flush = idex_valid_q && !idex_exc_q && !ex_illegal && !ex_hold &&
                  !jump_misalign && (ex_mispredict || ex_serialize);
   always_comb begin
     if (ex_ret)                  redirect_pc = xret_pc;
-    else if (idex_ctrl_q.sfence || idex_ctrl_q.hfence || ex_fencei)
+    else if (idex_ctrl_q.sfence || idex_ctrl_q.hfence || ex_fencei || idex_ctrl_q.csr)
                                  redirect_pc = idex_pc_q + (idex_rvc_q ? 64'd2 : 64'd4);
     else if (idex_ctrl_q.jalr)   redirect_pc = jalr_target;
     else if (idex_ctrl_q.branch && !branch_taken)   // predicted taken
@@ -2175,9 +2183,12 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
                       (idex_rd_q != 5'd0) &&
                       (idex_rs1_addr_q == 5'd0)),
       .vec_dirty_i   ((vec_commit && (idex_ctrl_q.vec_rd ||
+                                     vec_sat ||
                                      (csr_vstart != 64'd0))) ||
-                      (vls_is && exmem_ctrl_q.mem_read && !trap_fire &&
-                       (vls_done || vls_fault))),
+                      (vls_is && !trap_fire &&
+                       ((exmem_ctrl_q.mem_read && (vls_done || vls_fault)) ||
+                        (vls_fault && (vls_cur != 64'd0)) ||
+                        ((vls_done || vls_fault) && (csr_vstart != 64'd0))))),
       // Every vector instruction resets vstart when it
       // completes; a faulting vector load/store sets it to
       // the faulting element index.
@@ -2436,7 +2447,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   // buffer, and so does a CSR write that can change the translation
   // or the PMP (no flush follows it): the buffer holds data fetched,
   // and verdicts reached, under the old state.
-  logic if_redirect, if_consume, if_jump, ifq_issue, ifq_left, csr_fetch_ctx;
+  logic if_redirect, if_consume, if_jump, ifq_issue, ifq_left;
   assign if_redirect = trap_take || (flush && !freeze && !mem_stall);
   assign if_consume = !trap_take && !freeze && !mem_stall && !flush &&
                       !stall && !fetch_stall && !ex_hold;
@@ -2447,11 +2458,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   // for an instruction that will execute: it waits (slop_icache)
   // until no older instruction is left that could redirect or trap.
   assign ireq_spec_o = ifid_valid_q || idex_valid_q || exmem_valid_q || memwb_valid_q;
-  assign csr_fetch_ctx = (idex_imm_q[11:0] == 12'h180) ||       // satp
-                         (idex_imm_q[11:0] == 12'h280) ||       // vsatp
-                         (idex_imm_q[11:0] == 12'h680) ||       // hgatp
-                         (idex_imm_q[11:7] == 5'b00111);        // 380-3FF: PMP
-  assign fb_kill = if_redirect || if_jump || (csr_we && csr_fetch_ctx);
+  assign fb_kill = if_redirect || if_jump;
   assign ifq_issue = ireq_valid_o && ireq_ready_i;
   assign ifq_left = ifq_pend_q && !irsp_valid_i;  // stays outstanding
   always_ff @(posedge clk_i or negedge rst_ni) begin

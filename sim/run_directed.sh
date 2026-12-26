@@ -253,3 +253,5 @@ seed=$((seed + 1))
 run fs_dirty_load fs_dirty_load_directed.bin
 # Wrong-path fetches never reach an I/O device (#57).
 run spec_fetch_io spec_fetch_io_directed.bin
+# FS/VS Dirty on CSR writes, fp_rd=0 fflags accrual, faulting vector stores, *envcfg WARL.
+run csr_dirty csr_dirty_directed.bin

@@ -117,15 +117,32 @@ int main(int argc, char** argv) {
   CHECK(rd(0x301) == 0x80000000003411AFULL);
   CHECK(!illegal(0x340, true));              // mscratch rw
 
-  // Plain storage CSRs round-trip.
+  // Plain storage CSRs round-trip; *envcfg WARL-mask to ADUE|FIOM / FIOM.
   wr(0x340, 0xdeadbeefcafef00dULL);
   CHECK(rd(0x340) == 0xdeadbeefcafef00dULL);
   wr(0x140, 0x1122334455667788ULL);
   CHECK(rd(0x140) == 0x1122334455667788ULL);
-  wr(0x30A, 0x5a5a5a5a5a5a5a5aULL);
-  CHECK(rd(0x30A) == 0x5a5a5a5a5a5a5a5aULL);
-  wr(0x10A, 0xa5a5a5a5a5a5a5a5ULL);
-  CHECK(rd(0x10A) == 0xa5a5a5a5a5a5a5a5ULL);
+  wr(0x30A, ~0ull);
+  CHECK(rd(0x30A) == 0x2000000000000001ULL);
+  wr(0x60A, ~0ull);
+  CHECK(rd(0x60A) == 0x2000000000000001ULL);
+  wr(0x10A, ~0ull);
+  CHECK(rd(0x10A) == 0x0000000000000001ULL);
+  wr(0x30A, 0);
+  wr(0x60A, 0);
+  wr(0x10A, 0);
+  // Explicit writes to fflags/frm/fcsr and vstart/vxsat/vxrm/vcsr dirty FS/VS.
+  wr(0x300, (1ull << 13) | (1ull << 9));  // FS = Initial, VS = Initial
+  CHECK(((rd(0x300) >> 13) & 3) == 1 && ((rd(0x300) >> 9) & 3) == 1);
+  wr(0x002, 1);  // frm
+  CHECK(((rd(0x300) >> 13) & 3) == 3 && (rd(0x300) >> 63) == 1);
+  wr(0x300, (2ull << 13) | (2ull << 9));  // FS = Clean, VS = Clean
+  wr(0x001, 0);  // fflags
+  CHECK(((rd(0x300) >> 13) & 3) == 3);
+  wr(0x300, (2ull << 13) | (2ull << 9));
+  wr(0x00A, 2);  // vxrm
+  CHECK(((rd(0x300) >> 9) & 3) == 3 && (rd(0x300) >> 63) == 1);
+  wr(0x300, 0);
   wr(0x306, 0xffffffffULL);
   CHECK(rd(0x306) == 0x7ULL);  // only CY|TM|IR exist
   wr(0x106, 0x7ULL);
@@ -565,6 +582,8 @@ int main(int argc, char** argv) {
   wr(0x003, (2ull << 5) | 0x15ull);            // fcsr: RDN + NV|UF|NX
   CHECK(rd(0x001) == 0x15 && d->frm_o == 2);
   wr(0x001, 0);
+  CHECK(d->fs_o == 3);                         // CSR write dirties FS
+  wr(0x300, (rd(0x300) & ~(3ull << 13)) | (1ull << 13));  // back to Initial
   d->fflags_i = 0x0A;                          // DZ|UF from the FPU
   d->fflags_we_i = 1;
   tick();

@@ -207,7 +207,41 @@ after_d:
     sd a1, 8(t1)
     sd a2, 16(t1)
     sd a3, 24(t1)
+    // Verify immediate satp effect:
+    // a: Bare -> T must execute all 8 li's from page_c2 (val = 2).
+    li t0, 1
+    la t1, res
+    ld t2, 0(t1)
+    li t3, 2
+    bne t2, t3, fail_out
+    // b: Bare -> U (unmapped) must fault at +4 with s3 == 0.
+    li t0, 2
+    la t1, res + 200
+    ld t2, 0(t1)
+    bnez t2, fail_out
+    ld t2, 8(t1)
+    li t3, 12
+    bne t2, t3, fail_out
+    ld t2, 16(t1)
+    li t3, 4
+    bne t2, t3, fail_out
+    // c: T -> Bare must execute all 8 li's from page_c (val = 1).
+    li t0, 3
+    la t1, res + 128
+    ld t2, 0(t1)
+    li t3, 1
+    bne t2, t3, fail_out
+    // d: Bare -> T at +68 must execute from page_c2 (val = 2).
+    li t0, 4
+    la t1, res + 232
+    ld t2, 0(t1)
+    li t3, 2
+    bne t2, t3, fail_out
     ecall                       // to M: pass
+1:  j 1b
+fail_out:
+    li t1, EXIT
+    sd t0, 0(t1)
 1:  j 1b
 
 m_trap:

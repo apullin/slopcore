@@ -1225,18 +1225,42 @@ module slop_csr #(
         end
       end else if (wr_en_i && !illegal_o) begin
         unique case (addr_i)
-          12'h001: fflags_q <= wdata_i[4:0];
-          12'h002: frm_q <= wdata_i[2:0];
+          12'h001: begin
+            fflags_q <= wdata_i[4:0];
+            mstatus_fs_q <= 2'b11;
+            if (virt_q) vs_fs_q <= 2'b11;
+          end
+          12'h002: begin
+            frm_q <= wdata_i[2:0];
+            mstatus_fs_q <= 2'b11;
+            if (virt_q) vs_fs_q <= 2'b11;
+          end
           12'h003: begin
             fflags_q <= wdata_i[4:0];
             frm_q <= wdata_i[7:5];
+            mstatus_fs_q <= 2'b11;
+            if (virt_q) vs_fs_q <= 2'b11;
           end
-          12'h008: vstart_q <= wdata_i;
-          12'h009: vxsat_q <= wdata_i[0];
-          12'h00A: vxrm_q <= wdata_i[1:0];
+          12'h008: begin
+            vstart_q <= wdata_i;
+            mstatus_vs_q <= 2'b11;
+            if (virt_q) vs_vs_q <= 2'b11;
+          end
+          12'h009: begin
+            vxsat_q <= wdata_i[0];
+            mstatus_vs_q <= 2'b11;
+            if (virt_q) vs_vs_q <= 2'b11;
+          end
+          12'h00A: begin
+            vxrm_q <= wdata_i[1:0];
+            mstatus_vs_q <= 2'b11;
+            if (virt_q) vs_vs_q <= 2'b11;
+          end
           12'h00F: begin
             vxsat_q <= wdata_i[0];
             vxrm_q <= wdata_i[2:1];
+            mstatus_vs_q <= 2'b11;
+            if (virt_q) vs_vs_q <= 2'b11;
           end
           12'h100: begin  // sstatus (vsstatus while V=1)
             if (virt_q) begin
@@ -1272,7 +1296,7 @@ module slop_csr #(
             stvec_q <= {wdata_i[63:2], (wdata_i[1:0] < 2'd2) ? wdata_i[1:0] : 2'd0};
           end
           12'h106: scounteren_q <= wdata_i & 64'h7;  // CY|TM|IR exist
-          12'h10A: senvcfg_q <= wdata_i;
+          12'h10A: senvcfg_q <= wdata_i & 64'h0000_0000_0000_0001;  // FIOM WARL
           12'h140: if (virt_q) vsscratch_q <= wdata_i;
                    else sscratch_q <= wdata_i;
           12'h141: if (virt_q) vsepc_q <= {wdata_i[63:1], 1'b0};
@@ -1336,7 +1360,7 @@ module slop_csr #(
           12'h605: htimedelta_q <= wdata_i;
           12'h606: hcounteren_q <= wdata_i & 64'h7;
           12'h607: ;  // hgeie: GEILEN = 0, ignore
-          12'h60A: henvcfg_q <= wdata_i;
+          12'h60A: henvcfg_q <= wdata_i & 64'h2000_0000_0000_0001;  // ADUE|FIOM WARL
           12'h643: htval_q <= wdata_i;
           12'h644: hvip_q[2] <= wdata_i[2];  // hip.VSSIP alias
           12'h645: hvip_q <= wdata_i & 64'h444;
@@ -1369,7 +1393,7 @@ module slop_csr #(
           12'h304: mie_q <= wdata_i & 64'hEEE;
           12'h305: mtvec_q <= {wdata_i[63:2], (wdata_i[1:0] < 2'd2) ? wdata_i[1:0] : 2'd0};
           12'h306: mcounteren_q <= wdata_i & 64'h7;  // CY|TM|IR exist
-          12'h30A: menvcfg_q <= wdata_i;
+          12'h30A: menvcfg_q <= wdata_i & 64'h2000_0000_0000_0001;  // ADUE|FIOM WARL
           12'h320: mcountinhibit_q <= wdata_i & 64'h5;  // CY|IR exist
           12'h340: mscratch_q <= wdata_i;
           12'h341: mepc_q <= {wdata_i[63:1], 1'b0};
