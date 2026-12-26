@@ -200,7 +200,7 @@ module slop_fpga_top #(
   typedef enum logic [1:0] {C_HOLD, C_RUN, C_QUIESCE} cstate_e;
   cstate_e cst_q;
   logic    soc_rst_n_q;   // drives only slop_soc_top.rst_ni
-  logic    br_idle;
+  logic    br_idle, eng_busy;
   logic [$clog2(RX_HOLDOFF + 1)-1:0] holdoff_q;
   logic [63:0] cycle_q;
   logic        rx_flush_q;  // one cycle as the SoC enters reset
@@ -407,7 +407,7 @@ module slop_fpga_top #(
 
   // Memory engine + AXI mux (the engine owns the port while busy;
   // it starts only with the SoC held and the bridge idle).
-  logic eng_busy, eng_go;
+  logic eng_go;
   assign eng_go = eng_start_i && (cst_q == C_HOLD) && br_idle;
   assign eng_busy_o = eng_busy;
   logic [AXI_ID_W-1:0]     e_awid, e_arid;

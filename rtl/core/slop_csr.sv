@@ -15,7 +15,9 @@
 module slop_csr #(
     // FPGA timing structures (#53, slop_cache_pkg::FPGA_TIMING):
     // read-only check from the write intent, parallel PMP.
+    /* verilator lint_off UNUSEDPARAM */
     parameter bit FPGA_TIMING = 1'b0
+    /* verilator lint_on UNUSEDPARAM */
 ) (
     input  wire        clk_i,
     input  wire        rst_ni,
@@ -168,6 +170,7 @@ module slop_csr #(
   logic [63:0] vstval_q, vsatp_q;
   logic [7:0]  pmpcfg_q [0:15];
   logic [63:0] pmpaddr_q [0:15];
+  logic [53:0] pmp_napot_mask_q [0:15];
 
   assign priv_o = priv_q;
   assign virt_o = virt_q;
@@ -450,11 +453,7 @@ module slop_csr #(
   // exception/stall verdict). The two differ only while the op
   // cannot leave EX or is flushed by an older trap; the write itself
   // still commits on wr_en_i.
-  if (FPGA_TIMING) begin : g_wr_attempt
-    assign csr_write_attempt = wr_intent_i;
-  end else begin : g_wr_attempt_off
-    assign csr_write_attempt = wr_en_i;
-  end
+  assign csr_write_attempt = wr_intent_i;
   // Counter access control: mcounteren gates S and U reads of
   // the unprivileged counters (0xC00-0xC1F), scounteren gates U.
   logic counter_blocked, counter_virt;
@@ -849,14 +848,14 @@ module slop_csr #(
       input logic [63:0] addr,
       input logic [7:0]  cfg,
       input logic [63:0] pmpaddr,
-      input logic [63:0] prev_pmpaddr);
-    logic [53:0] a54, a54o, enc, prev, napot_mask;
+      input logic [63:0] prev_pmpaddr,
+      input logic [53:0] napot_mask);
+    logic [53:0] a54, a54o, enc, prev;
     logic lo, hi, m;
     a54 = addr[55:2];
     a54o = {addr[55:3], 1'b1};
     enc = pmpaddr[53:0];
     prev = prev_pmpaddr[53:0];
-    napot_mask = enc ^ (enc + 54'd1);  // trailing-ones span, incl. the 0 above
     unique case (cfg[4:3])
       2'b00:   pmp_match = 2'b00;                                   // OFF
       2'b01: begin                                                  // TOR
@@ -889,7 +888,8 @@ module slop_csr #(
     allow = (priv == PRIV_M);
     for (int i = 15; i >= 0; i--) begin
       m = pmp_match(addr, pmpcfg_q[i], pmpaddr_q[i],
-                    (i == 0) ? 64'd0 : pmpaddr_q[i-1]);
+                    (i == 0) ? 64'd0 : pmpaddr_q[i-1],
+                    pmp_napot_mask_q[i]);
       if (m[0] || (wide && m[1])) begin
         if (wide && (m[0] != m[1])) begin
           allow = 1'b0;
@@ -947,7 +947,7 @@ module slop_csr #(
     end
     for (int i = 0; i < 16; i++) begin
       enc = pmpaddr_q[i][53:0];
-      napot_mask = enc ^ (enc + 54'd1);
+      napot_mask = pmp_napot_mask_q[i];
       unique case (pmpcfg_q[i][4:3])
         2'b00: begin                                                // OFF
           hit[i] = 1'b0;
@@ -981,29 +981,21 @@ module slop_csr #(
   endfunction
   /* verilator lint_on UNUSEDSIGNAL */
 
-  if (FPGA_TIMING) begin : g_pmp_par
-    // Fetch: one 4-byte word per check.
-    assign pmp_allow_a_o = pmp_check_par(pmp_addr_a_i, pmp_acc_a_i, pmp_priv_a_i, 1'b0);
-    assign pmp_allow_d_o = pmp_check_par(pmp_addr_d_i, pmp_acc_a_i, pmp_priv_a_i, 1'b1);
-    assign pmp_allow_b_o = pmp_check_par(pmp_addr_b_i, pmp_acc_b_i, pmp_priv_b_i, pmp_wide_b_i);
-    assign pmp_allow_c_o = pmp_check_par(pmp_addr_c_i, pmp_acc_c_i, pmp_priv_c_i, pmp_wide_c_i);
+  // Fetch: one 4-byte word per check.
+  assign pmp_allow_a_o = pmp_check_par(pmp_addr_a_i, pmp_acc_a_i, pmp_priv_a_i, 1'b0);
+  assign pmp_allow_d_o = pmp_check_par(pmp_addr_d_i, pmp_acc_a_i, pmp_priv_a_i, 1'b1);
+  assign pmp_allow_b_o = pmp_check_par(pmp_addr_b_i, pmp_acc_b_i, pmp_priv_b_i, pmp_wide_b_i);
+  assign pmp_allow_c_o = pmp_check_par(pmp_addr_c_i, pmp_acc_c_i, pmp_priv_c_i, pmp_wide_c_i);
 `ifndef SYNTHESIS
-    // Every cycle: the parallel verdict equals main's serial one.
-    always_ff @(posedge clk_i) begin
-      if ((pmp_allow_a_o != pmp_check(pmp_addr_a_i, pmp_acc_a_i, pmp_priv_a_i, 1'b0)) ||
-          (pmp_allow_d_o != pmp_check(pmp_addr_d_i, pmp_acc_a_i, pmp_priv_a_i, 1'b1)) ||
-          (pmp_allow_b_o != pmp_check(pmp_addr_b_i, pmp_acc_b_i, pmp_priv_b_i, pmp_wide_b_i)) ||
-          (pmp_allow_c_o != pmp_check(pmp_addr_c_i, pmp_acc_c_i, pmp_priv_c_i, pmp_wide_c_i)))
-        $error("slop_csr: parallel PMP verdict differs from pmp_check");
-    end
-`endif
-  end else begin : g_pmp_par_off
-    // Fetch: one 4-byte word per check.
-    assign pmp_allow_a_o = pmp_check(pmp_addr_a_i, pmp_acc_a_i, pmp_priv_a_i, 1'b0);
-    assign pmp_allow_d_o = pmp_check(pmp_addr_d_i, pmp_acc_a_i, pmp_priv_a_i, 1'b1);
-    assign pmp_allow_b_o = pmp_check(pmp_addr_b_i, pmp_acc_b_i, pmp_priv_b_i, pmp_wide_b_i);
-    assign pmp_allow_c_o = pmp_check(pmp_addr_c_i, pmp_acc_c_i, pmp_priv_c_i, pmp_wide_c_i);
+  // Every cycle: the parallel verdict equals main's serial one.
+  always_ff @(posedge clk_i) begin
+    if ((pmp_allow_a_o != pmp_check(pmp_addr_a_i, pmp_acc_a_i, pmp_priv_a_i, 1'b0)) ||
+        (pmp_allow_d_o != pmp_check(pmp_addr_d_i, pmp_acc_a_i, pmp_priv_a_i, 1'b1)) ||
+        (pmp_allow_b_o != pmp_check(pmp_addr_b_i, pmp_acc_b_i, pmp_priv_b_i, pmp_wide_b_i)) ||
+        (pmp_allow_c_o != pmp_check(pmp_addr_c_i, pmp_acc_c_i, pmp_priv_c_i, pmp_wide_c_i)))
+      $error("slop_csr: parallel PMP verdict differs from pmp_check");
   end
+`endif
 
   // PMP write locking: an entry is locked by its own L bit, and
   // pmpaddr[i] is also locked when entry i+1 is a locked TOR entry
@@ -1024,6 +1016,33 @@ module slop_csr #(
   assign ret_virt = (sys_op_i == 3'd1)
       ? ((mstatus_mpp_q == PRIV_M) ? 1'b0 : mstatus_mpv_q)
       : (virt_q ? 1'b1 : h_spv_q);
+
+  // Dedicated counter incrementers so retire_i only gates DFFE enable
+  // instead of feeding into a 64-bit Kogge-Stone adder carry chain.
+  logic [63:0] mtime_inc, mcycle_inc, minstret_inc, minstret_wr_val;
+  logic        mcycle_wr_en, minstret_wr_en;
+  assign mtime_inc = mtime_q + 64'd1;
+  assign mcycle_inc = mcycle_q + 64'd1;
+  assign minstret_inc = minstret_q + 64'd1;
+  assign minstret_wr_val = wdata_i - 64'(!mcountinhibit_q[2]);
+  assign mcycle_wr_en = !trap_take_i && !ret_en_i && wr_en_i && !illegal_o &&
+                        (addr_i == 12'hB00);
+  assign minstret_wr_en = !trap_take_i && !ret_en_i && wr_en_i && !illegal_o &&
+                          (addr_i == 12'hB02);
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      mtime_q <= 64'd0;
+      mcycle_q <= 64'd0;
+      minstret_q <= 64'd0;
+    end else begin
+      mtime_q <= mtime_inc;
+      if (mcycle_wr_en)             mcycle_q <= wdata_i;
+      else if (!mcountinhibit_q[0]) mcycle_q <= mcycle_inc;
+      if (minstret_wr_en)                       minstret_q <= minstret_wr_val;
+      else if (retire_i && !mcountinhibit_q[2]) minstret_q <= minstret_inc;
+    end
+  end
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
@@ -1075,9 +1094,6 @@ module slop_csr #(
       stval_q <= 64'd0;
       senvcfg_q <= 64'd0;
       satp_q <= 64'd0;
-      mcycle_q <= 64'd0;
-      minstret_q <= 64'd0;
-      mtime_q <= 64'd0;
       virt_q <= 1'b0;
       mstatus_mpv_q <= 1'b0;
       mstatus_gva_q <= 1'b0;
@@ -1115,17 +1131,9 @@ module slop_csr #(
       for (int i = 0; i < 16; i++) begin
         pmpcfg_q[i] <= 8'd0;
         pmpaddr_q[i] <= 64'd0;
+        pmp_napot_mask_q[i] <= 54'd1;
       end
     end else begin
-      // Free-running counters. CY/IR inhibit mcycle/minstret
-      // only: `time` is a real-time counter and must advance
-      // even while CY is inhibited (OpenSBI PMU stop-all relies
-      // on this distinction; Linux takes its clocksource here).
-      mtime_q <= mtime_q + 64'd1;
-      if (!mcountinhibit_q[0]) mcycle_q <= mcycle_q + 64'd1;
-      if (retire_i && !mcountinhibit_q[2]) begin
-        minstret_q <= minstret_q + 64'd1;
-      end
       // FPU side effects (explicit CSR writes in the chain
       // below win on the same edge by statement order).
       if (fflags_we_i) fflags_q <= fflags_q | fflags_i;
@@ -1428,13 +1436,13 @@ module slop_csr #(
               end
             end
           end
-          12'hB00: mcycle_q <= wdata_i;
-          // Its own retirement, still to come, brings it to wdata_i.
-          12'hB02: minstret_q <= wdata_i - 64'(!mcountinhibit_q[2]);
+          12'hB00: ;  // handled in counter always_ff above
+          12'hB02: ;  // handled in counter always_ff above
           default: begin
             if ((addr_i >= 12'h3B0) && (addr_i <= 12'h3BF)) begin
               if (!pmp_locked(int'(addr_i[3:0]))) begin
                 pmpaddr_q[addr_i[3:0]] <= {10'd0, wdata_i[53:0]};
+                pmp_napot_mask_q[addr_i[3:0]] <= wdata_i[53:0] ^ (wdata_i[53:0] + 54'd1);
               end
             end
             // mhpmcounter/mhpmevent and read-only CSRs: ignored or

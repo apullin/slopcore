@@ -257,7 +257,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   assign fpa_set = mmu_if_ok && !fetch_fault && !straddle_q &&
                    (!fp_known[0] || (!fp_known[1] && same_page));
 
-  logic ifq_demand, ifq_ahead;
+  logic ifq_demand, ifq_ahead, bp_taken;
   assign ifq_demand = mmu_if_ok && !fetch_fault && !need_held;
   assign ifq_ahead = mmu_if_ok && !fetch_fault && need_held && !straddle_q &&
                      (fb_v_q[1] == 2'b00) && fb_wide_q && same_page &&
@@ -315,7 +315,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   logic [63:0] ras_q [RAS];
   logic [1:0]  ras_sp_q, ras_arch_q;    // next free entry: IF's, EX's
   logic        bp_jal, bp_br, bp_jalr, bp_link_rd, bp_link_rs1;
-  logic        bp_call, bp_ret, bp_taken;
+  logic        bp_call, bp_ret;
   logic [63:0] bp_seq, bp_target, bp_imm;
   logic [5:0]  bp_idx;
   assign bp_jal  = (fetch_instr[6:0] == 7'b1101111);
@@ -636,16 +636,9 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   // vector, FP and M decode classes are disjoint), but the netlist
   // form also carries the CSR checks and, through them, MEM's
   // exception/stall verdict into the FPU and M unit.
-  if (FPGA_TIMING) begin : g_mc_req
-    assign fpu_req = idex_valid_q && idex_ctrl_q.fp_op && !idex_exc_q &&
-                     !fp_illegal;
-    assign muldiv_req = idex_valid_q && idex_ctrl_q.muldiv && !idex_exc_q;
-  end else begin : g_mc_req_off
-    assign fpu_req = idex_valid_q && idex_ctrl_q.fp_op && !idex_exc_q &&
-                     !ex_illegal;
-    assign muldiv_req = idex_valid_q && idex_ctrl_q.muldiv && !idex_exc_q &&
-                        !ex_illegal;
-  end
+  assign fpu_req = idex_valid_q && idex_ctrl_q.fp_op && !idex_exc_q &&
+                   !fp_illegal;
+  assign muldiv_req = idex_valid_q && idex_ctrl_q.muldiv && !idex_exc_q;
   assign ex_mc_busy = (fpu_req && !fpu_done) ||
                       (muldiv_req && !muldiv_done);
   // EX holds for a busy multi-cycle unit or the vector unit.
@@ -1489,15 +1482,15 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   // bytes on entry and back to elements on a fault.
   // VLS_RW (VRF_OREG only): the cycle between an element's VRF
   // read in VLS_RD and its use in VLS_ACC (two-cycle VRF reads).
-  localparam logic [1:0] VLS_RD = 2'd0, VLS_ACC = 2'd1, VLS_WO = 2'd2,
-                         VLS_RW = 2'd3;
+  localparam logic [2:0] VLS_RD = 3'd0, VLS_ACC = 3'd1, VLS_WO = 3'd2,
+                         VLS_RW = 3'd3, VLS_IDX = 3'd4;
   logic        vls_done, vls_elem_done;
   logic        vls_whole, vls_strided, vls_indexed, vls_ff, vls_maskls;
   logic        vls_started_q;
-  logic [1:0]  vls_ph_q, vls_ph;
-  logic [9:0]  vls_i_q, vls_i, vls_vl10, vls_start10;
+  logic [2:0]  vls_ph_q, vls_ph;
+  logic [9:0]  vls_i_q, vls_i, vls_vl10, vls_vl10_q, vls_start10;
   logic [2:0]  vls_f_q, vls_f;
-  logic [63:0] vls_ea_q, vls_ea;
+  logic [63:0] vls_ea_q, vls_ea, vls_fva_q, vls_fva, vls_idx_va_q;
   logic [63:0] vls_cur, vls_addr, vls_index, vls_sdata, vls_step;
   logic [63:0] vls_vl_eff, vls_start_eff;
   logic        vls_vm_eff, vls_misalign, vls_ff_trim;
@@ -1534,8 +1527,28 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   assign vls_i = vls_started_q ? vls_i_q : 10'd0;
   assign vls_f = vls_started_q ? vls_f_q : 3'd0;
   assign vls_ea = vls_started_q ? vls_ea_q : exmem_addr_q;
+  assign vls_fva = vls_started_q ? vls_fva_q : exmem_addr_q;
   assign vls_cur = {54'd0, vls_i};
-  assign vls_in_range = vls_i < vls_vl10;
+  logic [63:0] ex_vl_next, ex_vls_vl_eff;
+  logic [9:0]  ex_vls_vl10;
+  assign ex_vl_next = (vls_ff_trim && !trap_fire) ? vls_cur : csr_vl;
+  assign ex_vls_vl_eff = (idex_ctrl_q.bext_op == VLS_WHOLE)
+      ? {54'd0, ({1'b0, idex_instr_q[31:29]} + 4'd1), 6'd0}
+      : (idex_ctrl_q.bext_op == VLS_MASK) ? ((ex_vl_next + 64'd7) >> 3) : ex_vl_next;
+  assign ex_vls_vl10 = (ex_vls_vl_eff > 64'd512) ? 10'd512 : ex_vls_vl_eff[9:0];
+`ifndef SYNTHESIS
+  /* verilator lint_off UNUSEDSIGNAL */
+  wire unused_vls_vl10 = ^vls_vl10;
+  /* verilator lint_on UNUSEDSIGNAL */
+  a_vls_vl10: assert property (@(posedge clk_i) disable iff (!chk_armed)
+      vls_is |-> (vls_vl10_q == vls_vl10))
+    else $error("slop_core: registered vls_vl10_q disagrees with vls_vl10");
+`else
+  /* verilator lint_off UNUSEDSIGNAL */
+  wire unused_vls_vl10 = ^vls_vl10;
+  /* verilator lint_on UNUSEDSIGNAL */
+`endif
+  assign vls_in_range = vls_i < vls_vl10_q;
   assign vls_act = vls_in_range && (vls_i >= vls_start10) &&
                    (vls_vm_eff || vec_v0[vls_i[8:0]]);
   // Segments (nf>0, non-whole classes) iterate fields inside
@@ -1601,8 +1614,10 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
                      vls_ones(vls_eew_code);
   assign vls_step = vls_strided ? exmem_vec_stride_q
                                 : ({60'd0, vls_nfields} << vls_eew_code);
-  assign vls_addr = (vls_indexed ? (exmem_addr_q + vls_index) : vls_ea) +
-                    ({61'd0, vls_f} << vls_eew_code);
+  // Registered element+field VA: vls_fva_q tracks vls_ea + (vls_f << eew)
+  // for non-indexed VLS, and vls_idx_va_q latches exmem_addr_q + vls_index
+  // + (vls_f << eew) in VLS_RW so mem_va / dl_va is a pure flop mux.
+  assign vls_addr = vls_indexed ? vls_idx_va_q : vls_fva;
   logic [63:0] mem_va;
   logic        vls_acc;
   assign vls_acc = vls_is && (vls_ph == VLS_ACC);
@@ -1674,6 +1689,8 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
       vls_f_q <= 3'd0;
       vls_i_q <= 10'd0;
       vls_ea_q <= 64'd0;
+      vls_fva_q <= 64'd0;
+      vls_idx_va_q <= 64'd0;
     end else if (vls_clear) begin
       vls_started_q <= 1'b0;
       vls_ph_q <= VLS_RD;
@@ -1684,32 +1701,44 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
       vls_f_q <= vls_f;
       vls_i_q <= vls_i;
       vls_ea_q <= vls_ea;
+      vls_fva_q <= vls_fva;
       unique case (vls_ph)
         VLS_RD: begin
           if (vls_act) begin
-            vls_ph_q <= (VRF_OREG && (vls_re_a || vls_re_c)) ? VLS_RW : VLS_ACC;
+            vls_ph_q <= (VRF_OREG && (vls_re_a || vls_re_c)) ? VLS_RW :
+                        vls_indexed ? VLS_IDX : VLS_ACC;
           end else begin
             vls_i_q <= vls_i + 10'd1;          // skip element
             vls_ea_q <= vls_ea + vls_step;
+            vls_fva_q <= vls_ea + vls_step;
           end
         end
         VLS_ACC: begin
           if (vls_elem_done) begin
             if (!vls_last_field) begin
               vls_f_q <= vls_f + 3'd1;
+              vls_fva_q <= vls_fva + (64'd1 << vls_eew_code);
               vls_ph_q <= VLS_RD;
             end else if (vls_seg && exmem_ctrl_q.mem_read) begin
               vls_f_q <= 3'd0;
+              vls_fva_q <= vls_ea + vls_step;
               vls_ph_q <= VLS_WO;
             end else begin
               vls_f_q <= 3'd0;
               vls_ph_q <= VLS_RD;
               vls_i_q <= vls_i + 10'd1;
               vls_ea_q <= vls_ea + vls_step;
+              vls_fva_q <= vls_ea + vls_step;
             end
           end
         end
-        VLS_RW: vls_ph_q <= VLS_ACC;
+        VLS_RW: begin
+          vls_ph_q <= vls_indexed ? VLS_IDX : VLS_ACC;
+        end
+        VLS_IDX: begin
+          vls_ph_q <= VLS_ACC;
+          vls_idx_va_q <= exmem_addr_q + vls_index + ({61'd0, vls_f} << vls_eew_code);
+        end
         default: begin  // VLS_WO
           if (!vls_last_field) begin
             vls_f_q <= vls_f + 3'd1;
@@ -1718,6 +1747,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
             vls_ph_q <= VLS_RD;
             vls_i_q <= vls_i + 10'd1;
             vls_ea_q <= vls_ea + vls_step;
+            vls_fva_q <= vls_ea + vls_step;
           end
         end
       endcase
@@ -2285,7 +2315,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
     assign agu = ex_rs1 + idex_imm_q;
     assign dl_mem = (data_xlate && !mmu_d_ok && !mmu_d_fault) ||
                     (vls_is && (((vls_ph == VLS_RD) && vls_in_range) ||
-                                (vls_ph == VLS_RW)));
+                                (vls_ph == VLS_RW) || (vls_ph == VLS_IDX)));
     assign dl_hlv = dl_mem ? exmem_ctrl_q.hlv : idex_ctrl_q.hlv;
     assign dl_va = dl_mem ? mem_va : agu;
     assign dl_write = dl_mem ? exmem_ctrl_q.mem_write : idex_ctrl_q.mem_write;
@@ -2394,6 +2424,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   // trap its pointer restarts from EX's, which only counts calls and
   // returns that were really executed.
   logic       ex_done, ex_link_rd, ex_link_rs1, ex_call, ex_ret_jalr;
+  logic       if_redirect, if_consume, if_jump, ifq_issue, ifq_left;
   logic [1:0] ras_arch_d;
   assign ex_done = idex_valid_q && !idex_exc_q && !ex_illegal && !trap_take &&
                    !freeze && !mem_stall && !ex_hold;
@@ -2447,7 +2478,6 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   // buffer, and so does a CSR write that can change the translation
   // or the PMP (no flush follows it): the buffer holds data fetched,
   // and verdicts reached, under the old state.
-  logic if_redirect, if_consume, if_jump, ifq_issue, ifq_left;
   assign if_redirect = trap_take || (flush && !freeze && !mem_stall);
   assign if_consume = !trap_take && !freeze && !mem_stall && !flush &&
                       !stall && !fetch_stall && !ex_hold;
@@ -2567,6 +2597,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
       exmem_cause_q <= 64'd0;
       exmem_tval_q <= 64'd0;
       exmem_gpa_q <= 64'd0;
+      vls_vl10_q <= 10'd0;
       memwb_pc_q <= 64'd0;
       memwb_result_q <= 64'd0;
       memwb_rd_q <= 5'd0;
@@ -2615,6 +2646,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
       exmem_vs2_q <= idex_instr_q[24:20];
       exmem_vec_stride_q <= ex_rs2;
       exmem_vec_nf_q <= idex_instr_q[31:29];
+      vls_vl10_q <= ex_vls_vl10;
       exmem_rd_q <= idex_rd_q;
       exmem_exc_q <= ex_exc;
       exmem_gva_q <= ex_gva;

@@ -87,6 +87,7 @@ module slop_fpu import slop_fpu_pkg::*; (
   logic [2:0]  rm_q;
   logic [1:0]  aux_q;
   unpacked_t   ua_q, ub_q, uc_q;
+  logic        mag_lt_q, mag_eq_q;
   fp_pp_t      pp_q;
   fp_align_t   al_q;
   fp_sum_t     sum_q;
@@ -101,7 +102,8 @@ module slop_fpu import slop_fpu_pkg::*; (
   fp_eval_result_t rnd_out, f2i_out;
   fp_op_t          prod_op;
 
-  assign sp      = fp_special(op_q, d_q, ua_q, ub_q, uc_q, aux_q);
+  assign sp      = fp_special_pre(op_q, d_q, ua_q, ub_q, uc_q, aux_q,
+                                  mag_lt_q, mag_eq_q);
   assign rnd_out = fp_round(rnd_q, d_q, rm_q);
   assign f2i_out = f2i_s2(f2i_q, aux_q);
   // FMA: the product parked in sum_q (as fop_sum) re-enters as
@@ -199,13 +201,21 @@ module slop_fpu import slop_fpu_pkg::*; (
   always_ff @(posedge clk_i) begin
     unique case (state_q)
       S_IDLE: if (req_i) begin
+        unpacked_t ua_n, ub_n;
+        logic [62:0] ma_n, mb_n;
+        ua_n  = unpack(a_i, (op_i == FPU_F2F) ? !fmt_d_i : fmt_d_i);
+        ub_n  = unpack(b_i, fmt_d_i);
+        ma_n  = fmt_d_i ? ua_n.raw[62:0] : {32'd0, ua_n.raw[30:0]};
+        mb_n  = fmt_d_i ? ub_n.raw[62:0] : {32'd0, ub_n.raw[30:0]};
         op_q  <= op_i;
         d_q   <= fmt_d_i;
         rm_q  <= rm_i;
         aux_q <= aux_i;
-        ua_q  <= unpack(a_i, (op_i == FPU_F2F) ? !fmt_d_i : fmt_d_i);
-        ub_q  <= unpack(b_i, fmt_d_i);
+        ua_q  <= ua_n;
+        ub_q  <= ub_n;
         uc_q  <= unpack(c_i, fmt_d_i);
+        mag_lt_q <= (ma_n < mb_n);
+        mag_eq_q <= (ma_n == mb_n);
         sum_q <= i2f_sum(a_i, aux_i);
       end
       S_EX1: begin

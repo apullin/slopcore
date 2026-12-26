@@ -609,42 +609,21 @@ module slop_mmu #(
     end
 `endif
   end else begin : g_ireg_off
-    always_comb begin
-      logic [5:0] f;
-      tlb_entry_t e;
-      if_pa_o = if_va_i;
-      if_ok_o = 1'b0;
-      if_fault_o = 1'b0;
-      if_fault_page_o = 1'b1;
-      if_fault_guest_o = 1'b0;
-      if_fault_gpa_o = 64'd0;
-      f = find_entry(if_va_i, satp_asid, if_virt_i, hgatp_vmid,
-                     if_g_trans, if_vs_trans);
-      e = tlb_q[f[4:0]];
-      if (!if_trans) begin
-        if_ok_o = 1'b1;
-      end else if (if_vs_trans && !canonical(if_va_i)) begin
-        if_fault_o = 1'b1;
-      end else if (!if_vs_trans && if_g_trans && |if_va_i[63:41]) begin
-        if_fault_o = 1'b1;
-        if_fault_guest_o = 1'b1;
-        if_fault_gpa_o = if_va_i;
-      end else if (wf_valid_q && !wf_is_data_q && (wf_va_q == if_va_i)) begin
-        // A recorded walk fault supersedes a stale TLB hit that
-        // triggered the re-walk (e.g. a G-stage permission denial).
-        if_fault_o = 1'b1;
-        if_fault_page_o = wf_page_q;
-        if_fault_guest_o = wf_guest_q;
-        if_fault_gpa_o = wf_gpa_q;
-      end else if (f[5]) begin
-        if_pa_o = entry_pa(e, if_va_i);
-        if (!perm_ok(e, if_priv_i, 2'd2, sum_i, mxr_i)) begin
-          if_fault_o = 1'b1;
-        end else if (g_perm_ok(e, 2'd2, hs_mxr_i) && e.a) begin
-          if_ok_o = 1'b1;  // G denial or A=0 falls through to a re-walk
-        end
-      end
-    end
+    /* verilator lint_off UNUSEDSIGNAL */
+    lookup_t if_lk;
+    /* verilator lint_on UNUSEDSIGNAL */
+    dres_t   if_res;
+    assign if_lk = lookup_1h(if_va_i, satp_asid, if_virt_i, hgatp_vmid,
+                             if_g_trans, if_vs_trans, if_priv_i, 2'd2, 1'b0,
+                             sum_i, mxr_i);
+    assign if_res = port_result(if_va_i, 1'b1, 1'b0, if_trans, if_vs_trans,
+                                if_g_trans, if_lk);
+    assign if_pa_o = if_res.pa;
+    assign if_ok_o = if_res.ok;
+    assign if_fault_o = if_res.fault;
+    assign if_fault_page_o = if_res.page;
+    assign if_fault_guest_o = if_res.guest;
+    assign if_fault_gpa_o = if_res.gpa;
     assign miss_f = if_trans && !if_ok_o && !if_fault_o;
   end
 
@@ -740,45 +719,22 @@ module slop_mmu #(
     end
 `endif
   end else begin : g_dreg_off
-    always_comb begin
-      logic [5:0] f;
-      tlb_entry_t e;
-      d_pa_o = d_va_i;
-      d_ok_o = 1'b0;
-      d_fault_o = 1'b0;
-      d_fault_page_o = 1'b1;
-      d_fault_guest_o = 1'b0;
-      d_fault_gpa_o = 64'd0;
-      f = find_entry(d_va_i, d_satp_asid, d_virt_i, hgatp_vmid,
-                     d_g_trans, d_vs_trans);
-      e = tlb_q[f[4:0]];
-      if (!d_trans) begin
-        d_ok_o = 1'b1;
-      end else if (d_vs_trans && !canonical(d_va_i)) begin
-        d_fault_o = d_valid_i;
-      end else if (!d_vs_trans && d_g_trans && |d_va_i[63:41]) begin
-        d_fault_o = d_valid_i;
-        d_fault_guest_o = 1'b1;
-        d_fault_gpa_o = d_va_i;
-      end else if (wf_valid_q && wf_is_data_q && (wf_va_q == d_va_i)) begin
-        d_fault_o = d_valid_i;
-        d_fault_page_o = wf_page_q;
-        d_fault_guest_o = wf_guest_q;
-        d_fault_gpa_o = wf_gpa_q;
-      end else if (f[5]) begin
-        d_pa_o = entry_pa(e, d_va_i);
-        if (!perm_ok(e, d_priv_i,
-                     d_exec_i ? 2'd2 : d_write_i ? 2'd1 : 2'd0,
-                     sum_i, mxr_i)) begin
-          d_fault_o = d_valid_i;
-        end else if (g_perm_ok(e,
-                               d_exec_i ? 2'd2 : d_write_i ? 2'd1 : 2'd0,
-                               hs_mxr_i) &&
-                     e.a && (!d_write_i || e.d)) begin
-          d_ok_o = 1'b1;
-        end
-      end
-    end
+    /* verilator lint_off UNUSEDSIGNAL */
+    lookup_t d_lk;
+    /* verilator lint_on UNUSEDSIGNAL */
+    dres_t   d_res;
+    assign d_lk = lookup_1h(d_va_i, d_satp_asid, d_virt_i, hgatp_vmid,
+                            d_g_trans, d_vs_trans, d_priv_i,
+                            d_exec_i ? 2'd2 : d_write_i ? 2'd1 : 2'd0,
+                            d_write_i, sum_i, mxr_i);
+    assign d_res = port_result(d_va_i, d_valid_i, 1'b1, d_trans, d_vs_trans,
+                               d_g_trans, d_lk);
+    assign d_pa_o = d_res.pa;
+    assign d_ok_o = d_res.ok;
+    assign d_fault_o = d_res.fault;
+    assign d_fault_page_o = d_res.page;
+    assign d_fault_guest_o = d_res.guest;
+    assign d_fault_gpa_o = d_res.gpa;
     assign miss_d = d_valid_i && d_trans && !d_ok_o && !d_fault_o;
   end
 

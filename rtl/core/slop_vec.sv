@@ -407,12 +407,10 @@ module slop_vec
   logic        sat_int;
   /* verilator lint_off UNUSEDSIGNAL */
   always_comb begin
-    logic signed [127:0] w128;
-    logic [127:0] wv;
+    logic [64:0] w65;
     r_int = a;
     sat_int = 1'b0;
-    w128 = '0;
-    wv = '0;
+    w65 = '0;
     unique case (op_q)
       VOP_ADD: r_int = a + b;
       VOP_SUB: r_int = a - b;
@@ -432,44 +430,28 @@ module slop_vec
       VOP_ADC: r_int = a + b + {63'd0, s2_m_q};
       VOP_SBC: r_int = a - b - {63'd0, s2_m_q};
       VOP_MERGE: r_int = s2_m_q ? b : a;
-      VOP_SADD: r_int = sat_s(signed'({{64{a_s[63]}}, a_s}) +
-                              signed'({{64{b_s[63]}}, b_s}), sew_q, sat_int);
-      VOP_SADDU: r_int = sat_u({64'd0, a & ones_v} + {64'd0, b & ones_v},
-                               sew_q, sat_int);
-      VOP_SSUB: r_int = sat_s(signed'({{64{a_s[63]}}, a_s}) -
-                              signed'({{64{b_s[63]}}, b_s}), sew_q, sat_int);
+      VOP_SADD: r_int = sat_s65(signed'({a_s[63], a_s}) +
+                                signed'({b_s[63], b_s}), sew_q, sat_int);
+      VOP_SADDU: r_int = sat_u65({1'b0, a & ones_v} + {1'b0, b & ones_v},
+                                 sew_q, sat_int);
+      VOP_SSUB: r_int = sat_s65(signed'({a_s[63], a_s}) -
+                                signed'({b_s[63], b_s}), sew_q, sat_int);
       VOP_SSUBU: begin
-        wv = {64'd0, a & ones_v} - {64'd0, b & ones_v};
-        sat_int = wv[127];
-        r_int = sat_int ? 64'd0 : wv[63:0];
+        w65 = {1'b0, a & ones_v} - {1'b0, b & ones_v};
+        sat_int = w65[64];
+        r_int = sat_int ? 64'd0 : w65[63:0];
       end
-      VOP_AADD: begin
-        w128 = signed'({{64{a_s[63]}}, a_s}) + signed'({{64{b_s[63]}}, b_s});
-        wv = rnd_shift(128'(w128), 1, 1'b1, vxrm_q);
-        r_int = wv[63:0];
-      end
-      VOP_AADDU: begin
-        wv = rnd_shift({64'd0, a & ones_v} + {64'd0, b & ones_v}, 1, 1'b0,
-                       vxrm_q);
-        r_int = wv[63:0];
-      end
-      VOP_ASUB: begin
-        w128 = signed'({{64{a_s[63]}}, a_s}) - signed'({{64{b_s[63]}}, b_s});
-        wv = rnd_shift(128'(w128), 1, 1'b1, vxrm_q);
-        r_int = wv[63:0];
-      end
-      VOP_ASUBU: begin
-        wv = rnd_shift({64'd0, a & ones_v} - {64'd0, b & ones_v}, 1, 1'b0,
-                       vxrm_q);
-        r_int = wv[63:0];
-      end
+      VOP_AADD:  r_int = rnd_shift1({a_s[63], a_s} + {b_s[63], b_s}, vxrm_q);
+      VOP_AADDU: r_int = rnd_shift1({1'b0, a & ones_v} + {1'b0, b & ones_v}, vxrm_q);
+      VOP_ASUB:  r_int = rnd_shift1({a_s[63], a_s} - {b_s[63], b_s}, vxrm_q);
+      VOP_ASUBU: r_int = rnd_shift1({1'b0, a & ones_v} - {1'b0, b & ones_v}, vxrm_q);
       VOP_SSRL: begin
-        wv = rnd_shift({64'd0, a & ones_v}, int'(shamt), 1'b0, vxrm_q);
-        r_int = wv[63:0];
+        w65 = rnd_shift64(a & ones_v, shamt[5:0], 1'b0, vxrm_q);
+        r_int = w65[63:0];
       end
       VOP_SSRA: begin
-        wv = rnd_shift(128'(signed'(a_s)), int'(shamt), 1'b1, vxrm_q);
-        r_int = wv[63:0];
+        w65 = rnd_shift64(a_s, shamt[5:0], 1'b1, vxrm_q);
+        r_int = w65[63:0];
       end
       VOP_WADD, VOP_WADDW: r_int = a_s + b_s;
       VOP_WSUB, VOP_WSUBW: r_int = a_s - b_s;
@@ -478,11 +460,10 @@ module slop_vec
       VOP_WSUBU, VOP_WSUBUW: r_int = a - (b & ones_s);
       VOP_NSRL: r_int = a >> shamt_w;
       VOP_NSRA: r_int = 64'(signed'(a_s) >>> shamt_w);
-      VOP_NCLIP: r_int = sat_s(signed'(rnd_shift(128'(signed'(a_s)),
-                                                 int'(shamt_w), 1'b1, vxrm_q)),
-                               sew_q, sat_int);
-      VOP_NCLIPU: r_int = sat_u(rnd_shift({64'd0, a}, int'(shamt_w), 1'b0,
-                                          vxrm_q), sew_q, sat_int);
+      VOP_NCLIP: r_int = sat_s65(signed'(rnd_shift64(a_s, shamt_w[5:0], 1'b1, vxrm_q)),
+                                 sew_q, sat_int);
+      VOP_NCLIPU: r_int = sat_u65(rnd_shift64(a, shamt_w[5:0], 1'b0, vxrm_q),
+                                  sew_q, sat_int);
       VOP_EXT: r_int = imm_q[0] ? a_s : a;
       VOP_ID: r_int = 64'(s2_i_q);
       VOP_IOTA: r_int = 64'(cnt_q);
@@ -572,11 +553,9 @@ module slop_vec
   // nch+3 write.
   logic [6:0] mul_nch;
   assign mul_nch = (sew_q <= 3'd1) ? 7'd1 : (sew_q == 3'd2) ? 7'd2 : 7'd4;
-  logic [1:0]  mul_ci;
   logic [15:0] mul_chunk;
   logic [79:0] mul_pp;
-  assign mul_ci = 2'(mul_nch - s2_step_q);
-  assign mul_chunk = my_q[{mul_ci, 4'b0000} +: 16];
+  assign mul_chunk = my_q[63:48];
   assign mul_pp = 80'(mx_q) * 80'(mul_chunk);
   // Post-processing of the signed 128-bit product.
   logic [63:0] r_mul;
@@ -586,15 +565,20 @@ module slop_vec
     p = signed'(macc_q);
     sat_mul = 1'b0;
     unique case (op_q)
-      VOP_MULH, VOP_MULHU, VOP_MULHSU: r_mul = 64'(p >>> (7'd8 << sew_q));
+      VOP_MULH, VOP_MULHU, VOP_MULHSU: begin
+        unique case (sew_q)
+          3'd0: r_mul = {{56{p[15]}}, p[15:8]};
+          3'd1: r_mul = {{48{p[31]}}, p[31:16]};
+          3'd2: r_mul = {{32{p[63]}}, p[63:32]};
+          default: r_mul = p[127:64];
+        endcase
+      end
       VOP_MACC, VOP_WMACC, VOP_WMACCU, VOP_WMACCSU, VOP_WMACCUS:
         r_mul = old_el + p[63:0];
       VOP_NMSAC: r_mul = old_el - p[63:0];
       VOP_MADD: r_mul = p[63:0] + a;
       VOP_NMSUB: r_mul = a - p[63:0];
-      VOP_SMUL: r_mul = sat_s(signed'(rnd_shift(128'(p), (8 << sew_q) - 1,
-                                                1'b1, vxrm_q)),
-                              sew_q, sat_mul);
+      VOP_SMUL: r_mul = smul_rnd_sat(p, sew_q, vxrm_q, sat_mul);
       default: r_mul = p[63:0];  // vmul, vwmul*
     endcase
   end
@@ -1344,12 +1328,16 @@ module slop_vec
       if (s2_v_q && (s2_kind_q == K_ELEM)) begin
         if (is_mul) begin
           if (s2_step_q == 7'd0) begin
+            logic [63:0] my_abs;
+            my_abs = myn ? (64'd0 - myv) : myv;
             mx_q <= mxn ? (64'd0 - mxv) : mxv;
-            my_q <= myn ? (64'd0 - myv) : myv;
+            my_q <= (sew_q <= 3'd1) ? {my_abs[15:0], 48'd0} :
+                    (sew_q == 3'd2) ? {my_abs[31:0], 32'd0} : my_abs;
             mneg_q <= mxn ^ myn;
             macc_q <= '0;
           end else if (s2_step_q <= mul_nch) begin
-            macc_q <= (macc_q << 16) + {48'd0, mul_pp};
+            my_q <= {my_q[47:0], 16'd0};
+            macc_q <= {macc_q[111:0] + {48'd0, mul_pp[79:16]}, mul_pp[15:0]};
           end else if (s2_step_q == (mul_nch + 7'd1)) begin
             macc_q <= mneg_q ? (128'd0 - macc_q) : macc_q;
           end else if (s2_step_q == (mul_nch + 7'd2)) begin
