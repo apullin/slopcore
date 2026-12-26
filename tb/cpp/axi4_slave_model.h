@@ -59,31 +59,69 @@ class SparseMem {
     return a - it->first < it->second;
   }
   uint8_t Read(uint64_t a) const {
-    auto it = pages_.find(a >> 12);
-    return it == pages_.end() ? 0 : it->second[a & 0xFFF];
+    const uint8_t* p = Lookup(a >> 12);
+    return p == nullptr ? 0 : p[a & 0xFFF];
   }
   void Write(uint64_t a, uint8_t v) {
-    auto& p = pages_[a >> 12];
-    if (!p) p.reset(new uint8_t[4096]());
-    p[a & 0xFFF] = v;
+    Ensure(a >> 12)[a & 0xFFF] = v;
   }
   void WriteBlock(uint64_t a, const uint8_t* d, size_t n) {
-    for (size_t i = 0; i < n; ++i) Write(a + i, d[i]);
+    size_t i = 0;
+    while (i < n) {
+      const uint64_t addr = a + i;
+      const size_t off = addr & 0xFFF;
+      const size_t chunk = (n - i < 4096 - off) ? (n - i) : (4096 - off);
+      std::memcpy(Ensure(addr >> 12) + off, d + i, chunk);
+      i += chunk;
+    }
   }
   uint64_t Read64(uint64_t a) const {
+    if ((a & 0xFFF) <= 0xFF8) {
+      const uint8_t* p = Lookup(a >> 12);
+      if (p == nullptr) return 0;
+      uint64_t v = 0;
+      std::memcpy(&v, p + (a & 0xFFF), 8);
+      return v;
+    }
     uint64_t v = 0;
     for (int i = 0; i < 8; ++i) v |= uint64_t(Read(a + i)) << (8 * i);
     return v;
   }
   void Write64(uint64_t a, uint64_t v) {
+    if ((a & 0xFFF) <= 0xFF8) {
+      std::memcpy(Ensure(a >> 12) + (a & 0xFFF), &v, 8);
+      return;
+    }
     for (int i = 0; i < 8; ++i) Write(a + i, uint8_t(v >> (8 * i)));
   }
-  void Clear() { pages_.clear(); }
+  void Clear() {
+    pages_.clear();
+    mru_vpn_ = ~0ULL;
+    mru_page_ = nullptr;
+  }
   size_t Pages() const { return pages_.size(); }
 
  private:
+  const uint8_t* Lookup(uint64_t vpn) const {
+    if (vpn == mru_vpn_) return mru_page_;
+    auto it = pages_.find(vpn);
+    if (it == pages_.end()) return nullptr;
+    mru_vpn_ = vpn;
+    mru_page_ = it->second.get();
+    return mru_page_;
+  }
+  uint8_t* Ensure(uint64_t vpn) {
+    if (vpn == mru_vpn_ && mru_page_ != nullptr) return mru_page_;
+    auto& p = pages_[vpn];
+    if (!p) p.reset(new uint8_t[4096]());
+    mru_vpn_ = vpn;
+    mru_page_ = p.get();
+    return mru_page_;
+  }
   std::map<uint64_t, uint64_t> regions_;
   std::unordered_map<uint64_t, std::unique_ptr<uint8_t[]>> pages_;
+  mutable uint64_t mru_vpn_ = ~0ULL;
+  mutable uint8_t* mru_page_ = nullptr;
 };
 
 struct AxiConfig {

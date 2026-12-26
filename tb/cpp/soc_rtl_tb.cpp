@@ -241,15 +241,18 @@ int main(int argc, char** argv) {
         std::fflush(uart_log);
       }
       uart_out.push_back(char(tx_byte));
-      if (!exit_string.empty() &&
-          uart_out.find(exit_string) != std::string::npos) {
+      if (!exit_string.empty() && uart_out.size() >= exit_string.size() &&
+          uart_out.compare(uart_out.size() - exit_string.size(),
+                           exit_string.size(), exit_string) == 0) {
         std::fprintf(stderr, "\nSOC RTL TB PASS (exit string at %llu cycles)\n",
                      static_cast<unsigned long long>(cycle + 1));
         dut->final();
         return 0;
       }
       if (fail_at == 0 && !fail_string.empty() &&
-          uart_out.find(fail_string) != std::string::npos) {
+          uart_out.size() >= fail_string.size() &&
+          uart_out.compare(uart_out.size() - fail_string.size(),
+                           fail_string.size(), fail_string) == 0) {
         fail_at = cycle + 1;
       }
       if (fail_at != 0 && tx_byte == '\n') {

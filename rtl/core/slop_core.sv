@@ -2722,29 +2722,27 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   // fflags, store and VRF side effects) rides along in shadow
   // registers loaded under the pipeline registers' own update
   // conditions. Nothing here feeds back into the design; without
-  // the plusarg nothing is written. The plusarg is read only in builds
+  // the plusarg nothing is written. The block is compiled only in builds
   // with +define+SLOP_COMMIT_TRACE (core_tb, sim/Makefile): Verilator
   // aborts a $value$plusargs call in a harness that never called
-  // commandArgs (e.g. fpga_ocl_tb).
+  // commandArgs (e.g. fpga_ocl_tb), and non-trace builds skip elaborating
+  // the 32 KiB trace shadow arrays.
+`ifdef SLOP_COMMIT_TRACE
   int          tr_fd;
   initial begin
+    string path;
     tr_fd = 0;
-`ifdef SLOP_COMMIT_TRACE
-    begin
-      string path;
-      if ($value$plusargs("slop_trace=%s", path)) begin
-        tr_fd = $fopen(path, "w");
-        if (tr_fd == 0) $error("slop_core: cannot open trace file %s", path);
-      end
+    if ($value$plusargs("slop_trace=%s", path)) begin
+      tr_fd = $fopen(path, "w");
+      if (tr_fd == 0) $error("slop_core: cannot open trace file %s", path);
     end
-`endif
   end
   final if (tr_fd != 0) $fclose(tr_fd);
 
   logic [63:0] tr_cycle_q;
   always @(posedge clk_i or negedge rst_ni) begin
-    if (!rst_ni) tr_cycle_q <= 64'd0;
-    else         tr_cycle_q <= tr_cycle_q + 64'd1;
+    if (!rst_ni)         tr_cycle_q <= 64'd0;
+    else if (tr_fd != 0) tr_cycle_q <= tr_cycle_q + 64'd1;
   end
 
   // Shadow of the VRF: every write (vector unit or MEM
@@ -2753,7 +2751,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   logic [63:0] tr_vrf_q [256];
   initial for (int i = 0; i < 256; i++) tr_vrf_q[i] = 64'd0;
   always @(posedge clk_i) begin
-    if (vrf_we) begin
+    if ((tr_fd != 0) && vrf_we) begin
       for (int b = 0; b < 8; b++) begin
         if (vrf_wbe[b]) tr_vrf_q[vrf_wa][b*8 +: 8] <= vrf_wd[b*8 +: 8];
       end
@@ -2791,7 +2789,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   logic [63:0] tr_m_st_addr_q, tr_w_st_addr_q;
   logic [63:0] tr_m_st_data_q, tr_w_st_data_q;
   logic [1:0]  tr_m_st_size_q, tr_w_st_size_q;
-  always @(posedge clk_i) begin
+  always @(posedge clk_i) if (tr_fd != 0) begin
     if (trap_take || ex_advance) tr_x_vregs_q <= 32'd0;
     else                         tr_x_vregs_q <= tr_x_vregs_q | tr_vu_row;
     if (tr_adv) begin
@@ -2853,7 +2851,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   logic [255:0][63:0] tr_w_vsnap_q;
   initial for (int i = 0; i < 256; i++) tr_w_vsnap_q[i] = 64'd0;
   always @(posedge clk_i) begin
-    if (tr_adv && (tr_w_rows_next != 32'd0)) begin
+    if ((tr_fd != 0) && tr_adv && (tr_w_rows_next != 32'd0)) begin
       for (int i = 0; i < 256; i++) begin
         if (tr_w_rows_next[i / 8]) begin
           tr_w_vsnap_q[i] <= (vrf_we && (vrf_wa == 8'(i)))
@@ -2901,6 +2899,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
       end
     end
   end
+`endif
 `endif
 endmodule
 `default_nettype wire

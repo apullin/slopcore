@@ -482,7 +482,9 @@ int main(int argc, char** argv) {
         break;
       }
       if (pop && fail_at == 0 && !fail_string.empty() &&
-          uart_out.find(fail_string) != std::string::npos) {
+          uart_out.size() >= fail_string.size() &&
+          uart_out.compare(uart_out.size() - fail_string.size(),
+                           fail_string.size(), fail_string) == 0) {
         fail_at = cycle;
       }
       if (pop && fail_at != 0 && tx_byte == '\n') {
@@ -518,7 +520,9 @@ int main(int argc, char** argv) {
       }
       passed = passed || (tohost_result == 1) ||
                (!exit_string.empty() && pop &&
-                uart_out.find(exit_string) != std::string::npos);
+                uart_out.size() >= exit_string.size() &&
+                uart_out.compare(uart_out.size() - exit_string.size(),
+                                 exit_string.size(), exit_string) == 0);
     }
     if (phase == RUN && reset_mid != 0 && cycle - run_start == reset_mid) {
       std::fflush(stdout);

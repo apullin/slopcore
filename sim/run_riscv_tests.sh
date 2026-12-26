@@ -50,8 +50,44 @@ for f in "$BUILD/shim-src"/rv64mi/*.S "$BUILD/shim-src"/rv64si/*.S; do
       -e 's/sbadaddr/stval/g' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
 done
 
-pass=0 fail=0 total=0
-[ $# -ge 1 ] && echo "test,result,cycles" > "$1"
+JOBS=${JOBS:-$(n=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4); echo $(( n > 16 ? 16 : n )))}
+PAR_DIR="$BUILD/par"
+rm -rf "$PAR_DIR"
+mkdir -p "$PAR_DIR"
+cat > "$PAR_DIR/one.sh" <<'EOF'
+#!/usr/bin/env bash
+set -u
+idx=$1 name=$2 src=$3 elf=$4
+if [ ! -x "$elf" ]; then
+  # shellcheck disable=SC2086
+  $GCC $OPTS "$src" -o "$elf" || { echo "BUILD-FAIL $name" > "$PAR_DIR/$idx.err"; exit 0; }
+fi
+if [ -n "$FPGA_TB" ]; then
+  ${PREFIX}objcopy -O binary "$elf" "$elf.bin"
+  th=$(${PREFIX}nm "$elf" | awk '$3 == "tohost" { print "0x" $1 }')
+  # shellcheck disable=SC2086
+  out=$("$FPGA_TB" 20000000 --no-cache --load 0x80000000="$elf.bin" --tohost "$th" $FPGA_TB_ARGS 2>&1)
+elif [ "$name" = rv64ui-p-simple ]; then
+  # shellcheck disable=SC2086
+  out=$(COV_FILE=build/sim/cov_rvtest.dat "$CORE_TB" "$elf" 2000000 $CORE_TB_ARGS 2>&1)
+else
+  # shellcheck disable=SC2086
+  out=$("$CORE_TB" "$elf" 2000000 $CORE_TB_ARGS 2>&1)
+fi
+rc=$?
+cycles=$(echo "$out" | sed -n 's/.* \([0-9][0-9]*\) cycles.*/\1/p')
+if [ $rc -eq 0 ]; then
+  echo "PASS $name ($cycles cycles)" > "$PAR_DIR/$idx.out"
+  echo "$name,PASS,$cycles" > "$PAR_DIR/$idx.csv"
+else
+  printf '%s\nFAIL %s (%s cycles)\n' "$out" "$name" "$cycles" > "$PAR_DIR/$idx.out"
+  echo "$name,FAIL,$cycles" > "$PAR_DIR/$idx.csv"
+fi
+EOF
+chmod +x "$PAR_DIR/one.sh"
+export GCC OPTS PREFIX FPGA_TB FPGA_TB_ARGS CORE_TB CORE_TB_ARGS PAR_DIR
+
+idx=0
 for suite in rv64ui rv64um rv64ua rv64uf rv64ud rv64uc rv64mi rv64si; do
   case $suite in
     rv64mi|rv64si) SRCDIR=$BUILD/shim-src/$suite ;;
@@ -62,36 +98,31 @@ for suite in rv64ui rv64um rv64ua rv64uf rv64ud rv64uc rv64mi rv64si; do
     if [ -n "${RISCV_TESTS_LIST:-}" ]; then
       grep -qx "$name" "$RISCV_TESTS_LIST" || continue
     fi
-    elf=$BUILD/$name
-    if [ ! -x "$elf" ]; then
-      # shellcheck disable=SC2086
-      $GCC $OPTS "$src" -o "$elf" || { echo "BUILD-FAIL $name"; continue; }
-    fi
-    total=$((total + 1))
-    # One ELF run contributes coverage (notably the boot_pc_i
-    # pin, which directed binaries tie to 0).
-    if [ -n "$FPGA_TB" ]; then
-      ${PREFIX}objcopy -O binary "$elf" "$elf.bin"
-      th=$(${PREFIX}nm "$elf" | awk '$3 == "tohost" { print "0x" $1 }')
-      # shellcheck disable=SC2086
-      out=$("$FPGA_TB" 20000000 --no-cache --load 0x80000000="$elf.bin" \
-            --tohost "$th" $FPGA_TB_ARGS 2>&1)
-    elif [ "$name" = rv64ui-p-simple ]; then
-      out=$(COV_FILE=build/sim/cov_rvtest.dat "$CORE_TB" "$elf" 2000000 $CORE_TB_ARGS 2>&1)
-    else
-      out=$("$CORE_TB" "$elf" 2000000 $CORE_TB_ARGS 2>&1)
-    fi
-    rc=$?
-    cycles=$(echo "$out" | sed -n 's/.* \([0-9][0-9]*\) cycles.*/\1/p')
-    if [ $rc -eq 0 ]; then
-      pass=$((pass + 1)); res=PASS
-    else
-      fail=$((fail + 1)); res=FAIL
-      echo "$out"
-    fi
-    echo "$res $name ($cycles cycles)"
-    [ $# -ge 1 ] && echo "$name,$res,$cycles" >> "$1"
+    idx=$((idx + 1))
+    printf '%04d %s %s %s\n' "$idx" "$name" "$src" "$BUILD/$name" >> "$PAR_DIR/jobs.txt"
   done
+done
+
+if [ -f "$PAR_DIR/jobs.txt" ]; then
+  xargs -P "$JOBS" -L 1 "$PAR_DIR/one.sh" < "$PAR_DIR/jobs.txt"
+fi
+
+pass=0 fail=0 total=0
+[ $# -ge 1 ] && echo "test,result,cycles" > "$1"
+for ((k = 1; k <= idx; k++)); do
+  ks=$(printf '%04d' "$k")
+  if [ -f "$PAR_DIR/$ks.err" ]; then
+    cat "$PAR_DIR/$ks.err"
+    continue
+  fi
+  total=$((total + 1))
+  cat "$PAR_DIR/$ks.out"
+  row=$(cat "$PAR_DIR/$ks.csv")
+  case "$row" in
+    *,PASS,*) pass=$((pass + 1)) ;;
+    *)        fail=$((fail + 1)) ;;
+  esac
+  [ $# -ge 1 ] && echo "$row" >> "$1"
 done
 echo "riscv-tests rv64ui+um+ua+uf+ud+uc+mi+si${FPGA_TB:+ on $(basename "$FPGA_TB")}: $pass/$total PASS, $fail FAIL"
 [ "$fail" -eq 0 ] && [ "$total" -gt 0 ]

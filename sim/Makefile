@@ -15,17 +15,19 @@ BUILD  := $(ROOT)/build/sim
 OBJ    := $(BUILD)/obj
 
 VERILATOR ?= verilator
-# Verilator build/verilation jobs; 0 = all cores. CI sets VJOBS=1: Ubuntu's
-# Verilator 5.020 intermittently aborts with "attempted to destroy locked
-# Thread Pool" when verilating multi-threaded.
-VJOBS     ?= 0
-VFLAGS    := --cc --exe --build -j $(VJOBS) -Wall -Wno-DECLFILENAME \
+# Verilator build/verilation jobs. Default to min(nproc, 8) so multi-target
+# builds do not spawn 64+ concurrent g++ processes on large machines. CI sets
+# VJOBS=1: Ubuntu's Verilator 5.020 intermittently aborts with "attempted to
+# destroy locked Thread Pool" when verilating multi-threaded.
+VJOBS     ?= $(shell n=$$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4); echo $$(( n > 8 ? 8 : n )))
+CORE_JOBS ?= $(shell n=$$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4); echo $$(( n > 16 ? 16 : n )))
+VFLAGS    := --cc --exe --build -j $(VJOBS) --output-split 15000 -Wall -Wno-DECLFILENAME \
              --coverage-line --coverage-toggle --assert -I$(RTL) \
              -CFLAGS "-std=c++17 -O2" --Mdir
 # The platform harness writes no coverage; build it without the
 # (expensive) coverage instrumentation for long OS boots.
-VFLAGS_FAST := --cc --exe --build -j $(VJOBS) -Wall -Wno-DECLFILENAME --assert -O3 -I$(RTL) \
-               -CFLAGS "-std=c++17 -O2" --Mdir
+VFLAGS_FAST := --cc --exe --build -j $(VJOBS) --output-split 15000 -Wall -Wno-DECLFILENAME --assert -O3 -I$(RTL) \
+               -CFLAGS "-std=c++17 -O3" --Mdir
 PKG       := $(RTL)/slop_pkg.sv
 # `included by slop_fpu_pkg.sv and slop_fpu.sv (dependency only)
 FPU_INC   := $(RTL)/slop_fpu_ops.svh
@@ -595,7 +597,7 @@ $(BUILD)/fpga_top_tb_w512: $(ROOT)/tb/cpp/fpga_top_tb.cpp $(AXI_TB_H) $(FPGA_RTL
 	  -o $(abspath $@) $(FPGA_RTL) $(abspath $(ROOT)/tb/cpp/fpga_top_tb.cpp)
 # The F2 map (issues #65, #66): 512-bit AXI, 80 GiB RAM window (DDR4 64 GiB
 # at AXI 0 + HBM 16 GiB at AXI 0x10_0000_0000) over a sparse memory model.
-$(BUILD)/fpga_top_tb_f2: $(ROOT)/tb/cpp/fpga_top_tb.cpp $(AXI_TB_H) $(FPGA_RTL) $(FPU_INC) | $(BUILD) $(OBJ)
+$(BUILD)/fpga_top_tb_f2: $(ROOT)/tb/cpp/fpga_top_tb.cpp $(AXI_TB_H) $(FPGA_RTL) $(CPU_INC) | $(BUILD) $(OBJ)
 	$(VERILATOR) $(VFLAGS_FAST) $(OBJ)/fpgatop_f2 --top-module slop_fpga_top \
 	  -GAXI_DATA_W=512 "-GRAM_SIZE=64'h1400000000" \
 	  -CFLAGS -I$(abspath $(ROOT)/tb/cpp) -CFLAGS -DAXI_DW_BYTES=64 -CFLAGS -DSLOP_F2_MAP \
@@ -782,13 +784,11 @@ $(addprefix $(BUILD)/,$(addsuffix .bin,$(GEN_TESTS))): $(BUILD)/%.bin: $(GEN_S)/
 # latency/gaps/backpressure, and caches off (all accesses uncached
 # single beats, minimum latency).
 core: $(BUILD)/core_tb $(addprefix $(BUILD)/,$(addsuffix .bin,$(TESTS)))
-	bash $(ROOT)/sim/run_directed.sh rand $(CORE_RAND_ARGS)
-	bash $(ROOT)/sim/run_directed.sh nocache --no-cache
-
-# The same runs, one per CPU at a time (CORE_JOBS overrides).
-core-par: $(BUILD)/core_tb $(addprefix $(BUILD)/,$(addsuffix .bin,$(TESTS)))
 	JOBS=$(CORE_JOBS) bash $(ROOT)/sim/run_directed_par.sh rand $(CORE_RAND_ARGS)
 	JOBS=$(CORE_JOBS) bash $(ROOT)/sim/run_directed_par.sh nocache --no-cache
+
+# Alias kept for scripts calling core-par explicitly.
+core-par: core
 
 ## ---- M unit in COMB=1 (legacy single-cycle) mode: whole directed suite --
 # Proves the core still elaborates and runs with the combinational M
@@ -839,7 +839,7 @@ $(BUILD)/core_tb_xinit: $(ROOT)/tb/cpp/core_tb.cpp $(ROOT)/tb/cpp/mbus_model.h $
 
 core-xinit: $(BUILD)/core_tb_xinit $(addprefix $(BUILD)/,$(addsuffix .bin,$(TESTS)))
 	for s in 1 3; do \
-	  CORE_TB=./core_tb_xinit bash $(ROOT)/sim/run_directed.sh xinit$$s $(CORE_RAND_ARGS) \
+	  JOBS=$(CORE_JOBS) CORE_TB=./core_tb_xinit bash $(ROOT)/sim/run_directed_par.sh xinit$$s $(CORE_RAND_ARGS) \
 	    +verilator+rand+reset+2 +verilator+seed+$$s || exit 1; \
 	done
 
@@ -938,7 +938,7 @@ srammacro: $(addprefix $(BUILD)/vec_tb_,$(SRAM_MACROS)) $(addprefix $(BUILD)/cor
 	for m in $(SRAM_MACROS); do \
 	  ./vec_tb_$$m > srammacro.log 2>&1 || { cat srammacro.log; exit 1; }; \
 	  tail -1 srammacro.log | sed "s/$$/ [SRAM macro $$m]/"; \
-	  CORE_TB=./core_tb_$$m COV_PREFIX=nocov bash $(abspath $(ROOT))/sim/run_directed.sh $$m $(CORE_RAND_ARGS) \
+	  JOBS=$(CORE_JOBS) CORE_TB=./core_tb_$$m COV_PREFIX=nocov bash $(abspath $(ROOT))/sim/run_directed_par.sh $$m $(CORE_RAND_ARGS) \
 	    > srammacro_core_$$m.log 2>&1 || { tail -40 srammacro_core_$$m.log; exit 1; }; \
 	  echo "CORE TB PASS: $$(grep -c 'CORE TB PASS' srammacro_core_$$m.log) directed runs, 0 FAIL [SRAM macro $$m]"; \
 	  ./soc_rtl_tb_$$m 400000000 $(CORE_RAND_ARGS) \

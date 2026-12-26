@@ -61,15 +61,62 @@ constexpr uint64_t kDevBase = 0x20000000ULL;  // side-effect test device
 
 struct PagedMem {
   std::unordered_map<uint64_t, std::array<uint8_t, 4096>> pages;
-  uint8_t Rb(uint64_t a) const {
-    const auto it = pages.find(a >> 12);
-    return it == pages.end() ? 0 : it->second[a & 0xFFF];
+  mutable uint64_t mru_vpn = ~0ULL;
+  mutable std::array<uint8_t, 4096>* mru_page = nullptr;
+
+  PagedMem() = default;
+  PagedMem(const PagedMem& o) : pages(o.pages) {}
+  PagedMem& operator=(const PagedMem& o) {
+    if (this != &o) {
+      pages = o.pages;
+      mru_vpn = ~0ULL;
+      mru_page = nullptr;
+    }
+    return *this;
   }
-  void Wb(uint64_t a, uint8_t v) { pages[a >> 12][a & 0xFFF] = v; }
+
+  const std::array<uint8_t, 4096>* Lookup(uint64_t vpn) const {
+    if (vpn == mru_vpn) return mru_page;
+    const auto it = pages.find(vpn);
+    if (it == pages.end()) return nullptr;
+    mru_vpn = vpn;
+    mru_page = const_cast<std::array<uint8_t, 4096>*>(&it->second);
+    return mru_page;
+  }
+  std::array<uint8_t, 4096>& Ensure(uint64_t vpn) {
+    if (vpn == mru_vpn && mru_page != nullptr) return *mru_page;
+    auto& p = pages[vpn];
+    mru_vpn = vpn;
+    mru_page = &p;
+    return p;
+  }
+  uint8_t Rb(uint64_t a) const {
+    const auto* p = Lookup(a >> 12);
+    return p == nullptr ? 0 : (*p)[a & 0xFFF];
+  }
+  void Wb(uint64_t a, uint8_t v) { Ensure(a >> 12)[a & 0xFFF] = v; }
   uint64_t R64(uint64_t a) const {
+    if ((a & 0xFFF) <= 0xFF8) {
+      const auto* p = Lookup(a >> 12);
+      if (p == nullptr) return 0;
+      uint64_t v = 0;
+      std::memcpy(&v, p->data() + (a & 0xFFF), 8);
+      return v;
+    }
     uint64_t v = 0;
     for (int i = 7; i >= 0; --i) v = (v << 8) | Rb(a + uint64_t(i));
     return v;
+  }
+  void W64Masked(uint64_t base, uint8_t be, uint64_t wdata) {
+    auto& p = Ensure(base >> 12);
+    const size_t off = base & 0xFF8;
+    if (be == 0xFF) {
+      std::memcpy(p.data() + off, &wdata, 8);
+      return;
+    }
+    for (int i = 0; i < 8; ++i) {
+      if ((be & (1u << i)) != 0) p[off + size_t(i)] = static_cast<uint8_t>(wdata >> (8 * i));
+    }
   }
 };
 
@@ -228,12 +275,7 @@ int main(int argc, char** argv) {
           if ((a & ~7ull) == kDevBase + 0x10) dev_writes++;
           return;
         }
-        const uint64_t base = a & ~7ull;
-        for (int i = 0; i < 8; ++i) {
-          if ((be & (1u << i)) != 0) {
-            mem.Wb(base + uint64_t(i), static_cast<uint8_t>(wdata >> (8 * i)));
-          }
-        }
+        mem.W64Masked(a & ~7ull, be, wdata);
       });
 
   VerilatedContext context;
@@ -389,11 +431,7 @@ int main(int argc, char** argv) {
       }
       if (!elf_mode && daddr == kIrqCtlAddr) irq_ctl = wdata;
       const uint64_t base = daddr & ~7ull;
-      for (int i = 0; i < 8; ++i) {
-        if ((be & (1u << i)) != 0) {
-          arch.Wb(base + uint64_t(i), static_cast<uint8_t>(wdata >> (8 * i)));
-        }
-      }
+      arch.W64Masked(base, be, wdata);
       // htif_live: no HTIF verdict yet (after it, --drain only clocks on).
       const bool htif_live = elf_mode && htif_rc < 0;
       if (htif_live && htif_console && base == tohost_addr && (be & 0xF0) == 0) {
