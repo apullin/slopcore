@@ -1,9 +1,9 @@
 // slop_ooo_iq, the ALU queues of the planned out-of-order core: every
 // instruction that goes in leaves once, started or removed by a flush; not
 // before its operands are there; and in each queue the oldest one that has
-// them goes first. And what the other queues hear is right: an operand that
-// waits for what wait_o says is ready when its register is there, not
-// earlier and not later.
+// them goes first. The ALUs get what has started, and nothing else. And what
+// the other queues hear is right: an operand that waits for what wait_o says is
+// ready when its register is there, not earlier and not later.
 //
 // Watched are two instructions, any two of the same queue, and one operand,
 // any one of any instruction: A, a younger B, and O. Whatever is shown for
@@ -87,8 +87,9 @@ module fv_ooo_iq
   logic        o_q;
   wait_t       o_wait_q;
   logic        o_now_q;                                  // ready in this cycle if all bets are won
-  // Instructions in each queue
+  // Instructions in each queue; and whether one started in the last cycle
   logic [NUM_LANES-1:0][$clog2(ALUQ+1)-1:0] count_q;
+  logic [NUM_LANES-1:0]                     out_q;
 
   logic [NUM_LANES-1:0]      mark_a, mark_b;
   logic [NUM_LANES-1:0][2:0] mark_o;
@@ -216,6 +217,7 @@ module fv_ooo_iq
       a_out_q <= 1'b0;
       o_q <= 1'b0;
       count_q <= '0;
+      out_q <= '0;
       if (!rst_ni) begin
         a_was_q <= 1'b0;
         b_was_q <= 1'b0;
@@ -295,20 +297,23 @@ module fv_ooo_iq
         for (int l = 0; l < NUM_LANES; l++) in |= alu[l] && (uop_i[l].lane == BANK_W'(q));
         count_q[q] <= count_q[q] + $bits(count_q[q])'(in) -
                       ($bits(count_q[q])'($countones(places.gone[q])));
+        out_q[q] <= places.started[q] != '0;
       end
     end
   end
 
   // ---- What must hold ----
   // One label for each promise: Yosys does not take a label in a loop.
-  logic one, same, branch, place, other;
+  logic one, only, same, branch, place, other;
   always_comb begin
     one = 1'b1;
+    only = 1'b1;
     same = 1'b1;
     branch = 1'b1;
     place = 1'b1;
     for (int q = 0; q < NUM_LANES; q++) begin
       one &= $onehot0(places.started[q]);
+      only &= go[q].valid == out_q[q];
       if (a_out_q && a_queue_q[q]) begin
         same &= go[q].valid && (go[q].rob == a_go_q.rob) && (go[q].op == a_go_q.op) &&
                 (go[q].src == a_go_q.src) && (go[q].dst == a_go_q.dst) &&
@@ -325,6 +330,7 @@ module fv_ooo_iq
   assign held = a_ready && !a_paused && !a_start;
   always_comb if (started && rst_ni) begin
     a_one:     assert (one);
+    a_only:    assert (only);
     a_same:    assert (same);
     a_branch:  assert (branch);
     a_place:   assert (place);
