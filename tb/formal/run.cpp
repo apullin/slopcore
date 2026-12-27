@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -339,7 +340,8 @@ const vector<Proof> kProofs = {
 };
 
 string tools, build;
-int limit = 900;  // seconds for one answer
+using Clock = std::chrono::steady_clock;
+constexpr std::chrono::seconds kLimit{1800};  // for all answers that one step needs
 
 [[noreturn]] void fail(const string& msg) {
   std::fprintf(stderr, "formal: %s\n", msg.c_str());
@@ -386,11 +388,16 @@ struct Step {
   string config;
   const Bug* bug = nullptr;
   string dir = {};     // where its files are
+  Clock::time_point start = {};
 };
 struct Answer {
   bool ok;
   string text;
 };
+// Milliseconds until the step has used up its time.
+int64_t time_left(const Step& s) {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(s.start + kLimit - Clock::now()).count();
+}
 
 vector<string> files_of(const Proof& p) {
   vector<string> files = p.files;
@@ -486,10 +493,28 @@ vector<string> lines_of(const string& text) {
   return out;
 }
 
-string bitwuzla(const Step& s, const Smt& q, const string& name) {
+// One answer for each question, or fewer if the time is up.
+vector<string> bitwuzla(const Step& s, const Smt& q, const string& name,
+                        const std::function<bool(const string&)>& enough = nullptr) {
   const string file = s.dir + "/" + name + ".smt2";
   write(file, q.text);
-  return run(tools + "/bin/bitwuzla -t " + to_string(limit * 1000) + " " + file);
+  const int64_t left = time_left(s);
+  if (left <= 0) return {};
+  vector<string> got =
+      lines_of(run(tools + "/bin/bitwuzla -t " + to_string(left) + " " + file, nullptr, enough));
+  got.erase(std::find(got.begin(), got.end(), "unknown"), got.end());
+  return got;
+}
+// Those that are not proven: first what the solver found wrong or could not
+// read, then what it had no time for.
+string unproven(const vector<string>& names, const vector<string>& answers) {
+  string wrong, late;
+  for (size_t i = 0; i < names.size(); i++) {
+    const string got = i < answers.size() ? answers[i] : "";
+    if (got.empty()) late += " " + names[i];
+    else if (got != "unsat") wrong += " " + names[i] + (got == "sat" ? "" : " (" + got + ")");
+  }
+  return wrong + (late.empty() ? "" : " NO ANSWER IN TIME:" + late);
 }
 
 // Base: holds after the reset. Step: if everything holds in state s, it holds
@@ -506,32 +531,30 @@ Answer prove(const Step& s) {
   bool proven = count(base.asserts, 'a') > 0;
   string open;
   for (auto [q, state, name] : {std::tuple{&base, "s", "base"}, std::tuple{&step, "t", "step"}}) {
+    string left;
     if (s.proof->apart && q == &step) {
-      string left;
+      vector<string> answers;
       for (size_t i = 0; i < q->asserts.size(); i++) {
         Smt one = *q;
         one.ask("(not " + q->is("a " + to_string(i), state) + ")");
-        if (bitwuzla(s, one, name) != "unsat\n") left += " " + q->asserts[i];
+        const vector<string> got = bitwuzla(s, one, name);
+        answers.push_back(got.empty() ? "" : got[0]);
       }
-      if (!left.empty()) open += string(" ") + name + ":" + left;
-      proven &= left.empty();
-      continue;
+      left = unproven(q->asserts, answers);
+    } else {
+      Smt all = *q, each = *q;
+      all.ask("(not " + q->is("a", state) + ")");
+      left = unproven({"all"}, bitwuzla(s, all, name));
+      if (left == " all") {
+        for (size_t i = 0; i < q->asserts.size(); i++)
+          each.ask("(not " + q->is("a " + to_string(i), state) + ")");
+        const string names = unproven(q->asserts, bitwuzla(s, each, string(name) + "-each"));
+        if (!names.empty()) left = names;
+      }
     }
-    Smt all = *q, each = *q;
-    all.ask("(not " + q->is("a", state) + ")");
-    const string got = bitwuzla(s, all, name);
-    if (got == "unsat\n") continue;
+    if (left.empty()) continue;
     proven = false;
-    open += string(" ") + name + ":";
-    if (got != "sat\n") {
-      open += got.empty() ? " no answer in time" : " " + got;
-      continue;
-    }
-    for (size_t i = 0; i < q->asserts.size(); i++)
-      each.ask("(not " + q->is("a " + to_string(i), state) + ")");
-    const vector<string> answers = lines_of(bitwuzla(s, each, string(name) + "-each"));
-    for (size_t i = 0; i < answers.size() && i < q->asserts.size(); i++)
-      if (answers[i] != "unsat") open += " " + q->asserts[i];
+    open += string(" ") + name + ":" + left;
   }
   if (!proven) return {false, "NOT PROVEN" + open};
   return {true, to_string(count(base.asserts, 'a')) + " promises, " +
@@ -550,17 +573,16 @@ Answer cover(const Step& s) {
     else q.follows("s" + to_string(i - 1), now);
     for (size_t c = 0; c < names.size(); c++) q.ask(q.is("c " + to_string(c), now));
   }
-  write(s.dir + "/cover.smt2", q.text);
   std::set<string> open(names.begin(), names.end());
-  run(tools + "/bin/bitwuzla -t " + to_string(limit * 1000) + " " + s.dir + "/cover.smt2",
-      nullptr, [&](const string& out) {
-        const vector<string> got = lines_of(out);
-        if (got.back() == "sat") open.erase(names[(got.size() - 1) % names.size()]);
-        return open.empty();
-      });
+  const vector<string> answers = bitwuzla(s, q, "cover", [&](const string& out) {
+    const vector<string> got = lines_of(out);
+    if (got.back() == "sat") open.erase(names[(got.size() - 1) % names.size()]);
+    return open.empty();
+  });
   if (!names.empty() && open.empty()) return {true, to_string(names.size()) + " situations reached"};
   string text = names.empty() ? "NO SITUATIONS IN THE HARNESS" : "NOT REACHED";
   for (const string& name : open) text += " " + name;
+  if (answers.size() < size_t(s.proof->depth) * names.size()) text += ", NO ANSWER IN TIME";
   return {false, text};
 }
 
@@ -581,14 +603,17 @@ Answer bug(const Step& s) {
       // Each cycle alone: the later ones take long, and most bugs need only one.
       Smt one = q;
       one.ask("(not " + kept + "))");
-      if (bitwuzla(s, one, "deep") == "sat\n")
+      const vector<string> got = bitwuzla(s, one, "deep");
+      if (got == vector<string>{"sat"})
         return {true, "found " + to_string(i) + " cycles after a good state: " + s.bug->what};
+      if (got != vector<string>{"unsat"})
+        return {false, "NOT FOUND," + unproven({s.bug->what}, got)};
     }
     return {false, "NOT FOUND: " + s.bug->what};
   }
   model(s, true);
   const string out = run(tools + "/bin/yosys-abc -c \"read_aiger " + s.dir + "/model.aig; fold; strash; bmc3 -F " +
-                         to_string(s.proof->depth) + " -T " + to_string(limit) + "\"");
+                         to_string(s.proof->depth) + " -T " + to_string(time_left(s) / 1000) + "\"");
   write(s.dir + "/abc.log", out);
   const size_t at = out.find("asserted in frame ");
   if (at == string::npos) return {false, "NOT FOUND: " + s.bug->what};
@@ -653,9 +678,9 @@ int main(int argc, char** argv) {
       s.dir = build + "/" + s.proof->name + "-" + to_string(i) + "-" + s.kind;
       fs::remove_all(s.dir);
       fs::create_directories(s.dir);
-      const auto start = std::chrono::steady_clock::now();
+      s.start = Clock::now();
       const Answer a = s.kind == "prove" ? prove(s) : s.kind == "cover" ? cover(s) : bug(s);
-      const std::chrono::duration<double> took = std::chrono::steady_clock::now() - start;
+      const std::chrono::duration<double> took = Clock::now() - s.start;
       failed += !a.ok;
       const std::lock_guard<std::mutex> lock(print);
       std::printf("%s %-10s %-5s %5.0f s  %s%s\n", a.ok ? "ok  " : "FAIL", s.proof->name.c_str(),
