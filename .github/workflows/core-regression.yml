@@ -65,14 +65,8 @@ jobs:
           sudo apt-get install -y verilator ccache build-essential
           verilator --version
 
-      # The unit testbenches build without Python (#247). Ubuntu's Verilator
-      # calls it as /usr/bin/python3.
       - name: Replace python3 by a script that fails
-        run: |
-          printf '#!/bin/sh\necho "No Python here (#247): python3 $*" >&2\nexit 1\n' > "$RUNNER_TEMP/python3"
-          chmod +x "$RUNNER_TEMP/python3"
-          sudo ln -sf "$RUNNER_TEMP/python3" /usr/bin/python3
-          if python3 -c "print(1)"; then exit 1; fi
+        uses: ./.github/actions/no-python
 
       - name: Cache compiled C++
         uses: actions/cache@v4
