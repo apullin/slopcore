@@ -296,7 +296,7 @@ module fv_ooo_rename import slop_ooo_pkg::*; #(
       s_take += store_t'(com[l] && w.is_store);
       commit[l] = '{valid: com[l], writes: w.writes, fpd: w.fpd,
                     rd: w.fpd ? rd_f[l] : rd_x[l],
-                    is_store: w.is_store, is_branch: 1'b0, is_load: 1'b0};
+                    is_store: w.is_store, is_branch: 1'b0, is_load: 1'b0, is_call: 1'b0};
     end
   end
   always_comb begin

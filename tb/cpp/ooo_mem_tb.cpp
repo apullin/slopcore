@@ -77,7 +77,7 @@ namespace writes_ { enum { valid, fp, tag, data }; using T = Packed<1, 1, 6, 64>
 namespace report { enum { valid, at, done, shut, fail }; using T = Packed<1, 5, 1, 1, 1>; }
 namespace page_ask { enum { valid, is_store, store, vpage }; using T = Packed<1, 1, 4, 52>; }
 namespace page { enum { valid, vpage, page, load_ok, store_ok, store_no }; using T = Packed<1, 52, 44, 1, 1, 1>; }
-namespace commit { enum { valid, writes, fpd, rd, is_store, is_branch, is_load }; using T = Packed<1, 1, 1, 5, 1, 1, 1>; }
+namespace commit { enum { valid, writes, fpd, rd, is_store, is_branch, is_load, is_call }; using T = Packed<1, 1, 1, 5, 1, 1, 1, 1>; }
 namespace put { enum { valid, addr, bytes, data }; using T = Packed<1, 53, 8, 64>; }
 namespace left { enum { load, load_rob, store }; using T = Packed<1, 6, 4>; }
 

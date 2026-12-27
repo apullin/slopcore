@@ -106,7 +106,9 @@ module slop_ooo_rob
       in_open[l] = uop_i[l].d.unit inside {U_BRANCH, U_LOAD, U_STORE, U_HEAD, U_STOP};
       in[l].commit = '{valid: 1'b0, writes: uop_i[l].d.writes, fpd: uop_i[l].d.fpd,
                        rd: uop_i[l].d.rd, is_store: uop_i[l].d.unit == U_STORE,
-                       is_branch: uop_i[l].d.unit == U_BRANCH, is_load: uop_i[l].d.unit == U_LOAD};
+                       is_branch: uop_i[l].d.unit == U_BRANCH, is_load: uop_i[l].d.unit == U_LOAD,
+                       is_call: (uop_i[l].d.insn[6:0] == 7'b1101111) &&
+                                (uop_i[l].d.rd inside {5'd1, 5'd5})};
       in[l].at_head = uop_i[l].d.unit inside {U_HEAD, U_STOP};
       in[l].pc = uop_i[l].d.pc;
     end

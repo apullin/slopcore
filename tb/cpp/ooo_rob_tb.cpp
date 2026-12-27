@@ -29,9 +29,11 @@ struct Insn {
   bool writes = false, fpd = false;
   int rd = 0;
   uint64_t pc = 0;
+  uint32_t insn = 0;
   bool done = false, open = false, failed = false;
   std::vector<Report> still;      // the reports that are still to come, in this order
   bool Fp() const { return writes && fpd; }
+  bool Call() const { return (insn & 127) == 0x6F && (rd == 1 || rd == 5); }
 };
 struct Inputs {
   std::vector<Insn> group;
@@ -54,7 +56,7 @@ static Vslop_ooo_rob_top* dut;
 static std::deque<Insn> window;   // as the circuit's registers have it
 static int free_place = 0;        // behind the last one that went in
 static long retired = 0, together = 0, fp_alone = 0, branch_alone = 0, wrong = 0, redone = 0,
-            by_head = 0, full = 0, one_free = 0, idle = 0, late_groups = 0, late_reports = 0,
+            by_head = 0, full = 0, one_free = 0, idle = 0, late_groups = 0, late_reports = 0, calls = 0,
             twice = 0, all_five = 0, others = 0, needless = 0;
 
 static int After(int rob) {
@@ -81,6 +83,7 @@ static void Drive(const Inputs& in) {
     Put(dut->in_fpd_i, l, 1, v ? x.fpd : Rnd(2));
     Put(dut->in_rd_i, l * 5, 5, v ? uint64_t(x.rd) : Rnd(32));
     Put(dut->in_pc_i, l * 64, 64, x.pc);
+    Put(dut->in_insn_i, l * 32, 32, x.insn);
   }
   for (int k = 0; k < kReporters; k++) {
     const bool v = in.said[k];
@@ -170,6 +173,8 @@ static void Compare(const Outputs& want) {
     Check("is_store", l, Get(dut->com_is_store_o, l, 1), x.unit == kStore);
     Check("is_branch", l, Get(dut->com_is_branch_o, l, 1), x.unit == kBranch);
     Check("is_load", l, Get(dut->com_is_load_o, l, 1), x.unit == kLoad);
+    Check("is_call", l, Get(dut->com_is_call_o, l, 1), x.Call());
+    calls += x.Call();
   }
   retired += long(want.retired.size());
   together += want.retired.size() == kLanes;
@@ -221,8 +226,10 @@ static Insn NewInsn(const Mix& mix, int rob) {
   x.unit = Unit(u);
   x.writes = Rnd(2);
   x.fpd = Percent(mix.fp);
-  x.rd = int(Rnd(32));
+  x.rd = int(Rnd(2) ? Rnd(32) : Rnd(8));
   x.pc = rng();
+  x.insn = uint32_t(rng());
+  if (Rnd(2)) x.insn = (x.insn & ~127u) | 0x6F;    // JAL
   x.done = x.unit == kNone;
   const bool fails = Percent(mix.fail), wrong_way = Rnd(2);
   switch (x.unit) {
@@ -326,6 +333,7 @@ int main(int argc, char** argv) {
   Happened("times two together", together);
   Happened("times one had to wait, because both write an f register", fp_alone);
   Happened("times one had to wait, because both are branches", branch_alone);
+  Happened("direct calls that retired", calls);
   Happened("flushes behind one that retired", wrong);
   Happened("flushes without a commit", redone);
   Happened("flushes that the head caused", by_head);

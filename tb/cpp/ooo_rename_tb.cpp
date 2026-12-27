@@ -30,7 +30,7 @@ enum Dec { dValid, dUnit, dOp, dBars, dUses1, dUses2, dUses3, dFp1, dFp2, dWrite
 constexpr int kDecBits[kDecFields] = {1, 3, 7, 1, 1, 1, 1, 1, 1, 1, 1, 5, 5, 5, 5, 1, 64, 12, 64, 1, 4, 64, 1, 32};
 constexpr int kReg = 1 + 2 + 6, kSource = 2 + kReg;       // reg_t, source_t
 constexpr int kBehindDec = 2 + 6 + 4 + 3 * kSource + kReg;  // uop_t: lane, rob, store, src, dst
-constexpr int kCommit = 10, kFlush = 67, kResolve = 71;
+constexpr int kCommit = 11, kFlush = 67, kResolve = 71;
 constexpr int DecLsb(int field) {
   int lsb = 0;
   for (int f = field + 1; f < kDecFields; f++) lsb += kDecBits[f];
@@ -242,13 +242,13 @@ static void Drive(const Inputs& in) {
     for (int f = 0; f < kDecFields; f++)
       Put(dut->dec_i, l * kDec + DecLsb(f), kDecBits[f], valid ? program[size_t(l)].f[f] : rng());
     Put(dut->dec_i, l * kDec + DecLsb(dValid), 1, valid);
-    // {valid, writes, fpd, rd, is_store, is_branch, is_load}
+    // {valid, writes, fpd, rd, is_store, is_branch, is_load, is_call}
     const bool commits = l < in.commits;
     const Insn x = commits ? window[size_t(l)].d : Insn();
     uint64_t c = rng();
     if (commits)
-      c = x.f[dWrites] << 9 | x.f[dFpd] << 8 | x.f[dRd] << 3 | uint64_t(x.unit() == kStore) << 2 |
-          uint64_t(x.unit() == kBranch) << 1 | uint64_t(x.unit() == kLoad);
+      c = x.f[dWrites] << 10 | x.f[dFpd] << 9 | x.f[dRd] << 4 | uint64_t(x.unit() == kStore) << 3 |
+          uint64_t(x.unit() == kBranch) << 2 | uint64_t(x.unit() == kLoad) << 1 | (rng() & 1);
     Put(dut->commit_i, l * (kCommit + 1), kCommit, c);
     Put(dut->commit_i, l * (kCommit + 1) + kCommit, 1, commits);
   }

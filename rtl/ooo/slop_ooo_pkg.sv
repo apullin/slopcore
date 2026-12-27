@@ -331,6 +331,7 @@ package slop_ooo_pkg;
     logic       is_store;         // store queue: the oldest store that was not final is final
     logic       is_branch;        // predictors: learn from the oldest branch, its number is free. One per cycle
     logic       is_load;          // event counters
+    logic       is_call;          // jump predictor: a direct call, JAL with rd x1 or x5
   } commit_t;
 
   // ------------------------------------------------------------

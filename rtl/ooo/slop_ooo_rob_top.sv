@@ -16,6 +16,7 @@ module slop_ooo_rob_top
     input  wire  [NUM_LANES-1:0]            in_fpd_i,
     input  wire  [NUM_LANES-1:0][4:0]       in_rd_i,
     input  wire  [NUM_LANES-1:0][63:0]      in_pc_i,
+    input  wire  [NUM_LANES-1:0][31:0]      in_insn_i,
     input  wire  [NUM_LANES+2:0]            rep_valid_i,
     input  wire  [NUM_LANES+2:0][ROB_W-1:0] rep_at_i,
     input  wire  [NUM_LANES+2:0]            rep_done_i,
@@ -32,6 +33,7 @@ module slop_ooo_rob_top
     output logic [NUM_LANES-1:0]            com_is_store_o,
     output logic [NUM_LANES-1:0]            com_is_branch_o,
     output logic [NUM_LANES-1:0]            com_is_load_o,
+    output logic [NUM_LANES-1:0]            com_is_call_o,
     output wire                             flush_valid_o,
     output wire                             flush_steer_o,
     output wire  [63:0]                     flush_pc_o,
@@ -58,6 +60,7 @@ module slop_ooo_rob_top
       uop[l].d.fpd    = in_fpd_i[l];
       uop[l].d.rd     = in_rd_i[l];
       uop[l].d.pc     = in_pc_i[l];
+      uop[l].d.insn   = in_insn_i[l];
       uop[l].rob      = in_rob_i[l];
       com_valid_o[l]     = commit[l].valid;
       com_writes_o[l]    = commit[l].writes;
@@ -66,6 +69,7 @@ module slop_ooo_rob_top
       com_is_store_o[l]  = commit[l].is_store;
       com_is_branch_o[l] = commit[l].is_branch;
       com_is_load_o[l]   = commit[l].is_load;
+      com_is_call_o[l]   = commit[l].is_call;
     end
     for (int k = 0; k < int'(NUM_LANES) + 3; k++) begin
       report[k] = '{valid: rep_valid_i[k], at: rep_at_i[k], done: rep_done_i[k],
