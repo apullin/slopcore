@@ -51,7 +51,7 @@ rm_name() { case $1 in 0) echo RNE;; 1) echo RTZ;; 2) echo RDN;; 3) echo RUP;;
 # Byte-compare generator output with testfloat_gen: the first
 # VAL_LINES lines in every rounding mode for both formats, a deep
 # window restored from a checkpoint, and the fpu_tb line format
-# against scripts/testfloat_fpu_vectors.py.
+# against scripts/testfloat_fpu_vectors.cpp.
 validate() {
   local n=${VAL_LINES:-20000000} f m lo w
   for f in 32 64; do
@@ -62,8 +62,8 @@ validate() {
     done
     cmp <("$OUT/tf_l2_f$f" tb 0 "$SEED" 0 500000 1 fma) \
         <("$GEN" -level 2 -seed "$SEED" -rnear_even "f${f}_mulAdd" | head -n 1000000 |
-          python3 -I scripts/testfloat_fpu_vectors.py "f${f}_mulAdd" near_even) \
-      && echo "validate f${f}_mulAdd tb-format first 1000000 lines: identical to testfloat_fpu_vectors.py"
+          build/tools/testfloat_fpu_vectors "f${f}_mulAdd" near_even) \
+      && echo "validate f${f}_mulAdd tb-format first 1000000 lines: identical to testfloat_fpu_vectors"
   done
   # Deep windows: 2,000,000 lines starting at pair VAL_DEEP_<fmt>
   # (line 2*lo+1), generator state from a checkpoint file.

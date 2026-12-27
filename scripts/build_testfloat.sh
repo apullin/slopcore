@@ -3,7 +3,7 @@
 # Generates level-1 RNE vectors with testfloat_gen (Berkeley
 # SoftFloat/TestFloat 3e, RISCV specialization, built host-side in
 # Docker), emits bare-metal checker assembly via
-# scripts/testfloat_cva6.py, compiles with the host RISC-V GCC, and
+# scripts/testfloat_cva6.cpp, compiles with the host RISC-V GCC, and
 # stages ELFs under third_party/cva6/testfloat-elfs/ for the batch
 # runner: ELF_SUBDIR=testfloat-elfs ./scripts/cva6_docker.sh regression
 set -euo pipefail
@@ -27,6 +27,7 @@ if [ ! -x "$GEN" ]; then
     cp ../Linux-RISCV64-GCC/platform.h . && make -j4 testfloat_gen EXE= LINK="cc -o \$@" >/dev/null'
 fi
 [ -x "$GEN" ] || { echo "testfloat_gen build failed"; exit 1; }
+make -s build/tools/testfloat_cva6
 mkdir -p build/testfloat third_party/cva6/testfloat-elfs
 # Optional non-RNE rounding pass: RMODE=rtz|rdn|rup|rmm stages
 # tf-<op>_<rmode> ELFs generated with the matching testfloat_gen flag.
@@ -45,7 +46,7 @@ for op in $OPS; do
   docker run --rm -v "$PWD/$TP:/tp" ubuntu:24.04 bash -lc \
     "cd /tp/berkeley-testfloat-3/build/HostRISCV && ./testfloat_gen -level 1 -seed $SEED $GEN_RFLAG $op" \
     > "build/testfloat/$op$SUFFIX.txt"
-  python3 scripts/testfloat_cva6.py "$op" $GEN_RMARG --max-cases "$MAX_CASES" \
+  build/tools/testfloat_cva6 "$op" $GEN_RMARG --max-cases "$MAX_CASES" \
     < "build/testfloat/$op$SUFFIX.txt" > "build/testfloat/tf-$op$SUFFIX.S"
   riscv64-elf-gcc -nostdlib -nostartfiles -march=rv64imafdc -mabi=lp64d \
     -T sw/testfloat/link.ld "build/testfloat/tf-$op$SUFFIX.S" -o "build/testfloat/tf-$op$SUFFIX" 2>/dev/null
