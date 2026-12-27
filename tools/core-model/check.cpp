@@ -110,6 +110,28 @@ int CheckKnown(const Config& c, bool print) {
   return failed;
 }
 
+// Today's core: an interrupt behind a division waits until the division is done.
+int CheckInterruptedDivision() {
+  constexpr int kRounds = 1000, kFast = 5, kSlow = 35;
+  uint64_t cycles[2];
+  for (int slow = 0; slow < 2; slow++) {
+    Program p;
+    p.trace.name = "interrupted divisions";
+    for (int i = 0; i < kRounds; i++) {
+      p.pc = 0x80000000;  // always the same, so that it is in the cache
+      Add(&p, Div(5, 4), slow ? kSlow : kFast);
+      Add(&p, Addi(6, 0));
+      p.trace.insts.back().trap = true;
+    }
+    Link(&p.trace);
+    const Result r = Run(p.trace, FromPreset("today"));
+    cycles[slow] = r.retire[2 * kRounds - 1] - r.retire[1];
+  }
+  if (cycles[1] - cycles[0] == (kSlow - kFast) * (kRounds - 1)) return 0;
+  std::printf("FAIL today interrupted divisions: %" PRIu64 " and %" PRIu64 " cycles\n", cycles[0], cycles[1]);
+  return 1;
+}
+
 // ---- Predictors on patterns they have to learn ----
 
 // Wrong guesses in the last 700 of 7,000 rounds.
@@ -271,7 +293,7 @@ int CheckSteps(const std::vector<Trace>& traces, const Config& start, bool print
 }  // namespace
 
 int Check(const std::vector<Trace>& traces) {
-  int failed = CheckPredictors() + CheckSteps(traces, FromPreset("today"), true);
+  int failed = CheckPredictors() + CheckInterruptedDivision() + CheckSteps(traces, FromPreset("today"), true);
   for (const char* name : {"ooo2", "ooo3", "ooo4", "design"}) {
     const Config c = FromPreset(name);
     failed += CheckKnown(c, true) + CheckSteps(traces, c, true);

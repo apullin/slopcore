@@ -83,14 +83,16 @@ Predictor MakePredictor(const PredictorConfig& cfg) {
   const size_t colon = cfg.direction.find(':');
   const std::string kind = cfg.direction.substr(0, colon);
   const size_t n = colon == std::string::npos ? 1 : std::atoi(cfg.direction.c_str() + colon + 1);
-  if (n == 0 || (n & (n - 1)) != 0 || cfg.returns < 1) {
+  const size_t plus = cfg.direction.find('+');
+  const size_t fast = plus == std::string::npos ? 64 : std::atoi(cfg.direction.c_str() + plus + 1);
+  if (n == 0 || (n & (n - 1)) != 0 || fast == 0 || (fast & (fast - 1)) != 0 || cfg.returns < 1) {
     std::fprintf(stderr, "core-model: bad predictor %s\n", cfg.direction.c_str());
     std::exit(2);
   }
   p.kind = Predictor::kCounters;
   if (kind == "ahead") {
     p.kind = Predictor::kAhead;
-    p.ahead = Bpred(n);
+    p.ahead = Bpred(n, false, fast);
   } else if (kind == "perfect") p.kind = Predictor::kPerfect;
   else if (kind == "gshare") p.kind = Predictor::kGshare;
   else if (kind == "tage") p.lengths = {6, 18, 54, 128};

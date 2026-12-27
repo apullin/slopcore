@@ -41,7 +41,8 @@ struct Fill {
 struct Memory {
   MemoryConfig cfg;
   int misses, victim;
-  Cache l1i, l1d, l2, tlb;
+  Cache l1i, l1d, l2;
+  Tlb tlb;
   std::deque<Fill> fills;
   uint64_t bus_free = 0, walker_free = 0;
   Events seen = {0, 0, 0};
@@ -69,7 +70,7 @@ uint64_t Refill(Memory* m, Cache* l1, uint64_t line, uint64_t now) {
   const uint64_t ready = first_beat + kBeats + 1;
   m->bus_free = first_beat + kBeats;
   if (dirty && m->victim != kVictimFirst)
-    m->bus_free += kBeats + (m->victim == kVictimBehind ? lat : 0);
+    m->bus_free += kBeats + (m->victim != kVictimBehind ? 0 : m->cfg.l2 ? m->cfg.l2lat : lat);
   m->fills.push_back({line, ready});
   return ready;
 }
@@ -101,14 +102,15 @@ void MarkDirty(Memory* m, uint64_t line) {
 
 // When the translation is there.
 uint64_t Translate(Memory* m, const Inst& x, uint64_t va, uint64_t asid, uint64_t now) {
-  const uint64_t page = Tagged(va, asid) >> PageShift(va);
-  if (x.priv == 3 || !m->cfg.tlb || Find(&m->tlb, page)) return now;
+  const uint64_t page = PageOf(va, asid);
+  if (x.priv == 3 || !m->cfg.tlb || Find(&m->tlb.first, page)) return now;
+  if (FromSecond(&m->tlb, page)) return now + kTlb2Lat;
   uint64_t at = std::max(now, m->walker_free);
   for (int level = 2; level >= LeafLevel(va); level--)
     at = 1 + LookupWait(m, &m->l1d, PteAddress(va, level) >> kLineShift, at + 1, &m->seen.dmiss);
   m->seen.walks++;
   m->walker_free = at;
-  Insert(&m->tlb, page);
+  InsertBoth(&m->tlb, page);
   return at;
 }
 
@@ -162,8 +164,7 @@ Scalars ScalarsOf(const Inst& x) {
 bool RestartsFetch(const Inst& x, const OooConfig& cfg) {
   if (x.cls != kCsr || !cfg.head) return x.cls == kSystem;
   const uint32_t csr = x.insn >> 20;
-  const bool write = (x.insn >> 12 & 3) == 1 || (x.insn >> 15 & 31) != 0;
-  return write && (csr == 0x180 || csr == 0x100 || csr == 0x300 || (csr >= 0x3a0 && csr < 0x3f0));
+  return ChangesFetch(x) || (WritesCsr(x) && (csr == 0x100 || csr == 0x300));
 }
 
 int AloneCycles(const std::vector<Inst>& in, size_t i, const OooConfig& cfg) {
@@ -208,15 +209,15 @@ Result RunOoo(const Trace& t, const OooConfig& cfg) {
 
   Predictor pred = MakePredictor(cfg.pred);
   std::vector<Guess> guess(n);
-  std::vector<uint64_t> btb(cfg.btb, kNever);
+  Cache btb = MakeCache(cfg.btb / cfg.btbways, cfg.btbways);
   Memory mem;
   mem.cfg = cfg.mem;
   mem.misses = cfg.misses;
   mem.victim = cfg.victim;
-  mem.l1i = MakeCache(cfg.mem.icache * 1024 / 64 / cfg.mem.iways, cfg.mem.iways);
-  mem.l1d = MakeCache(cfg.mem.dcache * 1024 / 64 / cfg.mem.dways, cfg.mem.dways);
+  mem.l1i = MakeCache(cfg.mem.icache * 1024 / 64 / cfg.mem.iways, cfg.mem.iways, cfg.mem.used);
+  mem.l1d = MakeCache(cfg.mem.dcache * 1024 / 64 / cfg.mem.dways, cfg.mem.dways, cfg.mem.used);
   if (cfg.mem.l2) mem.l2 = MakeCache(cfg.mem.l2 * 1024 / 64 / cfg.mem.l2ways, cfg.mem.l2ways);
-  mem.tlb = MakeCache(1, std::max(1, cfg.mem.tlb));
+  mem.tlb = MakeTlb(cfg.mem.tlb, cfg.mem.tlb2, cfg.mem.fence);
 
   // Everything between fetch and retirement, by index.
   size_t ring = 256;
@@ -325,7 +326,8 @@ Result RunOoo(const Trace& t, const OooConfig& cfg) {
         open_at = now + cfg.flush;
       }
       if (x.rd != 0 && x.rd < 32) regs--;
-      if (x.cls == kCsr && x.insn >> 20 == 0x180) asid = x.aux >> 44 & 0xffff;
+      if (WritesSatp(x)) asid = x.aux >> 44 & 0xffff;
+      if (IsSfence(x.insn)) Fence(&mem.tlb, x, asid);
       Train(&pred, x, guess[i]);
       r.retire[i] = now;
       r.done[i] = at(i).done;
@@ -652,9 +654,9 @@ Result RunOoo(const Trace& t, const OooConfig& cfg) {
         break;
       }
       if (x.taken) {
-        uint64_t* target = &btb[(x.pc >> 1) % btb.size()];
-        const bool known = *target == x.pc || pred.kind == Predictor::kPerfect;
-        *target = x.pc;
+        const bool found = Find(&btb, x.pc >> 1);
+        const bool known = found || pred.kind == Predictor::kPerfect;
+        if (!found) Insert(&btb, x.pc >> 1);
         if (!known) resume = now + cfg.btbmiss + crosses;
         else if (crosses) resume = now + 2;
         if (!known || crosses || ++jumps == cfg.jumps || fetched == n) break;

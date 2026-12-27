@@ -26,8 +26,11 @@ std::map<std::string, Option> Options(Config* c) {
   std::map<std::string, Option> all = {
       {"indirect", {&p->indirect, 0}}, {"returns", {&p->returns, 1}},
       {"icache", {&m->icache, small}}, {"iways", {&m->iways, 1}},
-      {"dcache", {&m->dcache, small}}, {"dways", {&m->dways, 1}},
+      {"dcache", {&m->dcache, small}}, {"dways", {&m->dways, 1}}, {"used", {&m->used, 0}},
       {"lat", {&m->lat, 1}},           {"tlb", {&m->tlb, 0}},
+      {"tlb2", {&m->tlb2, 0}},         {"fence", {&m->fence, 0}},
+      {"l2", {&m->l2, 0}},             {"l2ways", {&m->l2ways, 1}},
+      {"l2lat", {&m->l2lat, 1}},
   };
   InOrderConfig* i = &c->in;
   OooConfig* o = &c->out;
@@ -35,6 +38,7 @@ std::map<std::string, Option> Options(Config* c) {
       {"lanes", {&i->lanes, 1}}, {"btb", {&i->btb, 1}},   {"queue", {&i->queue, 2}},
       {"front", {&i->front, 0}}, {"load", {&i->load, 2}}, {"mul", {&i->mul, 1}},
       {"mulh", {&i->mulh, 1}},   {"victim", {&i->victim, 0}},
+      {"btbways", {&i->btbways, 1}}, {"btbkeep", {&i->btbkeep, 0}},
   };
   const std::map<std::string, Option> out_of_order = {
       {"width", {&o->width, 1}},           {"fetch", {&o->fetch, 4}},
@@ -49,8 +53,7 @@ std::map<std::string, Option> Options(Config* c) {
       {"alu", {&o->alu, 1}},               {"load", {&o->load, 1}},
       {"mul", {&o->mul, 1}},               {"recover", {&o->recover, 1}},
       {"misses", {&o->misses, 1}},         {"victim", {&o->victim, 0}},
-      {"l2", {&m->l2, 0}},                 {"l2ways", {&m->l2ways, 1}},
-      {"l2lat", {&m->l2lat, 1}},           {"pairbranch", {&o->pairbranch, 0}},
+      {"pairbranch", {&o->pairbranch, 0}},
       {"wholegroup", {&o->wholegroup, 0}}, {"guessstores", {&o->guessstores, 0}},
       {"halves", {&o->halves, 0}},         {"early", {&o->early, 0}},
       {"plantbug", {&o->plantbug, 0}},     {"lag", {&o->lag, 0}},
@@ -60,7 +63,7 @@ std::map<std::string, Option> Options(Config* c) {
       {"utlb", {&o->utlb, 0}},             {"clmul", {&o->clmul, 0}},
       {"clmulbusy", {&o->clmulbusy, 1}},   {"blocking", {&o->blocking, 0}},
       {"sure", {&o->sure, 0}},             {"learn", {&o->learn, 0}},
-      {"turn", {&o->turn, 0}},
+      {"turn", {&o->turn, 0}},             {"btbways", {&o->btbways, 1}},
   };
   const auto& own = c->ooo ? out_of_order : in_order;
   all.insert(own.begin(), own.end());
