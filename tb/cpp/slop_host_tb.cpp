@@ -11,7 +11,9 @@
 //   - slop_host touches the memory only while the SoC is held in reset,
 //   - FENCE.I alone leaves dirty lines in the cache, and without --l2 there
 //     are none,
-//   - a disk file is not touched if the write-back fails or never ends.
+//   - a disk file is not touched if a line that is written back meets a
+//     memory error, during the run or when the SoC is held, or if the
+//     write-back never ends.
 //
 // Usage: slop_host_tb PROGRAM DISK_KIB [--axi-lat A:B] [--axi-gap N]
 //          [--axi-ready PCT] [--axi-seed S]
@@ -33,6 +35,7 @@ void slop_cosim_exit(int code);
 namespace {
 constexpr uint64_t kDisk = 0xC80000000ULL, kRamBase = 0x80000000ULL;
 constexpr uint64_t kDdrSize = 0x1000000000ULL, kHbmSize = 0x400000000ULL;
+constexpr uint64_t kDiskAxi = kDisk - kRamBase;
 constexpr uint64_t kL2Lines = L2_KIB * 1024 / 64;
 constexpr double kHz = 62.5e6;
 enum : uint32_t { CTRL_HOLD = 1, CTRL_L2_EN = 0x10 };
@@ -44,11 +47,13 @@ uint64_t mem_writes;  // lines (and single words) written over AXI
 
 // What the test does to the FPGA during a run.
 uint64_t flip_every;   // cycles between two changes of the switch, 0: never
-bool lose_writes;      // from the hold on, the memory answers with errors
+uint64_t lose_at;      // the first line of the disk after this many mem_writes is lost, 0: none
+bool fail_at_hold;     // from the hold on, the disk's memory answers with errors
 bool never_ends;       // from the hold on, the clock of the SoC stands still
 // What it saw.
 uint32_t ctrl, final_gen;
 uint64_t next_flip, flips, releases, stale;
+uint32_t run_errors;  // memory errors before the hold
 double skipped_s;
 bool stopped;
 
@@ -84,6 +89,8 @@ void CheckFile(const char* path, uint32_t gen) {
   Check(bad == 0, "every byte of the disk file is right");
 }
 
+void DiskFails(bool yes) { ram.AddRegion(kDiskAxi, yes ? 0 : kDdrSize - kDiskAxi); }
+
 void WriteCtrl(uint32_t v) {
   const bool was_held = ctrl & CTRL_HOLD, hold = v & CTRL_HOLD;
   if (was_held && !hold) {
@@ -92,9 +99,10 @@ void WriteCtrl(uint32_t v) {
   }
   if (hold && !was_held) {
     std::vector<uint8_t> now(disk_kib * 1024);
-    for (size_t i = 0; i < now.size(); ++i) now[i] = ram.Read(kDisk - kRamBase + i);
+    for (size_t i = 0; i < now.size(); ++i) now[i] = ram.Read(kDiskAxi + i);
     stale = WrongLines(Disk(final_gen), now.data());
-    if (lose_writes) ram.AddRegion(0, 0);
+    run_errors = h->Rd(R_ERR_COUNT);
+    if (fail_at_hold) DiskFails(true);
     stopped = never_ends;
   }
   ctrl = v;
@@ -196,10 +204,18 @@ int main(int argc, char** argv) {
   }
   disk_kib = uint32_t(std::stoul(pos[1]));
   setenv("SLOP_LOCK_DIR", "/nonexistent", 1);  // this FPGA is ours alone
-  ram.AddRegion(0, kDdrSize);
+  ram.AddRegion(0, kDiskAxi);
+  DiskFails(false);
   ram.AddRegion(kDdrSize, kHbmSize);
   Axi4SlaveModel axi(cfg, kDw, &ram);
-  axi.SetWriteObserver([](uint64_t, const uint8_t*, uint64_t) { mem_writes++; });
+  axi.SetWriteObserver([](uint64_t addr, const uint8_t*, uint64_t) {
+    mem_writes++;
+    if (mem_writes == lose_at) DiskFails(true);
+    if (lose_at && mem_writes > lose_at && addr >= kDiskAxi) {
+      DiskFails(false);
+      lose_at = 0;
+    }
+  });
   Harness harness(&axi, 1000000000);
   h = &harness;
   for (int i = 0; i < 8; ++i) h->Tick();
@@ -252,17 +268,29 @@ int main(int argc, char** argv) {
   CheckFile(b, 5);
   flip_every = 0;
 
-  lose_writes = true;
-  rc = RunHost("6 the memory refuses what is written back",
-               {"--l2", "--bin", bin, "--mailbox", Mode(0, 6, 0, 32), "--save", load + b + size}, 6);
+  lose_at = mem_writes + 100;
+  rc = RunHost("6 the memory refuses a line that is written back during the run",
+               {"--l2", "--bin", bin, "--mailbox", Mode(0, 6, 0), "--save", load + b + size}, 6);
   Check(rc == 1, "exit 1");
+  Check(run_errors != 0 && h->Rd(R_ERR_COUNT) == run_errors, "errors during the run, none when the SoC is held");
   CheckFile(b, 5);
-  lose_writes = false;
-  ram.AddRegion(0, kDdrSize);
+
+  fail_at_hold = true;
+  rc = RunHost("7 the memory refuses what is written back at the power-off",
+               {"--l2", "--bin", bin, "--mailbox", Mode(0, 7, 0, 32), "--save", load + b + size}, 7);
+  Check(rc == 1 && run_errors == 0, "exit 1, no error before the SoC is held");
+  CheckFile(b, 5);
+  DiskFails(false);
+  rc = RunHost("8 the same at a reboot",
+               {"--l2", "--bin", bin, "--mailbox", Mode(0, 8, 2, 32), "--save", load + b + size}, 8);
+  Check(rc == 1 && releases == 1, "exit 1, not released again");
+  CheckFile(b, 5);
+  fail_at_hold = false;
+  DiskFails(false);
 
   never_ends = true;
-  rc = RunHost("7 the write-back never ends",
-               {"--l2", "--bin", bin, "--mailbox", Mode(0, 7, 0, 32), "--save", load + b + size}, 7);
+  rc = RunHost("9 the write-back never ends",
+               {"--l2", "--bin", bin, "--mailbox", Mode(0, 9, 0, 32), "--save", load + b + size}, 9);
   Check(rc == 1, "exit 1");
   CheckFile(b, 5);
 

@@ -410,7 +410,8 @@ part of `make test`) runs the host flow without an FPGA or the SDK:
 `slop_host.c` against a mock of the SDK and the CL
 (`fpga/host/test/`), the F2 Linux invocation with relative, `../` and
 absolute paths, scrub, loads, release, finisher and `--save`, also when the
-SoC takes long to stop or never does.
+SoC takes long to stop or never does, after a memory error, and when the FPGA
+no longer answers.
 
 ```
 sudo ./slop_host --afi agfi-XXXX --bin cpu_soc_test.bin               # baremetal
@@ -433,7 +434,7 @@ PASS`, `HELLO FROM S-MODE`), a fail marker (`FAIL`, `Kernel panic`)
 or `--timeout` → print **measured core clock = Δ`CYCLE` / Δwall time**
 next to the build recipe, trap count / last trap, and hold the SoC
 again (unless `--keep-running`). Exit status 0 pass, 1 fail, 2
-timeout, 3 setup error.
+timeout, 3 setup error or the FPGA does not answer.
 
 ### Left for #55
 
@@ -533,19 +534,26 @@ when the host holds the SoC (`CTRL.soc_reset_req`), and only then
 - Power-off, fail code, reboot, marker, timeout: `slop_host` holds the SoC,
   waits for the bit, and only then saves, or loads the images again. What is
   only in the L1 at that moment is lost, with or without a second-level cache.
-- If the bit does not come within 10 s, or if memory answers the write-back
-  with errors, `slop_host` ends with exit status 1 and does not touch the
-  `--save` files. At 62.5 MHz, the slowest core clock, a full cache of 4 MiB
-  needs 0.06 s and the largest one, 8 MiB, 0.12 s (simulated, about 55 cycles
-  per line; the memory answers after 38 cycles, about as on the F2).
+- If the bit does not come within 10 s, `slop_host` ends with exit status 1
+  and does not touch the `--save` files. At 62.5 MHz, the slowest core clock,
+  a full cache of 4 MiB needs 0.06 s and the largest one, 8 MiB, 0.12 s
+  (simulated, about 55 cycles per line; the memory answers after 38 cycles,
+  about as on the F2).
+- If memory answered any access since the release with an error, these last
+  writes included, `slop_host` ends with exit status 1 and never writes over an
+  existing `--save` file. A file that does not exist yet gets what is in
+  memory, with a warning. `slop-linux` keeps that as `.unclean`.
+  `--ignore-mem-err` switches this off.
+- An FPGA that no longer answers reads as all ones, `soc_in_reset` included.
+  `slop_host` sees that and ends with exit status 3; nothing is saved.
 - `--save` with `--keep-running` is refused (exit status 3). Ctrl-] with
   `--save` holds the SoC first.
 - `--tohost` reads memory during the run, so it is refused with `--l2`.
 
 `make -C sim slop-host-sim L2_KIB=1024` runs `slop_host.c` itself on the
 simulated FPGA: a program writes a disk larger than the cache, the disk
-is saved, compared and booted again, also after a reboot, with the switch off
-and with the switch changing during the run.
+is saved, compared and booted again, also after a reboot, with the switch off,
+with the switch changing during the run, and with memory errors.
 
 Still to do before an image has the cache (#160): a Vivado build that holds
 100 MHz with the planned 4 MiB (`L2_KIB = 4096`), and on the board the same disk
@@ -656,8 +664,9 @@ sudo fpga/host/slop_host --memtest all                      # full-range DDR4 + 
   fresh random bytes on every load. The RTC is set to the host's wall clock
   before every release.
 - `--ignore-mem-err` still exists but is no longer needed (#62).
-- Exit status: 0 pass, 1 fail, 2 timeout, 3 setup error, 4 detached,
-  5 reboot requested (`--on-reboot exit`), 128 + N ended by signal N.
+- Exit status: 0 pass, 1 fail, 2 timeout, 3 setup error or the FPGA does not
+  answer, 4 detached, 5 reboot requested (`--on-reboot exit`), 128 + N ended by
+  signal N.
 - Ctrl-C, SIGTERM, SIGHUP and a closed output pipe end the run cleanly:
   the SoC is held in reset (or left in drop mode with `--keep-running`)
   and nothing is saved. A second signal kills at once.

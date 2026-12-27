@@ -32,9 +32,9 @@
 // Register map: docs/FPGA_F2.md (rtl/fpga/slop_ocl_regs.sv).
 // Exit status: 0 pass (exit marker, tohost = 1, finisher power-off),
 // 1 fail (fail marker, tohost != 1, finisher fail code, hardware or
-// memory-test error), 2 timeout, 3 setup error, 4 console detached,
-// 5 reboot requested (with --on-reboot exit), 128 + N ended by signal N
-// (the SoC is held in reset and nothing is saved).
+// memory-test error), 2 timeout, 3 setup error or the FPGA does not answer,
+// 4 console detached, 5 reboot requested (with --on-reboot exit), 128 + N
+// ended by signal N (the SoC is held in reset and nothing is saved).
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -178,9 +178,13 @@ static void die_path(const char *what, const char *path, int err) {
   die(3, "%s %s: %s", what, path, strerror(err));
 }
 
+// If the FPGA does not answer, the shell or PCIe returns all ones. In STATUS
+// that would look like a SoC that is held and has valid memory.
 static uint32_t rd(uint64_t off) {
-  uint32_t v = 0;
+  uint32_t v = 0, id = 0;
   if (fpga_pci_peek(ocl, off, &v) != 0) die(3, "OCL read 0x%03" PRIx64 " failed", off);
+  if (v == UINT32_MAX && (fpga_pci_peek(ocl, R_ID, &id) != 0 || id == UINT32_MAX))
+    die(3, "the FPGA does not answer (register 0x%03" PRIx64 " reads as all ones)", off);
   return v;
 }
 static void wr(uint64_t off, uint32_t v) {
@@ -214,14 +218,6 @@ static double hold_soc(uint32_t ctrl) {
     if (t > HOLD_LIMIT_S)
       die(1, "the SoC is not in reset after %d s, so its memory is not valid: nothing saved", HOLD_LIMIT_S);
   }
-}
-// The same at the end of a run, when the memory is used afterwards.
-static double stop_soc(uint32_t ctrl, bool ignore_mem_err) {
-  const uint32_t errors = rd(R_ERR_COUNT);
-  const double t = hold_soc(ctrl);
-  if (rd(R_ERR_COUNT) != errors && !ignore_mem_err)
-    die(1, "memory errors while the SoC was stopped: nothing saved");
-  return t;
 }
 static void l2_counters(uint64_t n[3]) {
   for (int k = 0; k < 3; k++) n[k] = rd64(R_L2_HITS_LO + 8 * k);
@@ -712,11 +708,18 @@ static void load_image(const struct load *l, bool verify_all) {
     free(buf);
 }
 
-static void save_range(const struct save *s) {
+// After a memory error the memory is not what the program wrote. It goes only
+// into a new file, for a look at it, and never over an existing one.
+static void save_range(const struct save *s, bool mem_err) {
   check_range(s->path, s->addr, s->size);
   const uint64_t off = s->addr - RAM_BASE;
-  int fd = open(s->path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+  int fd = open(s->path, O_RDWR | O_CREAT | (mem_err ? O_EXCL : O_TRUNC), 0644);
+  if (fd < 0 && mem_err && errno == EEXIST) {
+    fprintf(stderr, "[slop_host] %s stays as it was, because of the memory error\n", s->path);
+    return;
+  }
   if (fd < 0) die_path("cannot create", s->path, errno);
+  if (mem_err) fprintf(stderr, "[slop_host] WARNING: %s is damaged, because of the memory error\n", s->path);
   uint8_t *dst;
   bool mapped = false;
 #ifndef SV_TEST
@@ -856,7 +859,8 @@ static void usage(const char *p) {
 "  --load 0xADDR=F    image at SoC address ADDR (repeatable; DDR4 0x80000000..\n"
 "                     0x107FFFFFFF, HBM 0x1080000000..0x147FFFFFFF)\n"
 "  --save 0xADDR=F:SIZE  after the run, write SIZE bytes (K/M/G suffixes) of SoC\n"
-"                     memory at ADDR to file F (repeatable)\n"
+"                     memory at ADDR to file F (repeatable); after a memory\n"
+"                     error only if there is no F yet\n"
 "  --boot-pc 0xADDR   reset PC (default 0x1000, the boot ROM)\n"
 "  --no-cache         L1 caches off\n"
 "  --l2               switch the second-level cache on, if the AFI has one\n"
@@ -888,8 +892,8 @@ static void usage(const char *p) {
 "  --rtc-ns N         RTC time (ns since the epoch; default: host wall clock)\n"
 "  --threads N        bulk copy threads (default 8)\n"
 "  --no-mmap          PCIS through the SDK burst calls instead of mmap\n"
-"  --ignore-mem-err   do not stop on STATUS.mem_err (the bridge error capture\n"
-"                     is still printed)\n"
+"  --ignore-mem-err   do not stop on STATUS.mem_err, and save as usual (the bridge\n"
+"                     error capture is still printed)\n"
 "  -q                 quiet (UART output only)\n", p);
   slop_exit(3);
 }
@@ -1356,10 +1360,15 @@ run_again:
         if ((fv & 0xFFFF) == 0x7777) {
           reboots++;
           if (reboot_rerun && reboots <= 16) {
+            hold_soc(ctrl_run);
+            if (!ignore_mem_err && (rd(R_STATUS) & ST_MEM_ERR)) {
+              rc = 1;
+              why = "memory error before the reboot";
+              break;
+            }
             restore_tty();
             fprintf(stderr, "\n[slop_host] finisher: reboot (#%d) -- reloading and releasing again\n",
                     reboots);
-            stop_soc(ctrl_run, ignore_mem_err);
             fin_seen = 0;
             goto run_again;
           }
@@ -1404,14 +1413,13 @@ run_again:
   fprintf(stderr, "[slop_host] traps: %u, last cause 0x%08x%08x pc 0x%08x%08x, STATUS 0x%08x\n",
           rd(R_TRAP_COUNT), rd(R_TRAP_CAUSE_HI), rd(R_TRAP_CAUSE_LO), rd(R_TRAP_PC_HI),
           rd(R_TRAP_PC_LO), rd(R_STATUS));
-  if (v4) print_err_capture();
   if (keep_running || (rc == 4 && !nsaves)) {
     // Leave the SoC running; drop UART bytes nobody drains.
     wr(R_CTRL, ctrl_run | (v4 ? CTRL_TX_DROP : 0));
     info("SoC left running (UART TX in drop mode until the next slop_host run)");
   } else {
     if (rc == 4) info("--save: the SoC is held in reset, it does not keep running");
-    const double t = stop_soc(ctrl_run, ignore_mem_err);
+    const double t = hold_soc(ctrl_run);
     if (l2) info("second-level cache written back and SoC held in %.3f ms", t * 1e3);
   }
   if (l2) {
@@ -1421,7 +1429,15 @@ run_again:
             " lines written back\n", n[0] - l2_n0[0], n[1] - l2_n0[1], n[2] - l2_n0[2]);
   }
   if (rc > 128 && nsaves) info("interrupted: nothing saved");
-  for (int k = 0; k < nsaves && rc <= 128; k++) save_range(&saves[k]);
+  // Lines are written back during the run and by the hold: any of them may
+  // have met an error.
+  if (v4) print_err_capture();
+  const bool mem_err = !ignore_mem_err && (rd(R_STATUS) & ST_MEM_ERR);
+  if (mem_err && rc != 1 && rc <= 128) {
+    rc = 1;
+    fprintf(stderr, "[slop_host] result: FAIL after all (memory error)\n");
+  }
+  for (int k = 0; k < nsaves && rc <= 128; k++) save_range(&saves[k], mem_err);
   fpga_pci_detach(ocl);
   fpga_pci_detach(pcis);
   if (rc == 0 && rc_mem) rc = 1;
