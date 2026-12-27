@@ -2,7 +2,7 @@
  * behind the mbus->AXI4 bridge. Built with the soc-tests startup
  * code and link script (image at 0x8000_0000, stack below
  * 0x8010_0000).
- *  1. Memory: 512 KiB at 0x8020_0000 (32x the 16 KiB D$) written
+ *  1. Memory: 512 KiB at 0x8020_0000 (16x the 32 KiB D$) written
  *     with 64-bit words, then overwritten in places with byte,
  *     halfword and word stores, then verified -- dirty lines are
  *     written back to and refilled from the AXI memory, with

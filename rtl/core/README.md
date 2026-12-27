@@ -58,15 +58,16 @@ illegal), `slop_vls.sv` (vector loads and stores, one access at a time) and
 L1 caches (memory-interface stage): the core's memory ports are
 request/response (one request in flight per port, response no
 earlier than the next cycle). The integration top is
-`slop_cpu` = `slop_core` + `slop_icache` (8 KiB,
-2-way) + `slop_dcache` (16 KiB, 4-way, write-back +
+`slop_cpu` = `slop_core` + `slop_icache` (32 KiB,
+8-way) + `slop_dcache` (32 KiB, 8-way, write-back +
 write-allocate) + `slop_bus_arb`, exposing one memory-bus
 master port; the arrays are `slop_sram_sp` single-port
 synchronous SRAMs (macro/BRAM friendly) and
 `slop_cache_pkg` holds the data-port opcodes, the
 cacheability (PMA) function and `SRAM_OREG` (registered SRAM read
 outputs: two-cycle cache and VRF reads; on for the sky130 macro
-build). The sky130hd SoC builds 4 KiB direct-mapped caches. Protocol, cacheable windows and
+build). The sky130hd SoC builds 4 KiB direct-mapped caches, the
+nangate45 SoC 8 KiB (2-way) and 16 KiB (4-way). Protocol, cacheable windows and
 FENCE.I/SFENCE.VMA/atomics/walker rules:
 [`docs/CORE.md`](../../docs/CORE.md#memory-interface-and-l1-caches).
 Unit TBs: `tb/cpp/icache_tb.cpp`, `tb/cpp/dcache_tb.cpp`; bus

@@ -7,7 +7,8 @@
 # separately from the elaborated black-box parameters.
 #
 # SystemVerilog is converted with sv2v (SV2V=/path/to/sv2v).
-# Output: build/synth/caches.log (+ per-top stat reports).
+# Output: build/synth/caches.log (+ per-top stat reports). The sizes are
+# those of the nangate45 SoC (SLOP_SOC_PARAMS_NANGATE45).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 SV2V=${SV2V:-sv2v}
@@ -30,9 +31,14 @@ read_verilog -lib /work/build/synth/sram_bb.v
 read_verilog -sv /work/build/synth/caches.v
 EOF
 for top in slop_icache slop_dcache slop_bus_arb; do
+  case $top in
+    slop_icache) ways="-chparam WAYS 2" ;;
+    slop_dcache) ways="-chparam WAYS 4" ;;
+    *) ways= ;;
+  esac
   cat >> "$OUT/synth.ys" <<EOF
 design -save base
-hierarchy -top $top
+hierarchy -top $top $ways
 synth -flatten -top $top
 dfflibmap -liberty /OpenROAD-flow-scripts/flow/platforms/nangate45/lib/NangateOpenCellLibrary_typical.lib
 abc -liberty /OpenROAD-flow-scripts/flow/platforms/nangate45/lib/NangateOpenCellLibrary_typical.lib

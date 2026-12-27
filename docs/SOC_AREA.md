@@ -20,7 +20,9 @@
 >   `SLOP_SOC_PARAMS_SKY130` in `rtl/slop_soc_files.mk`): **7
 >   macros** (3 VRF + 2 L1 data + 2 L1 tag), **2.914 mm²** of macro
 >   area instead of 6.225 mm². See "sky130 configuration (W7.2)".
->   Other targets keep 8 KiB 2-way + 16 KiB 4-way.
+>   nangate45 keeps 8 KiB 2-way + 16 KiB 4-way
+>   (`SLOP_SOC_PARAMS_NANGATE45`), as in all its numbers here. All other
+>   builds have 32 KiB each (#176).
 >
 > Evidence: `evidence/w7-sram-oreg-2026-10-20.log`.
 

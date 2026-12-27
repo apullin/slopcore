@@ -44,7 +44,7 @@ the same hardware, see [`LINUX.md`](LINUX.md).
 - **Memory:** RAM from `0x8000_0000`, the only cacheable region: 128
   MiB in the simulators and in the SDK's link script; on the F2, 64 GiB
   of DDR4 and 16 GiB of HBM ([section 8.1](#81-the-f2-memory-map-64-gib-ddr4-and-16-gib-hbm)).
-  The core has an 8 KiB L1 I$ and a 16 KiB write-back L1 D$.
+  The core has an L1 I$ and a write-back L1 D$ of 32 KiB each.
   Devices (CLINT, PLIC, UART) are uncached, and each access is a
   single bus transaction.
 - **Startup** (`sw/sdk/lib/crt0.S`): sets gp and sp, turns on the FPU and
@@ -456,7 +456,7 @@ int main(void) {
 }
 ```
 
-`hbm_touch` writes and reads back 256 KiB (16 × the D$, so the reads
+`hbm_touch` writes and reads back 256 KiB (8 × the D$, so the reads
 come from memory) at the start of HBM, at its last 256 KiB and in DDR4
 at +32 GiB, checks the first buffer again (no aliasing) and prints the
 cycles per 64-byte line of each pass. It passes on `fpga_top_tb_f2`
@@ -993,7 +993,7 @@ benchmarks in `sw/bench/`) runs and validates such programs; see
   buffer) are still your responsibility.
 - **Self-modifying or loaded code:** the D$ is write-back and the I$
   doesn't snoop. After writing instructions, run `slop_fence_i()`
-  before executing them. The fence writes back the whole D$ (256+
+  before executing them. The fence writes back the whole D$ (64+
   cycles) and invalidates the I$.
 - **Devices are uncached and slow next to the core:** each MMIO access
   is a single bus round trip. No device has DMA, so cache coherence is
