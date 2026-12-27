@@ -320,7 +320,7 @@ jobs:
           run=true
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             files=$(git diff --name-only HEAD^1)
-            grep -E '^(rtl/(fpga|soc)/|rtl/core/slop_(.cache|cache_pkg|bus_arb|cpu)|sw/(fpga|soc)-tests/|tb/cpp/(fpga_top_tb|axi4_slave_model)|sim/Makefile|\.github/workflows/core-regression)' \
+            grep -E '^(rtl/(fpga|soc)/|rtl/core/slop_(.cache|cache_pkg|bus_arb|cpu)|sw/(fpga|soc)-tests/|fpga/host/|tb/cpp/(fpga_|slop_host|axi4_slave_model)|sim/Makefile|\.github/workflows/core-regression)' \
               <<< "$files" || run=false
           fi
           echo "run=$run" | tee -a "$GITHUB_OUTPUT"

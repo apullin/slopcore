@@ -10,6 +10,8 @@
 // it (tb/cpp/fpga_ocl_tb.cpp drives it the way fpga/host/ does).
 // RAM_SIZE is the SoC RAM window (128 MiB in simulation, 80 GiB =
 // DDR4 + HBM in the F2 CL); HBM_PRESENT / hbm_ready_i report the HBM.
+// L2_KIB != 0 builds the second-level cache. It is off until the host sets
+// CTRL.l2_en (docs/FPGA_F2.md "Second-level cache").
 `default_nettype none
 module slop_fpga_ocl #(
     parameter int unsigned AXI_ID_W   = 16,
@@ -22,7 +24,9 @@ module slop_fpga_ocl #(
     parameter int unsigned UART_RX_DEPTH = 64,
     parameter logic [31:0] CORE_CLK_KHZ = 32'd62500,
     parameter bit          HBM_PRESENT = 1'b0,
-    parameter logic [3:0]  HBM_RECIPE = 4'd0      // AWS_CLK_GEN Hn of the build
+    parameter logic [3:0]  HBM_RECIPE = 4'd0,     // AWS_CLK_GEN Hn of the build
+    parameter int unsigned L2_KIB = 0,
+    parameter int unsigned L2_WAYS = 8
 ) (
     input  wire        clk_i,
     input  wire        rst_ni,
@@ -104,18 +108,15 @@ module slop_fpga_ocl #(
   logic [63:0] eng_base, eng_size, eng_seed, eng_fail_addr, eng_cycles;
   logic [31:0] eng_mism, eng_rerr;
 
-  // No second-level cache on the F2 yet, and its switch stays off here
-  // even if somebody sets L2_KIB (docs/FPGA_F2.md "Second-level cache").
-  /* verilator lint_off UNUSEDSIGNAL */
-  logic [63:0] unused_l2_hits, unused_l2_misses, unused_l2_wbacks;
-  /* verilator lint_on UNUSEDSIGNAL */
+  logic        l2_en;
+  logic [63:0] l2_hits, l2_misses, l2_wbacks;
 
   assign soc_in_reset_o = soc_in_reset;
 
   slop_ocl_regs #(
       .CORE_CLK_KHZ(CORE_CLK_KHZ), .TX_CW(TX_CW), .RX_CW(RX_CW),
       .RAM_SIZE_MB(RAM_MB[31:0]), .HBM_PRESENT(HBM_PRESENT),
-      .HBM_RECIPE(HBM_RECIPE)
+      .HBM_RECIPE(HBM_RECIPE), .L2_KIB(16'(L2_KIB))
   ) u_regs (
       .clk_i, .rst_ni,
       .s_axil_awaddr, .s_axil_awvalid, .s_axil_awready,
@@ -126,6 +127,10 @@ module slop_fpga_ocl #(
       .soc_reset_req_o   (soc_reset_req),
       .boot_pc_o         (boot_pc),
       .cache_en_o        (cache_en),
+      .l2_en_o           (l2_en),
+      .l2_hits_i         (l2_hits),
+      .l2_misses_i       (l2_misses),
+      .l2_wbacks_i       (l2_wbacks),
       .soc_in_reset_i    (soc_in_reset),
       .cycle_count_i     (cycle_count),
       .mem_err_i         (mem_err_o),
@@ -172,16 +177,17 @@ module slop_fpga_ocl #(
       .AXI_ID_W(AXI_ID_W), .AXI_ADDR_W(AXI_ADDR_W),
       .AXI_DATA_W(AXI_DATA_W), .AXI_ID(AXI_ID),
       .RAM_SIZE(RAM_SIZE), .DDR_BASE(DDR_BASE),
-      .UART_TX_DEPTH(UART_TX_DEPTH), .UART_RX_DEPTH(UART_RX_DEPTH)
+      .UART_TX_DEPTH(UART_TX_DEPTH), .UART_RX_DEPTH(UART_RX_DEPTH),
+      .L2_KIB(L2_KIB), .L2_WAYS(L2_WAYS)
   ) u_top (
       .clk_i, .rst_ni,
       .soc_reset_req_i   (soc_reset_req),
       .boot_pc_i         (boot_pc),
       .cache_en_i        (cache_en),
-      .l2_en_i           (1'b0),
-      .l2_hits_o         (unused_l2_hits),
-      .l2_misses_o       (unused_l2_misses),
-      .l2_wbacks_o       (unused_l2_wbacks),
+      .l2_en_i           (l2_en),
+      .l2_hits_o         (l2_hits),
+      .l2_misses_o       (l2_misses),
+      .l2_wbacks_o       (l2_wbacks),
       .soc_in_reset_o    (soc_in_reset),
       .cycle_count_o     (cycle_count),
       .mem_err_o,

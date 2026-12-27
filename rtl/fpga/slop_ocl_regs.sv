@@ -19,11 +19,15 @@
 // wait). Version 4 (issues #62, #63, #65-#67) adds the HBM status,
 // bridge error capture, test finisher, RTC, memory engine and
 // multi-byte UART drain registers (docs/FPGA_F2.md register map).
+// Second-level cache (#160): CAPS says whether the build has one and how
+// large it is, CTRL.l2_en switches it on, L2_* are its counters. Reading
+// the low half of a counter snapshots its upper half.
 //
 // Reset (rst_ni, active low, synchronous to clk_i's domain): CTRL
 // comes up with soc_reset_req = 1 and cache_en = 1, BOOT_PC with
 // 0x1000 (boot ROM), so the SoC stays held until the host has
-// loaded DDR and cleared CTRL.soc_reset_req.
+// loaded DDR and cleared CTRL.soc_reset_req. l2_en comes up 0, and a
+// host program that does not know the bit keeps writing 0.
 `default_nettype none
 module slop_ocl_regs #(
     // Nominal core clock in kHz (from the build's clock recipe),
@@ -35,7 +39,8 @@ module slop_ocl_regs #(
     // RAM window of the build (RAM_SIZE_MB register) and HBM presence.
     parameter logic [31:0] RAM_SIZE_MB = 32'd128,
     parameter bit          HBM_PRESENT = 1'b0,
-    parameter logic [3:0]  HBM_RECIPE = 4'd0
+    parameter logic [3:0]  HBM_RECIPE = 4'd0,
+    parameter logic [15:0] L2_KIB = 16'd0     // second-level cache, 0 = none
 ) (
     input  wire        clk_i,
     input  wire        rst_ni,
@@ -60,6 +65,10 @@ module slop_ocl_regs #(
     output logic       soc_reset_req_o,
     output logic [63:0] boot_pc_o,
     output logic       cache_en_o,
+    output logic       l2_en_o,
+    input  wire [63:0] l2_hits_i,
+    input  wire [63:0] l2_misses_i,
+    input  wire [63:0] l2_wbacks_i,
     input  wire        soc_in_reset_i,
     input  wire [63:0] cycle_count_i,
     input  wire        mem_err_i,
@@ -151,6 +160,12 @@ module slop_ocl_regs #(
   localparam logic [11:0] A_MEM_CYC_LO  = 12'h0C8;  // RO
   localparam logic [11:0] A_MEM_CYC_HI  = 12'h0CC;  // RO
   localparam logic [11:0] A_MEM_RERR    = 12'h0D0;  // RO
+  localparam logic [11:0] A_L2_HITS_LO  = 12'h0D8;  // RO, snapshots HI
+  localparam logic [11:0] A_L2_HITS_HI  = 12'h0DC;  // RO (snapshot)
+  localparam logic [11:0] A_L2_MISS_LO  = 12'h0E0;
+  localparam logic [11:0] A_L2_MISS_HI  = 12'h0E4;
+  localparam logic [11:0] A_L2_WBACK_LO = 12'h0E8;
+  localparam logic [11:0] A_L2_WBACK_HI = 12'h0EC;
 
   localparam logic [31:0] ID_VALUE      = 32'h534C_4F50;  // "SLOP"
   localparam logic [31:0] VERSION_VALUE = 32'h0004_0001;  // platform v4, rev 1
@@ -158,13 +173,13 @@ module slop_ocl_regs #(
   localparam logic [63:0] RTC_INC_DEF64 = (64'd1000000 << 24) / 64'(CORE_CLK_KHZ);
 
   // Control registers.
-  logic        rst_req_q, cache_en_q;
+  logic        rst_req_q, cache_en_q, l2_en_q;
   logic [63:0] boot_pc_q;
   logic [31:0] scratch_q;
   // Trap capture (cleared while the SoC is held in reset).
   logic [31:0] trap_count_q;
   logic [63:0] trap_cause_q, trap_pc_q;
-  logic [31:0] cycle_hi_q;
+  logic [31:0] cycle_hi_q, l2_hi_q;
   logic        tx_drop_q;
   logic [31:0] host_flags_q;
   logic [31:0] rtc_lo_stage_q, rtc_hi_snap_q, rtc_inc_q;
@@ -178,6 +193,7 @@ module slop_ocl_regs #(
   assign soc_reset_req_o = rst_req_q;
   assign boot_pc_o = boot_pc_q;
   assign cache_en_o = cache_en_q;
+  assign l2_en_o = l2_en_q;
   assign uart_tx_drop_o = tx_drop_q;
   assign rtc_inc_o = rtc_inc_q;
   // The engine samples its mode with the start pulse (same write).
@@ -227,7 +243,7 @@ module slop_ocl_regs #(
     unique case (rd_addr)
       A_ID:            rd_mux = ID_VALUE;
       A_VERSION:       rd_mux = VERSION_VALUE;
-      A_CTRL:          rd_mux = {29'd0, tx_drop_q, cache_en_q, rst_req_q};
+      A_CTRL:          rd_mux = {27'd0, l2_en_q, 1'b0, tx_drop_q, cache_en_q, rst_req_q};
       A_STATUS:        rd_mux = {20'd0, fin_event_i, eng_fail_i, eng_done_i,
                                  eng_busy_i, hbm_ready_i,
                                  ddr_ready_i, uart_tx_valid_i,
@@ -246,9 +262,10 @@ module slop_ocl_regs #(
       A_SCRATCH:       rd_mux = scratch_q;
       A_HOST_FLAGS:    rd_mux = host_flags_q;
       A_RAM_SIZE_MB:   rd_mux = RAM_SIZE_MB;
-      // bit 0 HBM present; 7:4 = HBM clock recipe + 1 (0 = not reported)
-      A_CAPS:          rd_mux = {24'd0, HBM_PRESENT ? HBM_RECIPE + 4'd1 : 4'd0,
-                                 3'd0, HBM_PRESENT};
+      // bit 0 HBM present; 7:4 = HBM clock recipe + 1 (0 = not reported);
+      // bit 1 second-level cache present, 31:16 its size in KiB
+      A_CAPS:          rd_mux = {L2_KIB, 8'd0, HBM_PRESENT ? HBM_RECIPE + 4'd1 : 4'd0,
+                                 2'd0, L2_KIB != 16'd0, HBM_PRESENT};
       A_ERR_ADDR_LO:   rd_mux = err_addr_i[31:0];
       A_ERR_ADDR_HI:   rd_mux = err_addr_i[63:32];
       A_ERR_INFO:      rd_mux = err_info_i;
@@ -271,6 +288,10 @@ module slop_ocl_regs #(
       A_MEM_CYC_LO:    rd_mux = eng_cycles_i[31:0];
       A_MEM_CYC_HI:    rd_mux = eng_cycles_i[63:32];
       A_MEM_RERR:      rd_mux = eng_rerr_i;
+      A_L2_HITS_LO:    rd_mux = l2_hits_i[31:0];
+      A_L2_MISS_LO:    rd_mux = l2_misses_i[31:0];
+      A_L2_WBACK_LO:   rd_mux = l2_wbacks_i[31:0];
+      A_L2_HITS_HI, A_L2_MISS_HI, A_L2_WBACK_HI: rd_mux = l2_hi_q;
       A_TX_DATA:       rd_mux = {uart_tx_valid_i, 23'd0,
                                  uart_tx_valid_i ? uart_tx_data_i : 8'h00};
       A_TX_STATUS:     rd_mux = {uart_tx_overflow_i, 15'd0,
@@ -291,9 +312,11 @@ module slop_ocl_regs #(
       s_axil_rdata <= '0;
       rst_req_q <= 1'b1;
       cache_en_q <= 1'b1;
+      l2_en_q <= 1'b0;
       boot_pc_q <= 64'h1000;
       scratch_q <= '0;
       cycle_hi_q <= '0;
+      l2_hi_q <= '0;
       tx_drop_q <= 1'b0;
       host_flags_q <= '0;
       rtc_lo_stage_q <= '0;
@@ -328,6 +351,7 @@ module slop_ocl_regs #(
             rst_req_q <= w_data_q[0];
             cache_en_q <= w_data_q[1];
             tx_drop_q <= w_data_q[2];
+            l2_en_q <= w_data_q[4] && (L2_KIB != 16'd0);
           end
           A_BOOT_PC_LO: boot_pc_q[31:0] <= w_data_q;
           A_BOOT_PC_HI: boot_pc_q[63:32] <= w_data_q;
@@ -357,6 +381,9 @@ module slop_ocl_regs #(
         s_axil_rdata <= rd_mux;
         if (rd_addr == A_CYCLE_LO) cycle_hi_q <= cycle_count_i[63:32];
         if (rd_addr == A_RTC_LO) rtc_hi_snap_q <= rtc_ns_i[63:32];
+        if (rd_addr == A_L2_HITS_LO) l2_hi_q <= l2_hits_i[63:32];
+        if (rd_addr == A_L2_MISS_LO) l2_hi_q <= l2_misses_i[63:32];
+        if (rd_addr == A_L2_WBACK_LO) l2_hi_q <= l2_wbacks_i[63:32];
       end else if (s_axil_rvalid && s_axil_rready) begin
         s_axil_rvalid <= 1'b0;
       end

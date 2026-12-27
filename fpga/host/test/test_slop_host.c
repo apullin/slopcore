@@ -24,6 +24,12 @@
 //      started in the background with SIGINT ignored -> result line, SoC
 //      held in reset (or left in drop mode with --keep-running), no --save
 //   8. a second slop_host on the same slot -> exit 3 before the FPGA
+//   9. --l2 (#160), the write-back takes longer than 100,000 reads of STATUS
+//      -> --save waits for it and has the guest's stamp
+//  10. the write-back never ends -> exit 1, the old disk file is not touched
+//  11. --l2 on an AFI without the cache -> exit 3, the SoC does not run
+//  12. --save with --keep-running -> exit 3 before the FPGA is touched
+//  13. Ctrl-] with --save -> the SoC is held first, then saved
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -58,6 +64,7 @@ struct data { uint8_t *p; size_t n; };
 static const char *bin;                             // slop_host_mock
 static char *top, *dir, *sub, *awsfpga;             // test, image, sub and aws-fpga directory
 static char *stamp;
+static const char *input = "/dev/null";              // stdin of slop_host
 static pid_t running[2];                            // started and not reaped yet
 
 // ---- small helpers -------------------------------------------------------
@@ -193,7 +200,7 @@ static struct run start(const char *name, const char *cwd, struct args a, struct
     setrlimit(RLIMIT_CORE, &(struct rlimit){1, 1});  // no dump of the mock's 80 GB (0 still pipes it to a program)
     if (ignored) signal(ignored, SIG_IGN);
     for (int k = 0; k < env.n; k++) putenv(env.v[k]);
-    const int null = open("/dev/null", O_RDONLY);
+    const int null = open(input, O_RDONLY);
     if (null < 0 || dup2(null, 0) < 0 || dup2(out[1], 1) < 0 || dup2(err[1], 2) < 0 || chdir(cwd) != 0) _exit(98);
     close(null);
     close(out[1]);
@@ -499,9 +506,12 @@ static void ended_by(const char *name, int sig, bool keep_running, int ignored) 
   begin(str("7 %s during the run", name));
   const char *save = str("%s/%s.save", dir, name);
   struct args more = {0};
-  if (keep_running) add(&more, "--keep-running");
-  add(&more, "--save");
-  add(&more, "0x80000000=%s:4096", save);
+  if (keep_running) {
+    add(&more, "--keep-running");
+  } else {
+    add(&more, "--save");
+    add(&more, "0x80000000=%s:4096", save);
+  }
   struct run r = start_endless(name, more, ignored);
   const char *eol = strchr(r.out.p, '\n'), *line = strstr(r.out.p, "running");
   const bool started = eol && line && line < eol;
@@ -530,6 +540,92 @@ static void second_slop_host(void) {
   finish(&first, 20);
   check(first.rc == 130, "the first one still ends normally");
   end(&first);
+}
+
+// ---- saving, with and without a second-level cache (cases 9 to 13) -------
+static struct args save_args(const char *path) {
+  struct args a = {{"slop_host", "--no-markers", "--bin"}, 3};
+  add(&a, "%s/fw_jump.bin", dir);
+  add(&a, "--save");
+  add(&a, "0x%llX=%s:4096", DISK_PA, path);
+  return a;
+}
+static struct args save_env(void) {
+  struct args env = {{"MOCK_HOST_FLAGS=1"}, 1};
+  add(&env, "MOCK_STAMP=0x%llX=%s", DISK_PA, stamp);
+  return env;
+}
+static bool has_stamp(const char *path) {
+  struct data d = read_file(path);
+  const bool ok = d.n == 4096 && !strcmp((char *)d.p, stamp);
+  free(d.p);
+  return ok;
+}
+
+static void slow_write_back(const char *disk) {
+  begin("9 --l2, a write-back of 150,000 reads of STATUS");
+  struct args a = save_args(disk), env = save_env();
+  add(&a, "--l2");
+  add(&env, "MOCK_L2_KIB=1024");
+  add(&env, "MOCK_WRITE_BACK=150000");
+  const struct run r = run("9", dir, a, env);
+  check(r.rc == 0, "exit 0 (got %d, %.1f s)", r.rc, r.s);
+  check(has(r.err.p, "second-level cache: 1024 KiB, on") && has(r.ev, "l2 on"), "the cache is switched on");
+  check(has_stamp(disk), "--save has what was still in the cache");
+  end(&r);
+}
+
+static void endless_write_back(const char *disk) {
+  begin("10 the write-back never ends");
+  struct args a = save_args(disk), env = save_env();
+  add(&a, "--l2");
+  add(&env, "MOCK_L2_KIB=1024");
+  add(&env, "MOCK_WRITE_BACK=-1");
+  struct data before = read_file(disk);
+  const struct run r = run("10", dir, a, env);
+  check(r.rc == 1 && has(r.err.p, "nothing saved"), "exit 1 with the reason (got %d, %.1f s)", r.rc, r.s);
+  struct data after = read_file(disk);
+  check(before.n == 4096 && same(before, after), "the disk file is as it was");
+  free(before.p);
+  free(after.p);
+  end(&r);
+}
+
+static void no_l2(const char *disk) {
+  begin("11 --l2 on an AFI without the cache");
+  struct args a = save_args(disk);
+  add(&a, "--l2");
+  const struct run r = run("11", dir, a, save_env());
+  check(r.rc == 3 && has(r.err.p, "this AFI has no second-level cache"), "exit 3 with the reason (got %d)", r.rc);
+  check(!has(r.ev, "release") && !has(r.ev, "hold"), "the SoC is not touched");
+  end(&r);
+}
+
+static void save_keep_running(const char *disk) {
+  begin("12 --save with --keep-running");
+  struct args a = save_args(disk);
+  add(&a, "--keep-running");
+  const struct run r = run("12", dir, a, save_env());
+  check(r.rc == 3 && has(r.err.p, "--save needs the SoC held in reset"), "exit 3 with the reason (got %d)", r.rc);
+  check(!*r.ev, "FPGA not touched");
+  end(&r);
+}
+
+static void detach_and_save(void) {
+  begin("13 Ctrl-] with --save");
+  const char *disk = str("%s/detached.save", dir);
+  struct args a = save_args(disk), env = save_env();
+  add(&a, "--console");
+  add(&env, "MOCK_RUN_ON=1");
+  add(&env, "MOCK_WRITE_BACK=1000");
+  input = str("%s/ctrl-bracket", dir);
+  write_file(input, (struct data){(uint8_t *)"\x1d", 1});
+  const struct run r = run("13", dir, a, env);
+  input = "/dev/null";
+  check(r.rc == 4, "exit 4 (got %d)", r.rc);
+  check(!strcmp(last_lines(r.ev, 1), "hold\n"), "the SoC is held");
+  check(has_stamp(disk), "then its memory is saved");
+  end(&r);
 }
 
 // ---- main ----------------------------------------------------------------
@@ -581,6 +677,12 @@ int main(int argc, char **argv) {
   ended_by("SIGPIPE", SIGPIPE, false, 0);
   ended_by("SIGINT-keep-running", SIGINT, true, 0);
   second_slop_host();
+  const char *l2_disk = str("%s/l2-disk.save", dir);
+  slow_write_back(l2_disk);
+  endless_write_back(l2_disk);
+  no_l2(l2_disk);
+  save_keep_running(l2_disk);
+  detach_and_save();
   nftw(top, remove_one, 16, FTW_DEPTH | FTW_PHYS);
 
   printf("\n%d/%d checks passed\n", n_checks - n_bad, n_checks);

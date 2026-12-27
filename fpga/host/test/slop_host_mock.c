@@ -17,6 +17,9 @@
 //                        (and the zero padding up to a 64-byte line)
 //   MOCK_STAMP=PA=TEXT   at release, report the bytes at PA, then write
 //                        TEXT there (a guest writing to its pmem disk)
+//   MOCK_L2_KIB=N        size of the AFI's second-level cache (default 0: none)
+//   MOCK_WRITE_BACK=N    a hold takes N reads of STATUS (default 0), and the
+//                        guest's TEXT is in memory only after it; -1: for ever
 // At release the "SoC" reports its checks on the UART and powers off
 // through the test finisher (0x5555), or fails with code 1 (0x10003333)
 // on a mismatch.
@@ -35,13 +38,17 @@
 enum { M_BOOT = 0, M_RTC = 1, M_BASE = 0, M_SIZE = 1, M_SEED = 2 };  // MEM_*: index 4 + M_*
 
 static uint8_t *mock_mem;  // PCIS BAR4 offset = AXI address = PA - RAM_BASE
-static bool mock_in_reset, mock_fin, mock_bar_ok[2];
+static bool mock_in_reset, mock_released, mock_fin, mock_bar_ok[2];
 static double mock_ppm;  // MOCK_PPM: how far the real clock is off
 static uint32_t mock_ctrl, mock_host_flags, mock_khz = 100000, mock_fin_value, mock_mem_status;
 static uint32_t mock_scratch, mock_cycle_hi, mock_regs64_lo[8], mock_regs64_hi[8];
 static char mock_uart[16384];
 static size_t mock_uart_head, mock_uart_tail;
 static double mock_t0;
+static uint32_t mock_l2_kib;
+static long mock_write_back, mock_hold_left;  // reads of STATUS until mock_in_reset
+static char mock_text[256];                   // still in the cache: goes to mock_text_at
+static uint64_t mock_text_at;
 
 static double mock_now(void) {
   struct timespec ts;
@@ -86,6 +93,8 @@ static void mock_init(void) {
   if (getenv("MOCK_PPM")) mock_ppm = atof(getenv("MOCK_PPM"));
   const char *hf = getenv("MOCK_HOST_FLAGS");
   if (hf) mock_host_flags = (uint32_t)strtoul(hf, NULL, 0);
+  if (getenv("MOCK_L2_KIB")) mock_l2_kib = (uint32_t)atoi(getenv("MOCK_L2_KIB"));
+  if (getenv("MOCK_WRITE_BACK")) mock_write_back = atol(getenv("MOCK_WRITE_BACK"));
 }
 
 // Fresh zero pages over [off, off+len) (page-aligned), whatever the size.
@@ -152,7 +161,8 @@ static void mock_release(void) {
     }
     was[k] = 0;
     mock_uart_puts("MOCK SOC: stamp was '%s'\r\n", was);
-    memcpy(mock_mem + off, text, n);
+    snprintf(mock_text, sizeof mock_text, "%s", text);
+    mock_text_at = off;
     mock_uart_puts("MOCK SOC: stamp now '%s'\r\n", text);
   }
   if (getenv("MOCK_RUN_ON")) {  // a program that never ends
@@ -162,6 +172,13 @@ static void mock_release(void) {
   mock_uart_puts("MOCK SOC: %s, power off\r\n", ok ? "images ok" : "image check failed");
   mock_fin = true;
   mock_fin_value = ok ? 0x5555u : (1u << 16) | 0x3333u;
+}
+
+// The SoC is held: what its caches had is in memory now.
+static void mock_held(void) {
+  memcpy(mock_mem + mock_text_at, mock_text, strlen(mock_text));
+  mock_text[0] = 0;
+  mock_in_reset = true;
 }
 
 // ---- memory engine -------------------------------------------------------
@@ -218,6 +235,7 @@ static uint32_t mock_rd(uint64_t off) {
     case R_VERSION: return 0x00040001u;
     case R_CTRL: return mock_ctrl;
     case R_STATUS:
+      if (!mock_in_reset && (mock_ctrl & CTRL_RESET_REQ) && mock_hold_left && --mock_hold_left == 0) mock_held();
       return (mock_in_reset ? ST_IN_RESET : 0) | ST_DDR_READY | ST_HBM_READY | (mock_fin ? ST_FIN : 0) |
              (mock_uart_head < mock_uart_tail ? ST_TX_VALID : 0);
     case R_CYCLE_LO: {
@@ -239,7 +257,8 @@ static uint32_t mock_rd(uint64_t off) {
       return d | n << 24;
     }
     case R_RAM_SIZE_MB: return MOCK_RAM_MB;
-    case R_CAPS: return 1u | (1u << 4);  // HBM, AXI clock recipe H0
+    case R_CAPS:  // HBM, AXI clock recipe H0
+      return CAPS_HBM | (1u << 4) | (mock_l2_kib ? CAPS_L2 | mock_l2_kib << 16 : 0);
     case R_FIN_STATUS: return mock_fin ? 1u : 0u;
     case R_FIN_VALUE: return mock_fin_value;
     case R_RTC_INC: return 0;
@@ -261,9 +280,12 @@ static void mock_wr(uint64_t off, uint32_t v) {
       if (v & CTRL_TX_DROP) mock_log("drop mode");
       if (v & CTRL_RESET_REQ) {
         if (!mock_in_reset) mock_log("hold");
-        mock_in_reset = true;
+        mock_hold_left = mock_write_back;
+        if (!mock_write_back || !mock_released) mock_held();
       } else if (mock_in_reset) {
         mock_in_reset = false;
+        mock_released = true;
+        if (v & CTRL_L2_EN) mock_log("l2 on");
         mock_release();
       }
       break;
