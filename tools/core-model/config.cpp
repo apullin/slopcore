@@ -14,6 +14,9 @@ const std::vector<Preset> kPresets = {
     {"ooo4", "planned core, 4 lanes (#195)", true,
      "width=4 fetch=32 jumps=2 window=64 iqint=16 iqmem=16 iqmul=4 lq=16 sq=16 snaps=12 "
      "pregs=96 alus=4 branches=2 mems=2"},
+    {"design", "the core of docs/OOO_DESIGN.md, 2 lanes", true,
+     "pred=ahead:2048 indirect=3 iqmul=3 lq=32 snaps=16 misses=1 victim=1 lag=4 flush=2 split=1 "
+     "hold=1 turn=2 slow=2 head=1 fp=1 utlb=64 clmul=5 clmulbusy=4 sure=1 learn=1"},
 };
 
 std::map<std::string, Option> Options(Config* c) {
@@ -31,7 +34,7 @@ std::map<std::string, Option> Options(Config* c) {
   const std::map<std::string, Option> in_order = {
       {"lanes", {&i->lanes, 1}}, {"btb", {&i->btb, 1}},   {"queue", {&i->queue, 2}},
       {"front", {&i->front, 0}}, {"load", {&i->load, 2}}, {"mul", {&i->mul, 1}},
-      {"mulh", {&i->mulh, 1}},
+      {"mulh", {&i->mulh, 1}},   {"victim", {&i->victim, 0}},
   };
   const std::map<std::string, Option> out_of_order = {
       {"width", {&o->width, 1}},           {"fetch", {&o->fetch, 4}},
@@ -45,12 +48,19 @@ std::map<std::string, Option> Options(Config* c) {
       {"branches", {&o->branches, 1}},     {"mems", {&o->mems, 1}},
       {"alu", {&o->alu, 1}},               {"load", {&o->load, 1}},
       {"mul", {&o->mul, 1}},               {"recover", {&o->recover, 1}},
-      {"misses", {&o->misses, 1}},         {"l2", {&m->l2, 0}},
-      {"l2ways", {&m->l2ways, 1}},         {"l2lat", {&m->l2lat, 1}},
-              {"pairbranch", {&o->pairbranch, 0}},
+      {"misses", {&o->misses, 1}},         {"victim", {&o->victim, 0}},
+      {"l2", {&m->l2, 0}},                 {"l2ways", {&m->l2ways, 1}},
+      {"l2lat", {&m->l2lat, 1}},           {"pairbranch", {&o->pairbranch, 0}},
       {"wholegroup", {&o->wholegroup, 0}}, {"guessstores", {&o->guessstores, 0}},
       {"halves", {&o->halves, 0}},         {"early", {&o->early, 0}},
-      {"plantbug", {&o->plantbug, 0}},
+      {"plantbug", {&o->plantbug, 0}},     {"lag", {&o->lag, 0}},
+      {"flush", {&o->flush, 0}},           {"split", {&o->split, 0}},
+      {"hold", {&o->hold, 0}},             {"slow", {&o->slow, 0}},
+      {"head", {&o->head, 0}},             {"fp", {&o->fp, 0}},
+      {"utlb", {&o->utlb, 0}},             {"clmul", {&o->clmul, 0}},
+      {"clmulbusy", {&o->clmulbusy, 1}},   {"blocking", {&o->blocking, 0}},
+      {"sure", {&o->sure, 0}},             {"learn", {&o->learn, 0}},
+      {"turn", {&o->turn, 0}},
   };
   const auto& own = c->ooo ? out_of_order : in_order;
   all.insert(own.begin(), own.end());

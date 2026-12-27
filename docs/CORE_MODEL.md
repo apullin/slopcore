@@ -34,6 +34,7 @@ options.
 |---|---|
 | `today` | the in-order core of this repository |
 | `ooo2`, `ooo3`, `ooo4` | the planned core with 2, 3 and 4 lanes and the sizes below |
+| `design` | the planned core with 2 lanes and all rules of [OOO_DESIGN.md](OOO_DESIGN.md) |
 | `frost` | FROST, with the numbers from its documents, for comparison |
 
 `record.sh` builds the benchmarks and the simulator, runs them, and keeps
@@ -43,7 +44,7 @@ only a packed trace, one to five bytes per instruction, in
 | Program | Instructions | Why |
 |---|---:|---|
 | CoreMark, Dhrystone | 5.2 M, 1.0 M | the usual scores |
-| C kernels of `sw/bench/kernels` | 2.4 M | simple loops. The floating-point ones have their own column and do not count in the mean |
+| C kernels of `sw/bench/kernels` | 2.4 M | simple loops. The floating-point ones (`.fp`) and the vector ones (`.vec`) have their own columns and do not count in the mean |
 | [`sw/bench/programs`](../sw/bench/programs/README.md): sort, tree, interp, lz, hash | 3.3 M | branches and loads that are hard to guess |
 | the same with 10 to 20 times more data (`.l`) | 7.6 M | cache misses |
 | Linux 6.12, 4 M instructions of the kernel start-up | 3.0 M measured | supervisor code, page tables, large code |
@@ -104,6 +105,13 @@ CoreMark (1.32x and 1.18x). Not every program gains: quicksort is 7% slower
 per cycle than today with two lanes, because a wrong guess costs more in the
 longer pipeline. Scalar floating point falls from 0.55 to 0.31 instructions
 per cycle, because each such instruction runs alone (#192).
+
+**The design came later** ([OOO_DESIGN.md](OOO_DESIGN.md)), and its rules are
+not in these tables. Two of them cost speed: a place can be filled again only
+some cycles after an instruction has left it, and after a wrong guess the whole
+window is emptied. So its sizes were chosen with the preset `design`. `today` in
+these tables still has the data cache that wrote a changed line back before it
+asked for the new one. Since #279 it asks first, which brings 4.4% on average.
 
 ## Other choices
 
@@ -220,7 +228,7 @@ together bring 4.6% on average and 6.4% on CoreMark.
 
 **Today's core: to the cycle, almost.** A trace holds the cycle in which the
 RTL finished every instruction, so the model can be compared directly
-(`core-model rtl : TRACE...`):
+(`core-model rtl : TRACE...`; `rtl design` compares the design instead):
 
 | Program | Instructions | RTL cycles | Model |
 |---|---:|---:|---:|
@@ -237,14 +245,16 @@ d79cc4d, before the pipelined crypto unit (#225). Since #225 an instruction
 that needs the result of a carry-less multiply, a bit count, SHA or AES waits
 one or two cycles, and CoreMark takes 5,219,307 cycles. The model does not
 know this yet: those instructions still take one cycle in it, on today's core
-and on the planned ones. Adjusting it and recording again is still to do.
+and on the planned ones. Only `design` has the real times of the carry-less
+multiply. Adjusting the rest and recording again is still to do.
 
 Since then the preset `today` has got the new direction predictor (#180), the
-jump predictor and the return stack of 8 (#182). The tables on this page, except
-where they say something else, and all traces recorded before need the old ones:
-`core-model rtl pred=counters:64 indirect=0 returns=4 : TRACE...`. With the
-new ones the model expects 9,106 wrong branches on CoreMark, and the RTL makes
-9,115. For `interp` it expects 1,366,124 cycles, and the RTL takes 1,366,127.
+jump predictor and the return stack of 8 (#182), and the data cache that asks for
+a new line first (#279). The tables on this page, except where they say something
+else, and all traces recorded before need the old ones:
+`core-model rtl pred=counters:64 indirect=0 returns=4 victim=2 : TRACE...`. With
+the new predictors the model expects 9,106 wrong branches on CoreMark, and the RTL
+makes 9,115. For `interp` it expects 1,366,124 cycles, and the RTL takes 1,366,127.
 
 The kernel that is 2.35% off (region 20, `vadd_i64`) is short, and the vector
 version of another kernel ran just before it. The model does not follow
@@ -261,7 +271,7 @@ compare with yet. What speaks for it:
   while the model was written: it led to a mistake in the predictor.
 - Thirteen short programs whose time can be worked out by hand (chains of
   additions, loads, multiplications, misses, wrong guesses, ...) take exactly
-  that time, with 2, 3 and 4 lanes.
+  that time, with 2, 3 and 4 lanes and in the design.
 - More of anything never makes all programs together more than 0.05% slower,
   see below.
 
@@ -271,9 +281,10 @@ loads never have to be repeated. The L2 was never compared with hardware
 either. Differences below about 0.5% mean nothing.
 
 The sizes were chosen on the same programs that the tables show, and all of
-them are small. gcc, Python, SSH and a Debian boot (#172) need the F2 and are
-still missing. They have more code and more data, so they should ask for more
-predictor and more cache first.
+them are small. gcc, Python, SSH and a Debian boot are being recorded (#172).
+They have more code and more data, so they should ask for more predictor and
+more cache first. The first numbers from them are in
+[OOO_DESIGN.md](OOO_DESIGN.md#in-short).
 
 ### The self-check
 
@@ -282,19 +293,20 @@ than half a minute, on seven tiny traces in `tools/core-model/tests`:
 
 - the short programs with known times, and branch patterns that a predictor
   has to learn;
-- 32 steps for each width and 12 for today's core (more lanes, a larger
-  window, a shorter latency, ...): none may be slower. Allowed are 0.05% for
-  all programs together and 1% for a single one, because other instructions
-  in flight change what the predictor and the caches see, and "oldest ready
-  first" does not always start the most urgent instruction. The largest
-  losses there are 0.03% and 0.94%. A larger predictor has to be faster only
-  where it guesses better, because some of the traces are too short to train
-  it;
+- 42 steps for each width, 41 for the design and 13 for today's core (more
+  lanes, a larger window, a shorter latency, ...): none may be slower. Allowed
+  are 0.05% for all programs together and 1% for a single one, because other
+  instructions in flight change what the predictor and the caches see, and
+  "oldest ready first" does not always start the most urgent instruction. The
+  largest losses there are 0.03% and 0.94%. The design keeps places longer, so
+  more depends on the order: there it is 0.2% and 1.5%, with 0.13% and 1.3%
+  seen. A larger predictor has to be faster only where it guesses better,
+  because some of the traces are too short to train it;
 - an early version of the model let some wrong guesses cost nothing. That
   mistake can be switched on (`plantbug=1`), and both checks above must
   notice it;
 - the in-order model within 2% of the RTL on a short Dhrystone run (recorded
-  before #180 and #182, so with the old predictors);
+  before #180, #182 and #279, so with the old predictors and data cache);
 - the cycles of every preset must equal `tests/expected.txt`. After a wanted
   change: `make check-accept`.
 
@@ -315,12 +327,36 @@ of all older stores are known and takes its value from a waiting store. After
 a wrong guess fetch restarts 3 cycles after the branch started, and new
 instructions need 5 cycles to rename. An L2 can be added (`l2=256`).
 
+**The design** has these rules on top. Each is an option (`model.h`):
+
+- An instruction retires 4 cycles after its result at the earliest, a load or
+  store when it has passed the load pipe (`lag`).
+- No snapshots: after a wrong guess, renaming goes on 2 cycles after the branch
+  has retired (`flush`).
+- One queue for each ALU (`split`). Places can be filled again only later
+  (`hold`, `turn`), and a load keeps its place until its data is there.
+- Multiplier, divider and crypto unit start through the second ALU's slot, and
+  their results take the place of a load (`slow`, `clmul`, `clmulbusy`).
+- Vector, floating-point, atomic and device instructions start one after the
+  other as soon as nothing older can fail, and younger ones go on (`head`). Only
+  loads wait until an atomic, a device access or a vector store before them is
+  over. Floating-point loads and stores run like all others (`fp`).
+- That nothing older can fail is known 2 cycles after the last one of them has
+  proven it.
+- A small direct-mapped TLB (`utlb`). A page that is not in it costs 8 cycles
+  more, and only an instruction before which nothing can fail may ask for it. With
+  `sure=2` the same holds for a line that the data cache does not have, with
+  `sure=0` for neither.
+- One branch per cycle retires, because the predictors learn from one (`learn`).
+- The order in which a changed line is written back (`victim`, also for `today`).
+  With `blocking=1` the data cache answers nothing during a miss, like today's.
+
 **Not modelled:**
 
 - Vector code. It is replayed with the time the RTL took, and its memory
   accesses do not reach the cache model.
-- Floating point, CSR, fence and atomic instructions run alone in the
-  out-of-order core, as planned in #192. Floating point has the RTL's times.
+- Floating point, CSR, fence and atomic instructions run alone in `ooo2` to
+  `ooo4`, as planned in #192. Floating point has the RTL's times.
 - Page sizes and physical addresses are not in the trace. Kernel text and the
   linear map count as 2 MiB pages, everything else as 4 KiB.
 - Loads on a wrong path, and interrupts at other times than in the trace.

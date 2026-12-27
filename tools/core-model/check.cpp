@@ -83,7 +83,8 @@ int CheckKnown(const Config& c, bool print) {
     Add(p, Sd(5, 4), kData);
     Add(p, Ld(5, 4), kData);
   });
-  failed += Expect(c, print, "chain of misses", "icache=0 pred=perfect lat=40", 100 * (o.load + 50),
+  failed += Expect(c, print, "chain of misses", "icache=0 pred=perfect lat=40 utlb=0",
+                   100 * (o.load + 50),
                    [](Program* p, int i) { Add(p, Ld(5, 5), kData + 64 * i); });
   // 400 lines in turn: too many for the L1, all in the L2 after one pass.
   failed += Expect(c, print, "chain of L2 hits",
@@ -161,6 +162,9 @@ int CheckPredictors() {
 // just above the largest losses there are: 0.03% over all programs and 0.94%
 // for a single short one.
 constexpr double kAllTolerance = 0.0005, kOneTolerance = 0.01;
+// With `turn` a place is taken longer than its instruction needs it, and more
+// instructions act on what the predictor knew before.
+constexpr double kAllWithTurn = 0.002, kOneWithTurn = 0.015;
 
 const std::vector<std::string> kInOrderSteps = {
     "lanes=1,2",
@@ -175,6 +179,7 @@ const std::vector<std::string> kInOrderSteps = {
     "returns=1,4,16",
     "indirect=0,1,2,3",
     "pred=counters:64,ahead:2048,tage:1024,perfect",
+    "victim=2,1,0",
 };
 
 const std::vector<std::string> kSteps = {
@@ -210,10 +215,22 @@ const std::vector<std::string> kSteps = {
     "returns=1,4,16",
     "indirect=0,1,2",
     "pred=counters:64,tage:1024,perfect",
+    "victim=2,1,0",
+    "lag=8,4,0",
+    "flush=8,4,2",
+    "hold=2,1,0",
+    "turn=4,2,1",
+    "head=2,1",
+    "utlb=2,8,32,64",
+    "blocking=1,0",
+    "sure=2,1,0",
+    "learn=1,2,0",
 };
 
 int CheckSteps(const std::vector<Trace>& traces, const Config& start, bool print) {
   int failed = 0;
+  const double all = start.out.turn ? kAllWithTurn : kAllTolerance;
+  const double one = start.out.turn ? kOneWithTurn : kOneTolerance;
   auto compare = [&](const std::string& step, const std::string& program, uint64_t before,
                      uint64_t now, double tolerance) {
     if (double(now) <= double(before) * (1 + tolerance)) return;
@@ -224,6 +241,7 @@ int CheckSteps(const std::vector<Trace>& traces, const Config& start, bool print
   };
   for (const std::string& text : start.ooo ? kSteps : kInOrderSteps) {
     const std::string key = text.substr(0, text.find('='));
+    if (key == "halves" && start.out.split) continue;  // two ways to share the ALUs
     std::vector<uint64_t> before, before_wrong;
     for (const std::string& value : Split(text.substr(key.size() + 1), ',')) {
       Config c = start;
@@ -241,7 +259,7 @@ int CheckSteps(const std::vector<Trace>& traces, const Config& start, bool print
         // needs longer to learn than some of the short traces last.
         if (key == "pred" && wrong[k] > before_wrong[k]) continue;
         compare(key + "=" + value, k ? traces[k - 1].name : "all programs", before[k], now[k],
-                k ? kOneTolerance : kAllTolerance);
+                k ? one : all);
       }
       before = now;
       before_wrong = wrong;
@@ -254,7 +272,7 @@ int CheckSteps(const std::vector<Trace>& traces, const Config& start, bool print
 
 int Check(const std::vector<Trace>& traces) {
   int failed = CheckPredictors() + CheckSteps(traces, FromPreset("today"), true);
-  for (const char* name : {"ooo2", "ooo3", "ooo4"}) {
+  for (const char* name : {"ooo2", "ooo3", "ooo4", "design"}) {
     const Config c = FromPreset(name);
     failed += CheckKnown(c, true) + CheckSteps(traces, c, true);
   }
@@ -271,11 +289,13 @@ int Check(const std::vector<Trace>& traces) {
   }
   for (const Trace& t : traces) {
     if (!t.marked) continue;  // cut out: the RTL started it with warm caches
-    // These traces come from the core before its predictors (#180, #182).
+    // These traces come from the core before its predictors (#180, #182) and
+    // from a data cache that wrote a changed line back first (#279).
     Config c = FromPreset("today");
     Set(&c, "pred", "counters:64");
     Set(&c, "indirect", "0");
     Set(&c, "returns", "4");
+    Set(&c, "victim", "2");
     const Result r = Run(t, c);
     const double diff = double(r.cycles[0]) / double(r.rtl[0]) - 1;
     std::printf("%s: in-order model %" PRIu64 " cycles, RTL %" PRIu64 "\n", t.name.c_str(),

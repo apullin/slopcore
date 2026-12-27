@@ -46,6 +46,8 @@ struct DCache {
   bool ahead = false, ahead_data = false;
   uint64_t ahead_dw = 0;    // doubleword read ahead in the last cycle
   bool store_buffered = false;
+  int order = kVictimFirst;
+  bool victim = false;      // a line that is written back behind the fill
 };
 
 struct Access {
@@ -98,11 +100,13 @@ bool StepDCache(DCache* d, Bus* bus, const Access& op, const Access& next, uint6
     } else {
       ++*misses;
       d->line = op.addr >> kLineShift;
-      if (Insert(&d->tags, d->line)) {
+      const bool dirty = Insert(&d->tags, d->line);
+      if (dirty && d->order == kVictimFirst) {
         d->state = DCache::kReadVictim;
         d->until = now + kBeats + 1 + (d->store_buffered ? 1 : 0);
       } else {
         d->state = DCache::kWait;
+        d->victim = dirty;
       }
       return false;
     }
@@ -118,6 +122,8 @@ bool StepDCache(DCache* d, Bus* bus, const Access& op, const Access& next, uint6
     if (Send(bus, now, &d->until, false)) {
       d->state = DCache::kFill;
       d->until += 1;  // replay
+      if (d->victim) bus->free_at += kBeats + (d->order == kVictimBehind ? bus->lat : 0);
+      d->victim = false;
     }
   } else if (d->state == DCache::kFill && now == d->until) {
     d->state = DCache::kLookup;
@@ -201,6 +207,7 @@ Result RunInOrder(const Trace& t, const InOrderConfig& cfg) {
   ICache ic;
   ic.tags = MakeCache(cfg.mem.icache * 1024 / 64 / cfg.mem.iways, cfg.mem.iways);
   DCache dc;
+  dc.order = cfg.victim;
   dc.tags = MakeCache(cfg.mem.dcache * 1024 / 64 / cfg.mem.dways, cfg.mem.dways);
   Cache tlb = MakeCache(1, std::max(1, cfg.mem.tlb));
   Walker walk;
@@ -358,7 +365,7 @@ Result RunInOrder(const Trace& t, const InOrderConfig& cfg) {
         int busy = 1;
         if (x.cls == kDiv) busy = int(x.aux);
         if (x.cls == kFp) busy = FpCycles(x);
-        if (x.cls == kVector) busy = std::max(1, int(x.rtl - in[i ? i - 1 : 0].rtl));
+        if (x.cls == kVector) busy = int(VectorCycles(in, i));
         if (busy > 1) ex_free = now + 1 + busy;
         if (PrivilegedCsrWrite(x)) id_wait = p + 3;
         ex.push_back({i, p + 1});
