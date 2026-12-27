@@ -192,7 +192,9 @@ module fv_ooo_rob
     for (int l = 0; l < int'(NUM_LANES); l++) begin
       of_watched[l] = '{valid: 1'b1, writes: watched_q.writes, fpd: watched_q.fpd, rd: watched_q.rd,
                         is_store: watched_q.unit == U_STORE, is_branch: watched_q.unit == U_BRANCH,
-                        is_load: watched_q.unit == U_LOAD};
+                        is_load: watched_q.unit == U_LOAD,
+                        is_call: (watched_q.insn[6:0] == 7'b1101111) &&
+                                 (watched_q.rd inside {5'd1, 5'd5})};
       if (commit[l].valid && (at_t'(behind(first_q, num_t'(l))) == watch))
         same_ok &= commit[l] == of_watched[l];
     end
