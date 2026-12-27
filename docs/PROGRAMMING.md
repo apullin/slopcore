@@ -310,7 +310,7 @@ the real DDR timing and clock.
 | `make -C sim fpgatop-examples` | every example on `fpga_top_tb` (DDR-like AXI timing) | ~22 s with `-j4` |
 | `make -C sim fpgatop-f2-examples` | the F2-map examples (`hbm_touch`) on `fpga_top_tb_f2` (the F2's 80 GiB window over a sparse memory model) | 19 s run on the Linux build instance |
 | `make core-test` | includes `examples`, `crypto-lib`, `fpgatop-example-hello` / `-timer_irq` and `fpgatop-f2-examples`. Needs the Python package `cryptography` | adds ~30 s, the time of `crypto-lib` and the `hbm_touch` run to a ~34 min suite |
-| `make -C sim crypto-lib` | the crypto library ([section 9.1](#security)): 1,592 cases against published answers and OpenSSL, then the checks with different secrets. Needs the Python package `cryptography` | about 10 min of CPU time (estimated from its 60M cycles), in four parts that run side by side with `-j4` |
+| `make -C sim crypto-lib` | the crypto library ([section 9.1](#security)): 1,592 cases against published answers and OpenSSL, then the checks with different secrets. Needs the Python package `cryptography` | about 10 min of CPU time (estimated from its 60M cycles), in seven parts that run side by side with `-j4` |
 
 CI runs `examples` on every pull request, and `crypto-lib` on `main` and on
 pull requests that change the SDK or the crypto units.
@@ -658,8 +658,8 @@ in QEMU):
   messages against OpenSSL (1,592 cases on the simulated core, 6,492 on QEMU);
 - GCM with every byte of the tag changed, and changes in the IV, the header,
   the message and the lengths;
-- each function with different secrets: the same instructions, the same
-  addresses and the same number of cycles (GCC 13, `-O2`), and nothing on the
+- each function with different secrets: the same instructions in the same
+  cycles, with the same addresses (GCC 13, `-O2`), and nothing on the
   stack that depends on the secrets (GCC 13 with `-O2`; on Linux, GCC 14 with
   `-O1`, `-O2`, `-O3` and `-Os`, and `-O2` with checks for undefined
   behaviour).

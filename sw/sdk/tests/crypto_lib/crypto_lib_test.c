@@ -6,8 +6,9 @@
  *
  * Secrets: what a function leaves on the stack must not depend on them, nor
  * how long it takes, nor which instructions it runs and which addresses it
- * uses. The time and the addresses (trace.py) are checked in a run of its
- * own, on bare metal without a file and with the caches off.
+ * uses. The time and the addresses are checked by trace.py, in simulations
+ * of their own: on bare metal, with the caches off, and with a file that has
+ * only one byte, the number of the secrets.
  *
  * On the SoC the file is loaded at CASES (make crypto-lib in sim/); on Linux
  * its name is the argument. */
@@ -47,12 +48,12 @@ static void failed(int line, const char *what) {
 }
 #define CHECK(cond) ((cond) ? (void)0 : failed(__LINE__, #cond))
 
+static uint64_t random_state = 0x9e3779b97f4a7c15;
 static uint32_t below(uint32_t n) { /* xorshift64* */
-  static uint64_t s = 0x9e3779b97f4a7c15;
-  s ^= s >> 12;
-  s ^= s << 25;
-  s ^= s >> 27;
-  return (uint32_t)((s * 0x2545f4914f6cdd1d) >> 33) % n;
+  random_state ^= random_state >> 12;
+  random_state ^= random_state << 25;
+  random_state ^= random_state >> 27;
+  return (uint32_t)((random_state * 0x2545f4914f6cdd1d) >> 33) % n;
 }
 
 /* ---------------- buffers ---------------- */
@@ -294,9 +295,13 @@ static volatile int verdict;
 
 /* noinline: leaves nothing in registers that a function saves on its stack. */
 static __attribute__((noinline)) void new_secrets(int variant) {
+  /* All 0, all 1 or random. No branch, so the branch predictor always learns
+   * the same. */
+  const uint8_t fixed = variant == 1 ? 0xff : 0, mask = variant > 1 ? 0xff : 0;
   uint8_t *p = secret.key;
+  random_state += (uint64_t)variant;
   for (size_t i = 0; i < sizeof secret.key + TEXT_LEN; i++)
-    p[i] = variant == 0 ? 0 : variant == 1 ? 0xff : (uint8_t)below(256);
+    p[i] = (uint8_t)((below(256) & mask) | fixed);
   slop_aes_init(&secret.aes, secret.key, 256);
   slop_aes_gcm_seal(&secret.aes, public_iv, public_aad, 20, secret.text, TEXT_LEN, secret.sealed,
                     secret.tag);
@@ -391,31 +396,17 @@ static void check_stack(void) {
 }
 
 #ifndef __linux__
-/* With the caches off, only the program decides how long it takes. mscratch:
- * tells trace.py which operation runs. */
-static void check_time(void) {
-  static slop_perf_t first[OP_COUNT];
-  for (int variant = 0; variant < 4; variant++) {
-    new_secrets(variant);
-    for (int i = 0; i < OP_COUNT; i++) {
-      slop_perf_t t;
-      for (int j = 0; j < 3; j++) { /* twice for the branch predictor */
-        const slop_perf_t start = slop_perf_now();
-        slop_csr_write(mscratch, i + 1);
-        ops[i].run();
-        slop_csr_write(mscratch, 0);
-        t = slop_perf_since(start);
-      }
-      if (variant == 0) first[i] = t;
-      if (t.cycles != first[i].cycles || t.instret != first[i].instret) {
-        slop_printf("%s: %lu cycles, %lu instructions; with other secrets %lu and %lu\n",
-                    ops[i].name, (unsigned long)t.cycles, (unsigned long)t.instret,
-                    (unsigned long)first[i].cycles, (unsigned long)first[i].instret);
-        failed(__LINE__, "the time depends on the secrets");
-      }
-    }
+/* One set of secrets in each simulation: the branch predictor learns, so a
+ * second set in the same one would take another time. mscratch tells
+ * trace.py, which compares the simulations, which operation runs. */
+static void run_for_trace(int variant) {
+  new_secrets(variant);
+  for (int i = 0; i < OP_COUNT; i++) {
+    slop_csr_write(mscratch, i + 1);
+    ops[i].run();
+    slop_csr_write(mscratch, 0);
   }
-  slop_printf("Each function takes the same time with all secrets\n");
+  slop_printf("crypto_lib: ran with secrets %d\n", variant);
 }
 #endif
 
@@ -464,7 +455,7 @@ int main(int argc, char **argv) {
 int main(void) {
   const case_t *cases = (const case_t *)CASES;
   if (cases->op == END) {
-    check_time();
+    run_for_trace(cases->name[0]);
     return 0;
   }
 #endif
