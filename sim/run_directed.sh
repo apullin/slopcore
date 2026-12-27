@@ -219,8 +219,8 @@ run hpm hpm_directed.bin
 # Branch history across traps, interrupts and restarts of fetch. The small
 # tables of the ASIC builds (slop_cache_pkg, BPRED_IW) cannot learn it.
 case $TAG in fakeram45|sky130|vendor) ;; *) run bpred bpred_directed.bin 3000000 ;; esac
-# An interrupt at every place in a run of branches: five are on their way
-# when its trap is taken.
+# An interrupt at every place in a run of branches: with the caches on, five
+# are on their way when its trap is taken.
 for o in $(seq 200 240); do
   echo "[$TAG] core_tb bpred_irq_directed.bin --irq-timer-after $o ${EXTRA[*]} --mem-seed $seed"
   COV_FILE="${COV_PREFIX}_bpredirq_${o}_${TAG}.dat" "$TB" bpred_irq_directed.bin \

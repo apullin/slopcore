@@ -393,11 +393,11 @@ module slop_bpred #(
       end else if (give_i || give2_i) begin
         chk_q <= {chk_q[126:0], give_i ? taken_o : give2_taken_i};
       end
-      if (look && (ahead <= 3'd4) && ({h0, fi, ft} != {chk_hist[H0-1:0], chk_fi, chk_ft}))
+      if (look && (ahead != 3'd5) && ({h0, fi, ft} != {chk_hist[H0-1:0], chk_fi, chk_ft}))
         $error("slop_bpred: wrong history");
       if (retire && (mem_taken_q != chk_q[7'(num_t'(next_q - mem_q - 3'd1))]))
         $error("slop_bpred: a branch retired with another direction");
-      if ((mem_go_i && !trap_i && (num_t'(next_q - mem_q) > 3'd4)) ||
+      if ((mem_go_i && (num_t'(next_q - mem_q) > (trap_i ? 3'd5 : 3'd4))) ||
           (3'(wait_q) + 3'(give_i) + 3'(give2_i) - 3'(look) > 3'd3))
         $error("slop_bpred: too many branches on their way");
       if (redirect_i && (chk_done > (trap_i ? 3'd5 : 3'd4)))
