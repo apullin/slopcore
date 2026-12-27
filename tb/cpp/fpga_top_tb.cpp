@@ -15,7 +15,8 @@
 //          [--boot 0xADDR] [--no-cache] [--exit-string TEXT]
 //          [--fail-string TEXT]
 //          [--tohost 0xADDR] [--uart-log FILE] [--uart-in FILE]
-//          [--uart-pop PCT] [--rerun N] [--reset-mid N] [--trace-traps]
+//          [--uart-pop PCT] [--rerun N] [--reset-mid N ...]
+//          [--reset-pulse N ...] [--cl-reset-mid N ...] [--trace-traps]
 //          [--engine-test] [--rtc-ns N] [--finisher] [--expect-fin V]
 //          [--expect-err 0xADDR] [--check-bursts N] [--poke 0xADDR=0xVAL]
 //          [--axi-lat A:B] [--axi-gap N] [--axi-ready PCT]
@@ -30,7 +31,13 @@
 //   --reset-mid N: in the first run, request SoC reset N cycles
 //     after release (mid-traffic: the bridge must finish the
 //     transaction in flight before the SoC is reset), then reload
-//     and start over; this aborted run does not count.
+//     and start over; this aborted run does not count. Given again,
+//     the next run is aborted too, and so on.
+//   --reset-pulse N: the same, but the request lasts one cycle, which
+//     gives the shortest reset, and the images are not loaded again.
+//   --cl-reset-mid N: the same with rst_ni, between two clock edges
+//     and at the first cycle from N on with no AXI traffic (the model
+//     has no reset).
 //   --uart-pop PCT: probability per cycle that the host pops a TX
 //     byte (default 50). A low value fills the TX FIFO: the 16550 is
 //     back-pressured and no byte may be lost (#63).
@@ -119,7 +126,12 @@ int main(int argc, char** argv) {
   bool trace_traps = false, cache_en = true, engine_test = false;
   bool finisher = false;
   int uart_pop_pct = 50, reruns = 0, check_bursts = 0;
-  uint64_t reset_mid = 0, rtc_ns = 0, expect_fin = 0x5555, expect_err = 0;
+  struct MidReset {
+    uint64_t at;
+    enum { HOST, PULSE, CL } kind;
+  };
+  std::deque<MidReset> reset_mid;
+  uint64_t rtc_ns = 0, expect_fin = 0x5555, expect_err = 0;
   bool have_expect_err = false;
   AxiConfig axi_cfg;
   for (int i = 1; i < argc; ++i) {
@@ -150,7 +162,11 @@ int main(int argc, char** argv) {
     } else if (std::strcmp(argv[i], "--uart-pop") == 0 && need(i)) {
       uart_pop_pct = std::atoi(argv[++i]);
     } else if (std::strcmp(argv[i], "--reset-mid") == 0 && need(i)) {
-      reset_mid = std::strtoull(argv[++i], nullptr, 0);
+      reset_mid.push_back({std::strtoull(argv[++i], nullptr, 0), MidReset::HOST});
+    } else if (std::strcmp(argv[i], "--reset-pulse") == 0 && need(i)) {
+      reset_mid.push_back({std::strtoull(argv[++i], nullptr, 0), MidReset::PULSE});
+    } else if (std::strcmp(argv[i], "--cl-reset-mid") == 0 && need(i)) {
+      reset_mid.push_back({std::strtoull(argv[++i], nullptr, 0), MidReset::CL});
     } else if (std::strcmp(argv[i], "--rerun") == 0 && need(i)) {
       reruns = std::atoi(argv[++i]);
     } else if (std::strcmp(argv[i], "--exit-string") == 0 && need(i)) {
@@ -520,14 +536,31 @@ int main(int argc, char** argv) {
                (!exit_string.empty() && pop &&
                 uart_out.find(exit_string) != std::string::npos);
     }
-    if (phase == RUN && reset_mid != 0 && cycle - run_start == reset_mid) {
+    if (phase == RUN && !reset_mid.empty() && cycle - run_start >= reset_mid.front().at &&
+        (reset_mid.front().kind != MidReset::CL ||
+         (axi.Idle() && !dut->m_axi_awvalid && !dut->m_axi_wvalid && !dut->m_axi_arvalid))) {
+      const char* const names[] = {"reset requested", "reset pulse", "rst_ni"};
+      const auto kind = reset_mid.front().kind;
+      reset_mid.pop_front();
       std::fflush(stdout);
-      std::fprintf(stderr, "\nreset requested mid-run at %llu cycles after release\n",
-                   U(reset_mid));
-      reset_mid = 0;
+      std::fprintf(stderr, "\n%s mid-run at %llu cycles after release\n", names[kind],
+                   U(cycle - run_start));
       dut->soc_reset_req_i = 1;
       phase = RESETTING;
       phase_cycles = 0;
+      if (kind == MidReset::PULSE) {
+        step();
+        dut->soc_reset_req_i = 0;
+        phase = RUN;
+        run_start = cycle;
+        uart_out.clear();
+        have_count = false;
+      } else if (kind == MidReset::CL) {
+        dut->rst_ni = 0;
+        for (int i = 0; i < 8; ++i) step();
+        dut->rst_ni = 1;
+        have_count = false;
+      }
     } else if (passed) {
       std::fflush(stdout);
       std::fprintf(stderr,

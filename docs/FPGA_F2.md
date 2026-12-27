@@ -203,6 +203,19 @@ Shell PCIS (host loads DDR) ─> PCIS_SLC (register slice) ─> SmartConnect "XD
   calls `aws_clkgen_deassert_resets()` / `aws_clkgen_set_recipe()`.
   The SoC is additionally held by OCL `CTRL.soc_reset_req` (resets
   to 1).
+- Resets and the AES tables (#233): registers with an asynchronous reset,
+  like the core's, can damage the contents of a block RAM that they
+  address, even when nothing is written
+  ([UG573](https://docs.amd.com/r/en-US/ug573-ultrascale-memory-resources/Block-RAM-Summary)),
+  and by default Vivado does not time what follows a reset pin
+  ([UG835](https://docs.amd.com/r/en-US/ug835-vivado-tcl-commands/config_timing_analysis)).
+  The SoC's caches, register files and FIFOs start empty or undefined
+  after a reset anyway, but the AES tables are only filled when the FPGA is
+  loaded. So `slop_fpga_top` disables them one clock cycle before every SoC
+  reset; any other table that Vivado puts in block RAM needs the same. While the core clock stands still the reset waits:
+  assert it before changing the clock, as the AWS SDK does.
+  `make -C sim fpgatop-aes-reset` tests the order, not the electrical
+  effect.
 - Clock-domain crossings: only the two AXI clock converters and XPM
   CDC cells (`xpm_cdc_async_rst`, `xpm_cdc_single`,
   `xpm_cdc_array_single`).
