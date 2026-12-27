@@ -309,8 +309,8 @@ package slop_ooo_pkg;
     logic        valid;
     logic        steer;           // fetch goes on at pc. 0: a wrong branch steered it long ago
     logic [63:0] pc;              // the next instruction, if steer
-    logic        to_head;         // the first instruction there: a load or store goes to the head, and no interrupt
-                                  // is put before it. 0 with steer: the small TLB forgets all pages
+    logic        to_head;         // only with steer, too. 1: if the one at pc is a load or store, it goes to the head,
+                                  // and no interrupt is put before it. 0: the small TLB forgets all pages
   } flush_t;
 
   // Head to reorder buffer: the last two of flush_t for an instruction that
