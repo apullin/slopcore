@@ -77,13 +77,57 @@ build/tools/act-tests third_party/riscv-arch-test sw/act4-core Sm,Zba
 
 ## Generated tests
 
-574 of our 2,729 tests are files in riscv-arch-test. The others, all vector
-suites and 26 privileged ones, are not: only its own generator, in Python,
-writes them. `scripts/generate_act_tests.sh` runs it, with `mise`, for the
-suites that are missing. For suites like I and M it does nothing, and no
-Python is needed.
+574 of our 2,729 tests are files in riscv-arch-test. The other 2,155, all
+vector suites and 26 privileged ones, are not: there they exist only as a
+generator in Python (`generators/testgen`). We wrote the parts of it that our
+suites need in C++: `tools/act-generator`. It reads the test plans of
+riscv-arch-test (`testplans/*.csv`) and writes the same files, byte for byte.
+35 of its 2,190 files are not built: the 34 in `no_elf.txt`, and one for Sv32.
 
-CI keeps the generated tests in a cache (`.github/actions/act4-generated`).
-Only a new version of riscv-arch-test or a change of the shard's suites starts
-the generator again. Our own generator in C++ will replace this step
-([#255](https://github.com/bubblebabyboi/slopcore/issues/255)).
+`scripts/build_act4_core.sh` calls it through `scripts/generate_act_tests.sh`.
+All suites take a few seconds, so CI writes them again each time instead of
+storing them. Three checks see to it that no test is wrong or missing:
+
+- `tools/act-generator/checksums.txt` has the number of files and a checksum
+  for each suite, made from the files of the original. The script compares
+  them every time.
+- The program stops at an instruction type, a coverpoint or a suite that it
+  does not know.
+- Its random numbers must be those of Python (`make -C tools/act-generator
+  check`, part of `make host-tools-check` on every pull request).
+
+## A newer version of riscv-arch-test
+
+The program knows one version, and the script refuses any other. Moving on is
+work, and it needs Python once, on your own computer, never in CI:
+
+1. Put the new commit into `scripts/setup.sh`. Run
+   `git -C third_party/riscv-arch-test fetch`, then `scripts/setup.sh --fetch-act`.
+2. Let riscv-arch-test write its tests once. It needs
+   [mise](https://mise.jdx.dev), which installs the rest:
+
+   ```bash
+   cd third_party/riscv-arch-test
+   mise trust && mise install
+   rm -f work/stamps/*.stamp     # or a second call writes nothing
+   mise exec -- make tests EXTENSIONS=Vx8,Vx16,Sm     # all in checksums.txt
+   mv tests ../act-reference && git checkout tests
+   ```
+3. See what has changed in the generator
+   (`git diff 6af53584 -- generators/testgen testplans`) and change ours until
+   every file is the same. This shows the first difference in each suite:
+
+   ```bash
+   make -C tools/act-generator compare REFERENCE=../../third_party/act-reference
+   ```
+
+   A new kind of test has to be written in C++ here. That can be a few lines
+   or a few hundred.
+4. Write the new checksums, from the files of the original, and the new commit
+   at the top of the list:
+
+   ```bash
+   tools/act-generator/checksums.sh third_party/act-reference Vx8 Vx16 Sm
+   ```
+5. Run the `full-regression.yml` workflow and go through `no_elf.txt` and
+   `waivers.txt`.

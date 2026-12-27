@@ -38,10 +38,10 @@ Its summary page lists the jobs with their times.
 
 `sw/act4-core/suites.txt` lists the ACT suites and their shards; to test
 one more extension, add it there. The ELFs are cached until the list, the
-core's ACT configuration, `tools/act-tests` or a tool version changes. A cache
-made on `main` serves every branch, so after such a change run the
-workflow once on `main`. The tests that riscv-arch-test has to generate first
-have a cache of their own
+core's ACT configuration, `tools/act-tests`, `tools/act-generator` or a tool
+version changes. A cache made on `main` serves every branch, so after such a
+change run the workflow once on `main`. 2,155 of the 2,729 tests are not files
+in riscv-arch-test: our own program writes them, without Python
 ([`sw/act4-core`](../sw/act4-core/README.md#generated-tests)).
 
 ## Formal proofs

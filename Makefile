@@ -131,10 +131,13 @@ $(BUILD)/tools/act-tests: tools/act-tests/main.cpp
 
 .PHONY: host-tools host-tools-check
 host-tools: $(patsubst scripts/%.cpp,$(BUILD)/tools/%,$(wildcard scripts/*.cpp)) $(BUILD)/tools/act-tests ## Build all of them
+	$(MAKE) -C tools/act-generator -j4
 
 # Tools whose output is a stream must fail when they cannot write it: a disk
-# that fills up would otherwise leave a short vector file that passes.
-host-tools-check: host-tools ## Run them with a closed output
+# that fills up would otherwise leave a short vector file that passes. The
+# generator of the official tests must make the same random numbers as Python.
+host-tools-check: host-tools ## Run them with a closed output, check the random numbers
+	$(MAKE) -C tools/act-generator check
 	echo 0 0 0 0 | $(BUILD)/tools/testfloat_fpu_vectors f64_add min 2>&1 >&- | grep "cannot write"
 	$(BUILD)/tools/act_sig_cases /dev/null /dev/null /dev/null none --csv 2>&1 >&- | grep "cannot write"
 

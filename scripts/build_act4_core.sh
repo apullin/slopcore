@@ -2,8 +2,9 @@
 # Build the official RISC-V tests (ACT4, riscv-arch-test) for the
 # in-house core, as described in sw/act4-core/. Building only: the ELFs
 # land in third_party/riscv-arch-test/work/slop-core/elfs/ and are then
-# run on the core by sim/run_act_core_par.sh. tools/act-tests chooses
-# and builds them; the Sail reference model supplies the expected
+# run on the core by sim/run_act_core_par.sh. tools/act-generator writes
+# the tests that are not files in riscv-arch-test, tools/act-tests chooses
+# and builds all of them; the Sail reference model supplies the expected
 # results, each ELF checks itself and reports via the HTIF tohost halt.
 #
 # What to build: SHARD=<name>, a line of sw/act4-core/suites.txt, or
