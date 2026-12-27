@@ -68,6 +68,7 @@ make -C sim formal LARGE=1           # also the sizes that take many minutes (CI
 | `slop_bpred` | a branch keeps its number from IF to MEM; every lookup uses exactly the directions before it, also after a wrong guess or a trap; training changes only what was read for that branch |
 | `slop_ooo_iq` | every instruction that goes in leaves once, started or removed by a flush; the ALUs get what has started and nothing else; not before its operands are there; in each queue the oldest ready one first; whoever waits for what the queues name is ready exactly when the register is there. With and without the early wakeup |
 | `slop_ooo_rename` | every source gets the register of the last instruction before it that writes it, also after a wrong guess and a trap; a new register is used by nobody else; none is ever lost |
+| `slop_ooo_mem` | every load and store that goes in leaves the queue once, unless a flush removes it, and then nothing of it comes out; it starts only when its operand is there, a load only after the first try of every older store, the oldest one first; each try gets one answer; who has to wait can start again after 16 cycles at the latest; the data of stores leave in program order; only one that nothing older can remove asks for a page or, as set now, for a line, and one at a time |
 | `slop_ooo_rob` | instructions retire in program order, each once, as soon as they are done and cannot fail, and none with or behind one that failed; one cycle after a failed one was the oldest, all that is left is removed; whoever is told that nothing older can fail can rely on it; a place is free only after the cycle in which its instruction retired |
 | `slop_ooo_sq` | a load gets each byte from the youngest older store that writes it, else from the cache, or it is told to wait, and that only if this store cannot help yet; every store is reported once, when it has its page and its data; it reaches the cache once, after it retired, in program order; a flush removes exactly the stores that have not retired |
 | `slop_ooo_slow` | every instruction that goes in starts once, not before its operands are there and its unit is free, the oldest of these first and at once; it books one slot, never that of another one, and four cycles later its own result is there; after a flush nothing is heard of those before it. The units are replaced by simple ones with the same timing, their arithmetic is left to the testbenches |
@@ -102,7 +103,8 @@ may be one the unit never reaches: then a fact is missing.
 What the proofs do not say: they hold for the sizes in `run.cpp` (the cache
 has 2 sets, 2 ways and 16-byte lines there; the predictor, the reorder
 buffer, the ALU queues, the slow queue and the store queue have their real size, the FIFO up to 1,024
-entries; the rename stage of the out-of-order core has its real size for two
+entries; the memory queue has its real 8 places, but the small TLB only 2
+pages; the rename stage of the out-of-order core has its real size for two
 lanes with `LARGE=1`), and only simulation checks that the neighbours keep to
 the assumptions. The cache variant with registered SRAM outputs
 (`SLOP_SRAM_OREG`) has no proof.
@@ -753,8 +755,8 @@ promises are checked in every cycle of every simulation instead, and name
 the block that broke them. Each block of the core (#185,
 [OOO_DESIGN.md](OOO_DESIGN.md)) brings its own, as assertions in its own file;
 the last column says which ones also get a proof in `tb/formal`. The rename
-stage, the ALU queues, the slow queue, the reorder buffer and the store queue
-have theirs already, the rest comes with each ticket.
+stage, the ALU queues, the slow queue, the memory queue, the reorder buffer and
+the store queue have theirs already, the rest comes with each ticket.
 
 | Promise | Where | Also proven |
 |---|---|---|
@@ -765,14 +767,14 @@ have theirs already, the rest comes with each ticket.
 | Every physical register is in exactly one place: it belongs to a name, waits to be freed, or is free. Also in the cycle of a wrong guess or a trap | rename (#189) | done, `fv_ooo_rename.sv` |
 | After a wrong guess or a trap, each name stands for the register of its last writer that is left | rename (#189) | done, `fv_ooo_rename.sv` |
 | No register is written twice before it is given out again, and none is read before it is written | register file (#189) | no |
-| An instruction in a queue leaves it once: started or removed, never both, never neither | each issue queue (#190) | yes; ALU queues done, `fv_ooo_iq.sv`; slow queue done, `fv_ooo_slow.sv` |
-| Only instructions with all operands start, the oldest first where the queue says so | each issue queue (#190) | yes; ALU queues and slow queue done |
-| An instruction that was removed announces no result: its register number may belong to another one by now, and the queues believe every announcement | load pipe, slow units (#190, #191) | slow units done, `fv_ooo_slow.sv`; load pipe no |
-| No queue takes an instruction when it is full | each queue (#188, #190, #191) | yes; ALU queues and slow queue done: a new one never gets a place in use, if rename counts right. Store queue: no, rename counts its places |
+| An instruction in a queue leaves it once: started or removed, never both, never neither | each issue queue (#190, #191) | yes; ALU queues done, `fv_ooo_iq.sv`; slow queue done, `fv_ooo_slow.sv`; memory queue done, `fv_ooo_mem.sv` |
+| Only instructions with all operands start, the oldest first where the queue says so | each issue queue (#190, #191) | yes; ALU queues, slow queue and memory queue done |
+| An instruction that was removed announces no result: its register number may belong to another one by now, and the queues believe every announcement | load pipe, slow units (#190, #191) | slow units done, `fv_ooo_slow.sv`; load pipe done, `fv_ooo_mem.sv` |
+| No queue takes an instruction when it is full | each queue (#188, #190, #191) | yes; ALU queues and slow queue done: a new one never gets a place in use, if rename counts right. Memory queue and store queue: no, rename counts their places |
 | A load gets each byte from the youngest older store that writes it, else from the cache | load pipe and store queue (#191) | yes; store queue done, `fv_ooo_sq.sv` |
 | A store reaches the cache only after it retired, in program order | store queue (#191) | done, `fv_ooo_sq.sv` |
-| A load that has to wait is ready again after 16 cycles at the latest, also when an event was missed | memory queue (#191) | no |
-| Only an instruction that nothing older can remove asks for a page, and only one at a time | load pipe (#191) | no |
+| A load that has to wait is ready again after 16 cycles at the latest, also when an event was missed | memory queue (#191) | done, `fv_ooo_mem.sv` |
+| Only an instruction that nothing older can remove asks for a page, and only one at a time | load pipe (#191) | done, `fv_ooo_mem.sv` |
 | No two lines of a set have the same 8 tag bits that pick the way | new data cache (#191) | yes |
 | A device sees an access only from an instruction that nothing older can remove any more, exactly once, in program order. Fetch and the page walks for fetch obey the same rule | uncached port to the bus (#191) | no |
 | CSRs, `fflags`, `instret`, the LR reservation and the D bits of page tables change only for instructions that retire. A bits may also change for a page walk of fetch | each writer (#192) | no |

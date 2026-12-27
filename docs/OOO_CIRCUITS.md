@@ -18,6 +18,7 @@ then the logic levels below are the only hint.
 - [Register read and ALUs](#register-read-and-alus)
 - [Reorder buffer](#reorder-buffer)
 - [Slow units](#slow-units)
+- [Memory queue and load pipe](#memory-queue-and-load-pipe)
 - [Run it](#run-it)
 - [What is left out](#what-is-left-out)
 
@@ -37,6 +38,7 @@ LUT levels / LUTs, from `make -C sim ooo-levels`:
 | Register read and ALUs | 64 / 80 / 96 registers | 8 / 7,090 | 8 / 17,672 | **9** / 26,203 | 8 / 24,847 |
 | Reorder buffer | 32 places | 6 / 1,497 | | | |
 | Slow units, the queue with today's units | queue of 3 | **10** / 6,677 | | | |
+| Memory queue and load pipe | 8 places, 64 pages | 7 / 1,910 | | | |
 
 LUTs used as RAM are included. The one queue for all lanes and the old store
 queue are gone; commit e0c63a6 has them. The one queue handed through 16 bits per instruction, the new queues also the constants
@@ -227,6 +229,29 @@ of 5: 1.4% of CoreMark. One of the two is the register in which the unit takes i
 operands. A divide books three cycles later than it could, because the divider
 does not say in advance when it is done: 1.0% of Dhrystone, in an experiment with
 the model that is not in git.
+
+## Memory queue and load pipe
+
+[`slop_ooo_mem.sv`](../rtl/ooo/slop_ooo_mem.sv) (#191) holds up to 8 loads and
+stores that wait for their address, and starts one per cycle. The pipe behind
+it adds the address, finds the page and says in M2 what becomes of the
+instruction: it is done, it tries again later, or the head has to do it.
+[Memory](OOO_DESIGN.md#memory) has the rules.
+
+- The first level of the pick is an AND of four things: not on its way, not
+  resting, operand there, all older stores tried. The age matrix has one bit
+  for each pair of places.
+- Who has to try again remembers what it waits for: a page, the cache, or a
+  store. Only that wakes it, or the clock that comes by every 16 cycles, or
+  that nothing older can fail any more. What happened while it was in the
+  pipe counts, too.
+- A place is free as soon as the answer is known, straight from the hit. That
+  way has 3 levels in this block.
+- Offsets, numbers and pages are in LUT RAM, with one copy for each lane that
+  writes. The data of the stores have a ring of their own, because they go to
+  the store queue in program order.
+- The longest way, 7 levels, goes through the small TLB: read, compare the 21
+  bits of the page number, allowed or not.
 
 ## Run it
 
