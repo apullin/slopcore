@@ -617,7 +617,7 @@ module slop_ooo_mem
     end else begin
       came_q <= page_i.valid;
       if (asks)
-        page_ask_o <= '{valid: 1'b1, is_store: m2_q.is_store,
+        page_ask_o <= '{valid: 1'b1, is_store: m2_q.is_store, store: m2_q.store,
                         vpage: {{(52-VPN_W){vpage_q[VPN_W-1]}}, vpage_q}};
       else if (page_i.valid) page_ask_o.valid <= 1'b0;
     end
