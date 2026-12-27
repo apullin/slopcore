@@ -53,6 +53,16 @@ package slop_cache_pkg;
   localparam logic [1:0] DOP_LOAD  = 2'd0;  // read the aligned 64-bit word
   localparam logic [1:0] DOP_STORE = 2'd1;  // byte-masked write
   localparam logic [1:0] DOP_CLEAN = 2'd2;  // write back every dirty line (FENCE.I)
+  // Entries of the direction predictor's two tables (slop_bpred), as a
+  // power of two. 2,048 fill two half block RAMs per table; the ASIC flows
+  // have no memory macro for them and get 32, built from flip-flops.
+`ifdef SLOP_SRAM_FAKERAM45
+  localparam int unsigned BPRED_IW = 5;
+`elsif SLOP_SRAM_SKY130
+  localparam int unsigned BPRED_IW = 5;
+`else
+  localparam int unsigned BPRED_IW = 11;
+`endif
   /* verilator lint_on UNUSEDPARAM */
 
   // Physical-memory attribute: cacheable iff the cache is

@@ -10,9 +10,9 @@
 //   bypass so an instruction reading a register in the cycle its
 //   producer is in WB latches the new value.
 // - One bubble on load-use (consumer in ID against a load in EX).
-// - IF predicts branches, direct jumps and returns (64 two-bit
-//   counters, targets from the instruction, a 4-entry return
-//   stack). All control transfers resolve in EX: a wrong or
+// - IF predicts branches (slop_bpred), direct jumps and returns
+//   (targets from the instruction, a 4-entry return stack). All
+//   control transfers resolve in EX: a wrong or
 //   missing prediction, xRET, SFENCE, FENCE.I and a write to satp
 //   or the PMP flush IF/ID + ID/EX.
 // - CSR writes commit on the EX->MEM edge; CSR reads in EX see
@@ -370,19 +370,18 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
   assign fetch_tval = straddle_q ? (pc_q + 64'd2) : pc_q;
 
   // Branch prediction (#57), on the instruction IF is about to hand to
-  // ID: a conditional branch by a table of 64 two-bit counters, a JAL
-  // always, both to the target in the instruction itself, and a
+  // ID: a conditional branch by the direction predictor (slop_bpred), a
+  // JAL always, both to the target in the instruction itself, and a
   // return (JALR through x1/x5) by a 4-entry return stack. EX checks
   // every prediction (flush), so the state here is only a hint and
   // needs no invalidation. Other JALRs are not predicted.
   localparam int unsigned RAS = 4;
-  logic [1:0]  bht_q [64];
   logic [63:0] ras_q [RAS];
   logic [1:0]  ras_sp_q, ras_arch_q;    // next free entry: IF's, EX's
   logic        bp_jal, bp_br, bp_jalr, bp_link_rd, bp_link_rs1;
   logic        bp_call, bp_ret, bp_taken;
   logic [63:0] bp_seq, bp_target, bp_imm;
-  logic [5:0]  bp_idx;
+  logic        bp_dir;                  // the guess if it is a branch
   assign bp_jal  = (fetch_instr[6:0] == 7'b1101111);
   assign bp_br   = (fetch_instr[6:0] == 7'b1100011) && (fetch_instr[14:13] != 2'b01);
   assign bp_jalr = (fetch_instr[6:0] == 7'b1100111) && (fetch_instr[14:12] == 3'b000);
@@ -390,8 +389,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
   assign bp_link_rs1 = (fetch_instr[19:15] == 5'd1) || (fetch_instr[19:15] == 5'd5);
   assign bp_call = (bp_jal || bp_jalr) && bp_link_rd;
   assign bp_ret  = bp_jalr && bp_link_rs1 && !bp_link_rd;
-  assign bp_idx = pc_q[6:1];
-  assign bp_taken = !fetch_fault && (bp_jal || (bp_br && bht_q[bp_idx][1]) || bp_ret);
+  assign bp_taken = !fetch_fault && (bp_jal || (bp_br && bp_dir) || bp_ret);
   assign bp_seq = pc_q + (fetch_rvc ? 64'd2 : 64'd4);
   assign bp_imm = bp_jal ?
       {{43{fetch_instr[31]}}, fetch_instr[31], fetch_instr[19:12], fetch_instr[20],
@@ -407,11 +405,11 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
   // both cases are worked out in parallel.
   logic [7:0][15:0] f2_win;
   logic [7:0]       f2_have;
-  logic [1:0]       f2c_ok, f2c_rvc, f2c_taken, f2c_call, f2c_ret;
+  logic [1:0]       f2c_ok, f2c_rvc, f2c_br, f2c_dir, f2c_taken, f2c_call, f2c_ret;
   logic [1:0][15:0] f2c_parcel;
   logic [1:0][31:0] f2c_instr;
   logic [1:0][63:0] f2c_pc, f2c_seq, f2c_target;
-  logic             f2_rvc, f2_call, f2_ret;
+  logic             f2_rvc, f2_br, f2_call, f2_ret;
   logic [15:0]      f2_parcel;
   logic [31:0]      f2_instr;
   logic [63:0]      f2_pc, f2_seq, f2_target;
@@ -420,7 +418,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
                     {2{fb_v[0][1]}}, {2{fb_v[0][0]}}};
   for (genvar c = 0; c < 2; c++) begin : g_f2
     logic [2:0]  pos, pos1;
-    logic        long_i, ill, jal, br, jalr, link_rd, link_rs1;
+    logic        long_i, ill, jal, jalr, link_rd, link_rs1;
     logic [31:0] exp_i, ins;
     logic [63:0] imm;
     assign pos = {1'b0, pc_q[2:1]} + 3'(c + 1);
@@ -439,13 +437,13 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
     assign f2c_pc[c] = pc_q + 64'(2 * (c + 1));
     assign f2c_seq[c] = pc_q + (long_i ? 64'(2 * (c + 3)) : 64'(2 * (c + 2)));
     assign jal = (ins[6:0] == 7'b1101111);
-    assign br = (ins[6:0] == 7'b1100011) && (ins[14:13] != 2'b01);
+    assign f2c_br[c] = (ins[6:0] == 7'b1100011) && (ins[14:13] != 2'b01);
     assign jalr = (ins[6:0] == 7'b1100111) && (ins[14:12] == 3'b000);
     assign link_rd = (ins[11:7] == 5'd1) || (ins[11:7] == 5'd5);
     assign link_rs1 = (ins[19:15] == 5'd1) || (ins[19:15] == 5'd5);
     assign f2c_call[c] = (jal || jalr) && link_rd;
     assign f2c_ret[c] = jalr && link_rs1 && !link_rd;
-    assign f2c_taken[c] = jal || (br && bht_q[f2c_pc[c][6:1]][1]) || f2c_ret[c];
+    assign f2c_taken[c] = jal || (f2c_br[c] && f2c_dir[c]) || f2c_ret[c];
     assign imm = jal ?
         {{43{ins[31]}}, ins[31], ins[19:12], ins[20], ins[30:21], 1'b0} :
         {{51{ins[31]}}, ins[31], ins[7], ins[30:25], ins[11:8], 1'b0};
@@ -454,6 +452,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
   assign f2_v = Dual && !straddle_q && !fetch_fault && !fetch_stall && pg_ok &&
                 !straddle_enter && !bp_taken && !bp_jalr && f2c_ok[parcel_long];
   assign f2_taken = f2c_taken[parcel_long];
+  assign f2_br = f2c_br[parcel_long];
   assign f2_call = f2c_call[parcel_long];
   assign f2_ret = f2c_ret[parcel_long];
   assign f2_rvc = f2c_rvc[parcel_long];
@@ -1115,6 +1114,11 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
       $error("slop_core: FPU parked in HOLD while the vector unit is busy");
     if (vec_busy_q && !vec_busy && (u_fpu.state_q != u_fpu.S_IDLE))
       $error("slop_core: vector unit finished with the FPU not idle");
+    // The direction predictor counts the branches on their way to EX. One
+    // that carries a trap (an interrupt) leaves the count when that is taken.
+    if (!ifid_valid_q && !ifid1_valid_q && !idex_valid_q &&
+        !(exmem_valid_q && exmem_exc_q) && !trap_fire && (u_bpred.next_q != u_bpred.ex_q))
+      $error("slop_core: the predictor waits for a branch that was thrown away");
   end
   // The multi-cycle M unit's state exists only with COMB = 0 (the
   // legacy single-cycle mode has none). S_IDLE is encoding 0 (the
@@ -2885,8 +2889,27 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
     else                                   pc_d = bp_taken ? bp_target : bp_seq;
   end
 
-  // Predictor state. The counters learn when a branch leaves EX. IF
-  // pushes and pops the return stack ahead of EX; after a flush or a
+  slop_bpred #(.IW(BPRED_IW)) u_bpred (
+      .clk_i         (clk_i),
+      .rst_ni        (rst_ni),
+      .pc_i          (pc_q[15:1]),
+      .pc2_i         ({f2c_pc[1][6:1], f2c_pc[0][6:1]}),
+      .br_i          (bp_br),
+      .taken_o       (bp_dir),
+      .taken2_o      (f2c_dir),
+      .give_i        (if_give1 && !fetch_fault && bp_br),
+      .give2_i       (if_give2 && f2_br),
+      .give2_taken_i (f2_taken),
+      .done_i        (ex_done && idex_ctrl_q.branch),
+      .taken_i       (branch_taken),
+      .wrong_i       (ex_mispredict),
+      .redirect_i    (if_redirect),
+      .trap_i        (trap_take),
+      .mem_go_i      (!freeze && !mem_stall),
+      .mem_pc_i      (exmem_pc_q[6:1])
+  );
+
+  // Return stack. IF pushes and pops it ahead of EX; after a flush or a
   // trap its pointer restarts from EX's, which only counts calls and
   // returns that were really executed.
   logic       ex_done, ex_link_rd, ex_link_rs1, ex_call, ex_ret_jalr;
@@ -2900,18 +2923,10 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
   assign ras_arch_d = ras_arch_q + 2'(ex_call) - 2'(ex_ret_jalr);
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
-      for (int i = 0; i < 64; i++) bht_q[i] <= 2'b01;
       for (int i = 0; i < int'(RAS); i++) ras_q[i] <= 64'd0;
       ras_sp_q <= 2'd0;
       ras_arch_q <= 2'd0;
     end else begin
-      if (ex_done && idex_ctrl_q.branch) begin
-        if (branch_taken) begin
-          if (bht_q[idex_pc_q[6:1]] != 2'b11) bht_q[idex_pc_q[6:1]] <= bht_q[idex_pc_q[6:1]] + 2'd1;
-        end else begin
-          if (bht_q[idex_pc_q[6:1]] != 2'b00) bht_q[idex_pc_q[6:1]] <= bht_q[idex_pc_q[6:1]] - 2'd1;
-        end
-      end
       ras_arch_q <= ras_arch_d;
       if (if_redirect) begin
         ras_sp_q <= ras_arch_d;

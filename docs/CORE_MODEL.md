@@ -146,6 +146,7 @@ in the planned cores, which also guess indirect jumps:
 | Tagged tables, 4 of 256 (`tage:256`) | +1.1% | 26.5 | -0.6% | -1.0% | -0.9% |
 | 4 of 512 | +1.2% | 25.8 | +0.2% | +0.4% | +0.2% |
 | **4 of 1,024** | +1.2% | 25.6 | 0 | 0 | 0 |
+| **2 of 2,048, looked up early (`ahead:2048`): today's core since #180** | +1.2% | 26.7 | -0.8% | -0.9% | -1.2% |
 | 4 of 4,096 | +1.4% | 24.8 | +0.8% | +0.9% | +1.2% |
 | 6 of 4,096, longer history (`tagebig:4096`) | +1.5% | 24.1 | +1.4% | +2.0% | +2.0% |
 | Never wrong | +7.3% | 0 | +30% | +42% | +50% |
@@ -155,6 +156,13 @@ counters picked with global history do not. On today's core they bring 4.5%
 on CoreMark but only 1.2% on average. Out of order 512 to 1,024 entries per
 table are enough for these programs. Their code is small, so large programs
 may want more.
+
+The model reads all four tables in the cycle of the guess, which block RAM
+cannot do. Today's core has the predictor `ahead:2048` instead
+([`CORE.md`](CORE.md#direction-predictor)): it reads two larger tables two
+branches ahead and is as fast there. A fast guess that the four tables correct
+a cycle later would only have brought 0.7% on CoreMark. The planned cores lose
+about 1% with `ahead:2048`, because wrong guesses cost them more.
 
 **Indirect jumps (#182).** A table that uses the path of earlier jumps makes
 the interpreter 17% faster today, 2.4x with two lanes and 3.2x with four.
@@ -189,6 +197,11 @@ that needs the result of a carry-less multiply, a bit count, SHA or AES waits
 one or two cycles, and CoreMark takes 5,219,307 cycles. The model does not
 know this yet: those instructions still take one cycle in it, on today's core
 and on the planned ones. Adjusting it and recording again is still to do.
+
+Since #180 the preset `today` has the new direction predictor. The tables on
+this page and all traces recorded before need `pred=counters:64`:
+`core-model rtl pred=counters:64 : TRACE...`. With the new predictor the model
+expects 9,106 wrong guesses on CoreMark, and the RTL makes 9,115.
 
 The kernel that is 2.35% off (region 20, `vadd_i64`) is short, and the vector
 version of another kernel ran just before it. The model does not follow
@@ -237,7 +250,8 @@ than half a minute, on seven tiny traces in `tools/core-model/tests`:
 - an early version of the model let some wrong guesses cost nothing. That
   mistake can be switched on (`plantbug=1`), and both checks above must
   notice it;
-- the in-order model within 2% of the RTL on a short Dhrystone run;
+- the in-order model within 2% of the RTL on a short Dhrystone run (recorded
+  before #180, so with `pred=counters:64`);
 - the cycles of every preset must equal `tests/expected.txt`. After a wanted
   change: `make check-accept`.
 

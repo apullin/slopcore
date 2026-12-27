@@ -32,6 +32,7 @@ $CL_DIR/../../rtl/core/slop_decoder.sv
 $CL_DIR/../../rtl/core/slop_pmp.sv
 $CL_DIR/../../rtl/core/slop_csr.sv
 $CL_DIR/../../rtl/core/slop_mmu.sv
+$CL_DIR/../../rtl/core/slop_bpred.sv
 $CL_DIR/../../rtl/core/slop_core.sv
 $CL_DIR/../../rtl/core/slop_sram_sp.sv
 $CL_DIR/../../rtl/core/slop_icache.sv

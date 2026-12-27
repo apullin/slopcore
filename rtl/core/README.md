@@ -45,6 +45,11 @@ instructions. `slop_crypto_pipe.sv` has AES (`slop_aes.sv`), SHA,
 carry-less multiply (`slop_clmul.sv`), `xperm` and bit counting; it
 moves with the pipeline like the multiplier (#207).
 
+Direction predictor: `slop_bpred.sv` guesses branches from the directions of
+the branches before them, with two tables in block RAM (#180,
+`docs/CORE.md`, "Direction predictor"). `tools/core-model/bpred.h` is the
+same predictor in C++.
+
 L1 caches (memory-interface stage): the core's memory ports are
 request/response (one request in flight per port, response no
 earlier than the next cycle). The integration top is
