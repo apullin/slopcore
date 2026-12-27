@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "bpred.h"
+#include "jpred.h"
 #include "trace.h"
 
 struct PredictorConfig {
@@ -14,8 +15,10 @@ struct PredictorConfig {
   // branches of history), tagebig:N (6 tables, 5 to 200) or ahead:N, the
   // predictor of rtl/core/slop_bpred.sv (2 tables of N, looked up early).
   std::string direction = "ahead:2048";
-  int indirect = 0;  // indirect jumps: 0 not predicted, 1 last target, 2 path history
-  int returns = 4;   // return stack entries
+  // Indirect jumps: 0 not predicted, 1 last target, 2 path history, no limits
+  // of a real circuit, 3 rtl/core/slop_jpred.sv.
+  int indirect = 3;
+  int returns = 8;   // return stack entries
 };
 
 struct TaggedEntry {
@@ -40,6 +43,7 @@ struct Predictor {
   std::vector<Target> last, near_path, far_path;  // indirect jumps
   uint64_t path = 0;                              // hash of recent indirect targets
   Bpred ahead;                                    // kAhead
+  Jpred jumps;                                    // indirect == 3
 };
 
 // What a guess was based on; training needs the same entries later.

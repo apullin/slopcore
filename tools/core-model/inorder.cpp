@@ -188,7 +188,13 @@ Result RunInOrder(const Trace& t, const InOrderConfig& cfg) {
   r.retire.assign(n, 0);
 
   Predictor pred = MakePredictor(cfg.pred);
-  const bool timed = pred.kind == Predictor::kAhead;  // runs cycle by cycle, like the RTL
+  // These run cycle by cycle, like the RTL.
+  const bool timed = pred.kind == Predictor::kAhead, timed_jumps = cfg.pred.indirect == 3;
+  Jpred jumps(cfg.pred.returns);
+  auto looks_taken = [&](const Inst& x, bool second) {
+    if (timed_jumps && x.cls == kJalr && !x.ret) return jumps.known;
+    return LooksTaken(pred, x, second);
+  };
   std::vector<Guess> guess(n);
   Bus bus;
   bus.lat = cfg.mem.lat;
@@ -235,8 +241,9 @@ Result RunInOrder(const Trace& t, const InOrderConfig& cfg) {
 
   for (uint64_t now = 1; retired < n; now++) {
     BpredIn step;
+    JpredIn jump_step;
     std::vector<bool> handed;           // branches from IF to ID: the guesses
-    step.pc = wrong_path ? lost_pc : f < n ? in[f].pc : 0;
+    step.pc = jump_step.pc = wrong_path ? lost_pc : f < n ? in[f].pc : 0;
     // ---- MEM ----
     Access op, next;
     size_t op_index = kNever;
@@ -294,9 +301,19 @@ Result RunInOrder(const Trace& t, const InOrderConfig& cfg) {
       }
     }
 
-    if (timed && !stall) {
-      step.mem_go = true;
+    if (!stall) {
+      step.mem_go = jump_step.mem_go = true;
       for (const Issued& s : ex) {
+        const Inst& x = in[s.index];
+        if (s.ex == p && Jumps(x)) {
+          jump_step.done = jump_step.taken = true;
+          jump_step.was_call = x.call;
+          jump_step.was_ret = x.ret;
+          jump_step.was_indirect = x.cls == kJalr && !x.ret;
+          jump_step.target = x.next;
+          jump_step.guessed = guess[s.index].taken;
+          jump_step.wrong = guess[s.index].wrong;
+        }
         if (in[s.index].cls != kBranch) continue;
         if (s.ex == p) {
           step.done = true;
@@ -421,12 +438,12 @@ Result RunInOrder(const Trace& t, const InOrderConfig& cfg) {
       int given = 0;
       // A guess that leaves the straight line stops the prefetch, as soon as
       // the first half of the instruction is there and whether or not it moves.
-      bool taken_seen = translated && have[0] && LooksTaken(pred, x);
+      bool taken_seen = translated && have[0] && looks_taken(x, false);
       if (complete && !taken_seen && !straddle && page_ok && cfg.lanes > 1 && f + 1 < n &&
           x.cls != kJalr && x.next == x.pc + x.len) {
         const uint64_t end = (in[f + 1].pc + in[f + 1].len - 1) >> 3, base = x.pc >> 3;
         if (end == base || (end == base + 1 && !last_dw && have[1]))
-          taken_seen = LooksTaken(pred, in[f + 1], x.cls == kBranch);
+          taken_seen = looks_taken(in[f + 1], x.cls == kBranch);
       }
       size_t g = f;
       if (complete) {
@@ -440,12 +457,24 @@ Result RunInOrder(const Trace& t, const InOrderConfig& cfg) {
             if (end > base + 1 || (end == base + 1 && (last_dw || !have[1]))) break;
           }
           if (stall || redirect || given >= room) break;
-          if (timed && y.cls == kBranch) {
+          if (timed_jumps && y.cls == kJalr) {
+            guess[g].taken = y.ret || jumps.known;
+            const uint64_t to = y.ret ? jumps.Return() : jumps.to;
+            guess[g].wrong = !guess[g].taken || to != y.next;
+          } else if (timed && y.cls == kBranch) {
             guess[g].taken = pred.ahead.Guess(y.pc, !handed.empty());
             guess[g].wrong = guess[g].taken != y.taken;
             handed.push_back(guess[g].taken);
           } else {
             guess[g] = Predict(&pred, y);
+          }
+          if (y.cls == kJal || ((y.cls == kBranch || y.cls == kJalr) && guess[g].taken))
+            jump_step.jump = true;
+          if (y.cls == kJal || y.cls == kJalr) {
+            jump_step.call = y.call;
+            jump_step.ret = y.ret;
+            jump_step.indirect = y.cls == kJalr && !y.ret;
+            jump_step.after = y.pc + y.len;
           }
           given++;
           g++;
@@ -457,12 +486,13 @@ Result RunInOrder(const Trace& t, const InOrderConfig& cfg) {
             wrong_path = true;
             lost_pc = y.pc + y.len;
             strays = 0;
-            if (y.cls == kBranch && guess[g - 1].wrong) {
+            const bool wrong_target = timed_jumps && y.cls == kJalr && !y.ret && guess[g - 1].taken;
+            if (guess[g - 1].wrong && (y.cls == kBranch || wrong_target)) {
               // Fetch goes on at the wrong address until EX notices.
               strays = 3;
               stray = dw + 1 + (have[1] || (pending && !drop && pending_slot == 1));
-              if (!y.taken) {
-                stray = Tagged(y.pc + BranchOffset(y.insn), asid) >> 3;
+              if (!y.taken || wrong_target) {
+                stray = Tagged(wrong_target ? jumps.to : y.pc + BranchOffset(y.insn), asid) >> 3;
                 if (target_buffer[stray % target_buffer.size()] == stray) stray++;
                 else stray_target = stray;
               }
@@ -529,9 +559,10 @@ Result RunInOrder(const Trace& t, const InOrderConfig& cfg) {
       strays--;
       pending = drop = true;
     }
+    step.redirect = jump_step.redirect = redirect;
+    step.trap = jump_step.trap = redirect && p == trap_p;
+    if (timed_jumps) jumps.Clock(jump_step);
     if (timed) {
-      step.redirect = redirect;
-      step.trap = redirect && p == trap_p;
       pred.ahead.Clock(step);
       for (bool taken : handed) pred.ahead.Give(taken);
     }

@@ -56,12 +56,17 @@ package slop_cache_pkg;
   // Entries of the direction predictor's two tables (slop_bpred), as a
   // power of two. 2,048 fill two half block RAMs per table; the ASIC flows
   // have no memory macro for them and get 32, built from flip-flops.
+  // The same for the three tables of targets in slop_jpred: 512 entries
+  // fill one block RAM each, and the ASIC flows leave the tables out (0).
 `ifdef SLOP_SRAM_FAKERAM45
   localparam int unsigned BPRED_IW = 5;
+  localparam int unsigned JPRED_IW = 0;
 `elsif SLOP_SRAM_SKY130
   localparam int unsigned BPRED_IW = 5;
+  localparam int unsigned JPRED_IW = 0;
 `else
   localparam int unsigned BPRED_IW = 11;
+  localparam int unsigned JPRED_IW = 9;
 `endif
   /* verilator lint_on UNUSEDPARAM */
 

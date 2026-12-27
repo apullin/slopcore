@@ -1,0 +1,187 @@
+// The jump predictor of today's core (rtl/core/slop_jpred.sv, docs/CORE.md
+// "Jump predictor"), cycle by cycle: targets of indirect jumps, and the
+// return stack. The in-order model runs it, and tb/cpp/jpred_tb.cpp compares
+// the RTL with it in every cycle. Written to be easy to check, not like the
+// hardware: jumps are numbered from 0 for ever, and history is what comes out
+// of looking back at them.
+#ifndef SLOP_CORE_MODEL_JPRED_H_
+#define SLOP_CORE_MODEL_JPRED_H_
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+// What happens in one clock cycle. "Taken" is every instruction after which
+// the code goes on somewhere else: jumps, calls, returns and taken branches.
+// An indirect jump is one that is not a return; it can be a call as well.
+struct JpredIn {
+  uint64_t pc = 0;            // the next instruction IF hands to ID
+  bool jump = false;          // IF hands over one that it guesses taken
+  bool call = false, ret = false, indirect = false;  // and what it hands over
+  uint64_t after = 0;         // the address behind that call
+  bool done = false;          // an instruction leaves EX
+  bool taken = false, was_call = false, was_ret = false, was_indirect = false;
+  uint64_t target = 0;        // where it really goes
+  bool guessed = false, wrong = false;  // IF followed a guess; it was wrong or missing
+  bool redirect = false;      // fetch starts again somewhere else
+  bool trap = false;          // ... because of a trap
+  bool mem_go = false;        // what is in MEM moves on
+};
+
+struct Jpred {
+  static constexpr int kIndexBits = 9, kPathBits = 16, kRing = 256;
+
+  struct Entry {
+    uint8_t tag = 0;
+    uint64_t to = 0;
+  };
+  // Table 0 is picked by the address where the code went on after the last
+  // taken jump, tables 1 and 2 by the path that led there too.
+  struct Look {
+    uint32_t index[2] = {};
+    uint8_t tag[2] = {};
+    bool hit[3] = {};
+    uint64_t to = 0;
+    bool Known() const { return hit[0] || hit[1] || hit[2]; }
+  };
+  // How far one end of the pipeline has got.
+  struct Count {
+    int64_t taken = 0, indirect = 0, pops = 0;
+    size_t top = 0;           // newest entry of the return stack
+  };
+
+  std::vector<Entry> table[3];
+  int victim = 1;                  // table 1 or 2: gets the next new entry
+  std::vector<uint64_t> stack;
+  uint64_t popped = 0;             // what the last return took
+  size_t popped_at = 0;
+  uint64_t starts[kRing] = {};     // where each taken jump went
+  Count now, ex, mem;              // after IF, EX and MEM
+
+  bool jumped = false;             // IF guessed a jump in the last cycle
+  bool moved = false;              // that, or a redirect
+  bool looking = false;            // the tables are answering `look`
+  Look look;
+  int64_t look_for = 0;            // the indirect jump it is for
+  Look looks[kRing];               // by indirect jump
+  bool known = false;              // the guess for the next indirect jump
+  uint64_t to = 0;
+  struct { bool valid = false, guessed = false; int64_t jump = 0; uint64_t to = 0; } learn;
+
+  explicit Jpred(size_t returns = 8, int index_bits = kIndexBits) : stack(returns) {
+    for (auto& t : table) t.resize(size_t(1) << index_bits);
+  }
+
+  uint64_t& Start(int64_t n) { return starts[size_t(n) % kRing]; }
+  uint64_t Start(int64_t n) const { return starts[size_t(n) % kRing]; }
+  size_t Below(size_t top) const { return (top + stack.size() - 1) % stack.size(); }
+  size_t Above(size_t top) const { return (top + 1) % stack.size(); }
+
+  // 38 address bits are kept, as in the hardware: enough for Sv39.
+  static uint64_t Kept(uint64_t pc) { return uint64_t(int64_t(pc << 25) >> 25) & ~UINT64_C(1); }
+
+  static uint32_t Fold(uint32_t v, int width) {
+    uint32_t r = 0;
+    for (int i = 0; i < kPathBits; i++) r ^= (v >> i & 1) << (i % width);
+    return r;
+  }
+
+  // The path after `taken` jumps: 8 bits of every start, each one bit
+  // further up than the next newer one.
+  uint32_t Path(int64_t taken) const {
+    uint32_t r = 0;
+    for (int i = 0; i < kPathBits && i < taken; i++) {
+      const uint64_t s = Start(taken - 1 - i) >> 1;
+      r ^= uint32_t((s ^ s >> 8) & 255) << i;
+    }
+    return r & ((1u << kPathBits) - 1);
+  }
+
+  // What the tables say about the first jump behind `start`.
+  Look Read(uint64_t start, uint32_t path) const {
+    Look l;
+    const uint32_t size = uint32_t(table[0].size()), s = uint32_t(start >> 1);
+    int width = 0;
+    while (size >> width > 1) width++;
+    const uint32_t index = s ^ s >> width;
+    const uint32_t tag = s >> 7;
+    l.index[0] = index & (size - 1);
+    l.index[1] = (index ^ Fold(path, width)) & (size - 1);
+    l.tag[0] = uint8_t(tag);
+    l.tag[1] = uint8_t(tag ^ Fold(path, 8) ^ Fold(path, 7) << 1);
+    for (int i = 0; i < 3; i++) {   // the path knows better
+      const Entry& e = table[i][l.index[i > 0]];
+      l.hit[i] = e.tag == l.tag[i > 0];
+      if (l.hit[i] && !(i == 2 && l.hit[1])) l.to = e.to;
+    }
+    return l;
+  }
+
+  // A guess was wrong or missing. The table that knew the jump remembers its
+  // new target. If that was table 0, this jump does not always go to the same
+  // place: it gets an entry for the path too.
+  void Learn(const Look& l, uint64_t target, bool guessed) {
+    const Entry by_path = {l.tag[1], Kept(target)};
+    if (l.hit[1] || l.hit[2]) {
+      table[l.hit[1] ? 1 : 2][l.index[1]] = by_path;
+      return;
+    }
+    table[0][l.index[0]] = {l.tag[0], Kept(target)};
+    if (!l.hit[0] || !guessed) return;
+    table[victim][l.index[1]] = by_path;
+    victim = 3 - victim;
+  }
+
+  uint64_t Return() const { return stack[now.top]; }
+
+  // One clock edge.
+  void Clock(const JpredIn& in) {
+    if (jumped) Start(now.taken - 1) = in.pc;
+    // The tables read when a block starts; the tags are compared in the
+    // next cycle, and the guess is there in the one after that.
+    if (looking) {
+      looks[size_t(look_for) % kRing] = look;
+      to = look.to;
+    }
+    known = !in.jump && !in.redirect && !moved && (looking ? look.Known() : known);
+    looking = moved;
+    if (moved) {
+      look = Read(in.pc, Path(now.taken));
+      look_for = now.indirect;
+    }
+    if (learn.valid) Learn(looks[size_t(learn.jump) % kRing], learn.to, learn.guessed);
+    learn = {in.done && in.was_indirect && in.wrong, in.guessed, ex.indirect, in.target};
+
+    if (in.trap) ex = mem;
+    else if (in.mem_go) mem = ex;
+    if (in.done) {
+      if (in.taken) Start(ex.taken++) = in.target;
+      ex.indirect += in.was_indirect;
+      Move(&ex, in.was_call, in.was_ret);
+    }
+    if (in.redirect) {
+      // A wrong path may have popped an entry and pushed another one there.
+      if (now.pops != ex.pops) stack[popped_at] = popped;
+      now = ex;
+    } else {
+      if (in.ret) {
+        popped = Return();
+        popped_at = now.top;
+      }
+      now.taken += in.jump;
+      now.indirect += in.indirect;
+      Move(&now, in.call, in.ret);
+      if (in.call) stack[now.top] = Kept(in.after);
+    }
+    jumped = in.jump && !in.redirect;
+    moved = in.jump || in.redirect;
+  }
+
+  void Move(Count* c, bool call, bool ret) const {
+    if (call) c->top = Above(c->top);
+    if (ret) c->top = Below(c->top);
+    c->pops += ret;
+  }
+};
+
+#endif  // SLOP_CORE_MODEL_JPRED_H_

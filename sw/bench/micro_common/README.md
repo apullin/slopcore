@@ -16,7 +16,7 @@ Measured numbers are in [`docs/evidence/`](../../../docs/evidence/README.md)
 |---|---|---|---:|
 | [`micro_pipe`](../micro_pipe) | fetch and ALU, branches, jumps, calls, branch patterns, L1 load/store hits, load-use, CSR access, `fence` | one instruction (call+return pairs, load+use pairs, pattern branches: see `bench.json`) | 4,096 |
 | [`micro_units`](../micro_units) | M unit and FPU latency (dependent chain) and back-to-back throughput (independent ops) | one instruction | 1,024 |
-| [`micro_dmem`](../micro_dmem) | pointer-chase latency over working sets of 1 KiB to 256 KiB (random and address order); load and store streams | one load or store | 4,096 |
+| [`micro_dmem`](../micro_dmem) | pointer-chase latency over working sets of 1 KiB to 2 MiB (random and address order); load and store streams; copies | one load or store, or one copied doubleword | 4,096 |
 | [`micro_imem`](../micro_imem) | instruction fetch over straight-line code footprints of 1 KiB to 32 KiB | one instruction | 49,152 |
 | [`micro_vec`](../micro_vec) | `vsetvli`; `vadd.vv`, `vle8.v`, `vse8.v` versus VL (1 to 512); e64 `vadd`/`vmul`/`vfadd`/`vredsum` | one vector instruction | 256 |
 
@@ -120,6 +120,10 @@ quote the raw and the net-of-window values and subtract nothing else.
   - `stream_ld`: 8 independent loads per line, no consumer;
   - `stream_st`: stores into lines that are all dirty, so every miss
     writes a line back and then refills one.
+- **Copies.** 128 KiB or 2 MiB from one buffer to another, a line's
+  eight loads and then its eight stores, after one full copy. The two
+  buffers of `copy_256k` fit together into a second-level cache of
+  1 MiB, those of `copy_4m` do not; both are far beyond the L1.
 
 **Instruction side (`micro_imem`).** A 32 KiB block of `addi a1, a1, 1`
 ends in `ret`. A footprint of S bytes is the last S bytes of the block:

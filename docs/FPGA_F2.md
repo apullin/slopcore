@@ -125,10 +125,11 @@ Interface for #54 (`slop_fpga_top` ports, all on `clk_i`):
 | Port | Dir | Meaning |
 |---|---|---|
 | `clk_i`, `rst_ni` | in | core clock; Shell reset for that domain (active low, synchronized inside) |
-| `soc_reset_req_i` | in | 1 = hold the SoC in reset. Map to an OCL control bit that **resets to 1**; the host loads DDR, then writes 0. Asserting it while running quiesces the bridge (no new requests), waits for the transaction in flight, then resets the SoC — the AXI side never sees a torn burst |
+| `soc_reset_req_i` | in | 1 = hold the SoC in reset. Map to an OCL control bit that **resets to 1**; the host loads DDR, then writes 0. Asserting it while running quiesces the bridge (no new requests), waits for the transaction in flight, then resets the SoC — the AXI side never sees a torn burst. With a second-level cache it is also written back first |
 | `soc_in_reset_o` | out | SoC is held in reset |
 | `boot_pc_i[63:0]` | in | reset PC (`0x1000` = boot ROM → OpenSBI at `0x8000_0000`, DTB `0x8300_0000`) |
 | `cache_en_i` | in | L1 strap, sampled during reset (1 for normal runs) |
+| `l2_en_i`, `l2_hits_o`, `l2_misses_o`, `l2_wbacks_o` | | second-level cache: switch and counters (no effect and 0 with `L2_KIB = 0`) |
 | `cycle_count_o[63:0]` | out | free-running `clk_i` count since `rst_ni` release — read twice over OCL against host wall time to measure the runtime clock |
 | `mem_err_o` | out | sticky AXI error |
 | `trap_o`, `trap_cause_o`, `trap_pc_o` | out | core trap pulse (debug) |
@@ -138,8 +139,9 @@ Interface for #54 (`slop_fpga_top` ports, all on `clk_i`):
 
 Parameters: `AXI_DATA_W` (set 512 for the Shell DDR4), `AXI_ID_W`,
 `AXI_ADDR_W` (64), `AXI_ID`, `DDR_BASE` (DDR offset of SoC RAM, default
-0), `RAM_SIZE` (128 MiB, must match the DTS), FIFO depths, and the L1
-geometry passed through to `slop_soc_top`.
+0), `RAM_SIZE` (128 MiB, must match the DTS), FIFO depths, `L2_KIB` and
+`L2_WAYS` (second-level cache, default 0 = none), and the L1 geometry
+passed through to `slop_soc_top`.
 
 Verilator proof (`evidence`):
 `tb/cpp/axi4_slave_model.h` stands in for the Shell DDR4 (seeded
@@ -213,7 +215,7 @@ Shell PCIS (host loads DDR) ─> PCIS_SLC (register slice) ─> SmartConnect "XD
   after a reset anyway, but the AES tables are only filled when the FPGA is
   loaded. So `slop_fpga_top` disables them one clock cycle before every SoC
   reset; any other table that Vivado puts in block RAM needs the same, unless
-  wrong contents do no harm (the direction predictor's are only hints). While the core clock stands still the reset waits:
+  wrong contents do no harm (those of the direction and jump predictors are only hints). While the core clock stands still the reset waits:
   assert it before changing the clock, as the AWS SDK does.
   `make -C sim fpgatop-aes-reset` tests the order, not the electrical
   effect.
@@ -506,7 +508,31 @@ ECC, which is why it never showed up there.
   D$ (write-back, no Zicbom). Data the SoC wrote is in DDR4/HBM only once
   the line is evicted or `FENCE.I` (cleans every dirty D$ line) ran, so
   power-off / reboot paths that must preserve memory (the pmem disk) need a
-  `FENCE.I` before the finisher write.
+  `FENCE.I` before the finisher write. (With a second-level cache, see
+  below, that is not enough.)
+
+### Second-level cache
+
+`slop_fpga_top` can have a second-level cache in UltraRAM (`L2_KIB`,
+`docs/CORE.md` "Second-level cache"). It covers DDR4 and HBM. **No F2 image
+has it, and two locks prevent switching it on by accident:** `L2_KIB` is 0,
+and `slop_fpga_ocl` ties the switch `l2_en_i` to 0, so the cache would stay
+empty even in an image that contains it.
+
+The reason is the Linux disk, which lies in memory and is read by the host
+after the run. With the cache, `FENCE.I` before the finisher is no longer
+enough. The hardware part is there: when the host holds the SoC
+(`CTRL.soc_reset_req`), the cache is written back first, and only then
+`STATUS.soc_in_reset` is set. What is missing before it may be switched on:
+
+- `slop_host` must treat `soc_in_reset` as the only sign that memory is
+  valid. Today it gives up waiting after a number of polls and saves the
+  disk anyway, and `--save` with `--keep-running` reads memory while the SoC
+  still runs.
+- The switch must be a new `CTRL` bit that resets to 0, and a capability
+  bit must announce the cache. An old `slop_host` then never turns it on.
+- A test on the board: write files, power off, save the disk, boot from it,
+  compare.
 
 ### #63 root cause and fix: 16550 without a TX FIFO
 

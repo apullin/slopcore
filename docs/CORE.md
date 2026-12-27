@@ -225,9 +225,10 @@ Pipeline behaviour:
     (`slop_bpred`), a `jal` is always taken; the target comes from the
     instruction itself;
   - a return (`jalr` from `x1`/`x5` that does not link) goes to the top
-    of a 4-entry return stack, which calls push. The stack pointer is
-    restored from its EX copy on a flush;
-  - other indirect jumps are not predicted.
+    of a return stack of 8 entries, which calls push;
+  - any other indirect jump goes where the [jump predictor](#jump-predictor)
+    (`slop_jpred`) thinks, if it knows the jump. If not, fetch goes on
+    behind it.
 
   The fetch after a predicted jump has no empty cycle if the target
   buffer (#138) holds the target: 16 entries, direct-mapped by
@@ -483,6 +484,60 @@ memory bus from an AXI4 master (`slop_mbus_axi4`: single beats as
 narrow 8-byte transfers, line bursts as INCR bursts of 64- to 512-bit
 beats); see `docs/FPGA_F2.md` (F1).
 
+### Second-level cache
+
+`rtl/fpga/slop_l2cache.sv` (#160) sits on the memory bus between the SoC
+and the bridge, so both L1 caches are in front of it and the core does
+not know about it. `slop_fpga_top` builds it only if `L2_KIB` is not 0;
+the default is 0, and no F2 image has it yet (`docs/FPGA_F2.md`
+"Second-level cache").
+
+| | |
+|---|---|
+| Size | `SIZE_KIB`, a power of two, 1 MiB by default; tested from 1 KiB to 8 MiB |
+| Ways | `WAYS`, a power of two, 8 by default; the victim is an empty way, else pseudo-LRU |
+| Policy | write-back, write-allocate, 64-byte lines, physical addresses |
+| Hit | first beat 5 + `DATA_LAT` cycles after the request (7 for 1 MiB), then a beat per cycle |
+| Miss | 5 cycles more than without the cache; a dirty victim leaves after the answer |
+| Uncached access | uses a cached line if there is one, never brings one in |
+
+The tags of a set are read first and then only the way that matches, a
+whole line at once. All array outputs are registers, and long UltraRAM
+columns get more of them with `DATA_LAT`. After `rst_ni` a counter clears
+the tags one set per cycle; until then no request is taken.
+
+`flush_i` writes everything back and empties the cache; `flushed_o` says
+that memory is up to date. `slop_fpga_top` uses it for every SoC reset.
+`en_i = 0` does the same and then lets the bus pass straight through.
+`fence.i` only writes back the L1 and does not reach this cache: the
+instruction cache reads through it too, so code is always up to date.
+
+Tests: `make -C sim l2cache` (random traffic against a memory and a model
+that knows which lines are cached, so every transaction, victim and
+counter is checked) and `make -C sim fpgatop-l2` (the SoC tests with the
+cache on).
+
+**How the interface will grow.** Today one request is in flight. None of
+this is built, but nothing here has to be undone for it:
+
+- *Several open requests* (prefetching, #178; two misses at once from the
+  out-of-order core, #191). The memory bus gets a small number, `req_id`,
+  that comes back as `rsp_id`; the beats of one line stay together, but
+  answers may change places. With one possible value it is today's bus.
+- *Inside the cache*, `S_REQ` and `S_FILL` move out of the state machine
+  into a few miss registers: address, way, number, and which beats have
+  come. Hits are then answered while a miss waits. A request for a line
+  that is being fetched or written back waits for it; that comparison is
+  the only new ordering rule. Uncached accesses stay in order.
+- *The arrays already fit.* A line needs one access to the data array and
+  eight cycles on the bus, so the array is free seven cycles of eight. An
+  UltraRAM has a second port that fills can use.
+- *The bridge* passes the number on as the AXI ID.
+- *More cores and devices that write memory* (#60) become further masters
+  in front of this cache. Whatever goes through it sees the same data;
+  keeping the L1 caches coherent is a separate matter. The host's DMA goes
+  around it, which is why the host may only touch memory after a flush.
+
 ### Performance expectations
 
 Both caches are blocking. An I$ hit costs two cycles (request,
@@ -597,6 +652,135 @@ entries, made of flip-flops (`BPRED_IW` in `slop_cache_pkg.sv`).
 
 Tests: `bpred_tb.cpp`, `bpred_directed.S` (branches with traps, interrupts,
 FENCE.I and faults between them; it counts the wrong guesses).
+
+## Jump predictor
+
+`slop_jpred.sv` (#182) guesses where an indirect jump goes, that is a `jalr`:
+its target is in a register, and IF needs it long before EX has read that
+register. Returns come from a stack, all others from tables. An example is the
+main loop of an interpreter:
+
+```c
+for (;;)
+  switch (*code++) {    // one indirect jump, every time to another place
+    case ADD:  ... break;
+    case LOAD: ... break;
+  }
+```
+
+"The same place as last time" is nearly always wrong here. But the program
+being interpreted repeats itself, so the cases that ran before say which one
+comes next.
+
+**Block and path.** After every jump or taken branch a new block starts at the
+address where the code goes on. From there to the next jump the code is a
+straight line, so the start of a block names the jump at its end before IF has
+got there. The path is made of the starts of the last 16 blocks: 8 bits of
+each, one bit further left with every block, 16 bits in all (path history:
+Nair, "Dynamic path-based branch correlation", 1995; for indirect jumps:
+Chang, Hao and Patt, "Target prediction for indirect jumps", 1997).
+
+**Tables.** Three tables of 512 entries in block RAM, each entry with an 8-bit
+tag and 38 bits of the target (all that Sv39 needs). The block picks the
+entry in table 0; the block and the path together pick one in tables 1 and 2.
+If one of these two knows the jump, its target wins. A jump first gets an
+entry in table 0. Only when that one was wrong, so the jump has several
+targets, it gets one in table 1 or 2 too, in turns. So the many jumps with a
+single target do not push out the few that need the path (a cascade: Driesen and Hölzle,
+"The cascaded predictor", 1998; tagged tables: ITTAGE, Seznec, 2011).
+
+| Cycle | What happens |
+|---|---|
+| 1st of a block | the address and the path pick the entries, the block RAM reads |
+| 2nd | the tags are compared |
+| from the 3rd | the guess waits in a register for the jump |
+
+So the next `pc_q` waits for a register, not for a table. If the jump comes
+earlier and IF can hand it over at once, there is no guess. EX compares the
+whole 64-bit target. A wrong or missing guess costs 2 cycles, as before, and
+is learned in the cycle after.
+
+**Return stack.** A wrong path can contain returns and calls. A return takes
+the newest entry, and a call after it writes over that entry. So a redirect
+takes back the pointer, and also the entry that the last return took (Skadron
+et al., "Improving prediction for procedure returns with
+return-address-stack repair mechanisms", 1998). At most two instructions wait
+behind a wrong guess, so one saved entry is enough. Two rare cases still lose
+an entry, which costs one wrong return later: a trap with a return, a call
+and another return behind it, and a call on a wrong path that would be the
+ninth one deep.
+
+**After a flush.** The path, the stack pointer and the number of jumps exist
+three times: behind IF, behind EX and behind MEM. A redirect from EX takes IF
+back to EX's copy, a trap takes both back to MEM's. What the tables said is
+stored by jump number (modulo 4) until the jump has left EX. When nothing waits
+between IF and EX, the first two copies must be equal; every simulation checks
+that.
+
+**A target is only a hint.** Whatever a table or the stack holds, no result
+depends on it:
+
+- IF translates and PMP-checks a guessed address like any other, with the
+  page tables, privilege and PMP of that moment. The tables store no
+  permission. A fault counts only if the instruction reaches WB.
+- A device is never read on a guess: an uncached fetch waits until all older
+  instructions are certain (#131).
+- So FENCE.I, SFENCE.VMA and writes to `satp` or the PMP do not empty the
+  tables or the stack. An old target can then name a page that is gone, or a
+  device; the rules above cover both (`spec_fetch_io_directed.S`, case 8).
+  The tables hold addresses, no instructions, so changed code cannot make
+  them wrong.
+- Random contents after power-on, or after a reset that damaged a block RAM
+  (#233), cost time and nothing else.
+
+**Not isolated.** All programs, the kernel and M-mode share the tables, the
+path and the stack:
+
+- A program can plant a target, so that the kernel or another program starts
+  to fetch at an address that the attacker picks, among those that the victim
+  itself may execute. This is how Spectre variant 2 begins. It ends early
+  here: the jump is checked in EX, and nothing behind it can have reached MEM
+  by then, so no load or store runs on a wrong guess. What stays is the fetch
+  itself: a line in the instruction cache, or a page walk.
+- A program can time its own jumps and find out that another one has replaced
+  an entry, so something about the jumps the other one made. Code with secrets
+  must not jump to addresses that depend on them; that was already so because
+  of the caches.
+- The out-of-order core (#185) will run loads on wrong paths. There the first
+  point becomes a real attack, and the tables have to be emptied or tagged when
+  the privilege or the process changes.
+
+**What it brings** (`soc` memory, before and after; wrong are the returns and
+other indirect jumps that EX had to correct):
+
+| | Cycles before | Cycles after | Wrong before | after |
+|---|---:|---:|---:|---:|
+| CoreMark, 20 iterations | 5,095,855 | 5,082,976 | 6,488 | 40 |
+| Dhrystone, 2,000 runs | 954,253 | 954,253 | 0 | 0 |
+| `sort` | 621,519 | 621,435 | 42 | 0 |
+| `tree` | 855,193 | 855,193 | 0 | 0 |
+| `interp` | 1,639,201 | 1,366,127 | 107,683 | 59 |
+| `lz` | 340,287 | 340,285 | 0 | 0 |
+| `hash` | 94,113 | 94,122 | 0 | 0 |
+
+The interpreter gets 1.20x as fast; the others hardly use such jumps.
+[`CORE_MODEL.md`](CORE_MODEL.md#branch-predictors) says what other sizes
+bring. The model ([`tools/core-model/jpred.h`](../tools/core-model/jpred.h))
+is the same predictor in C++. `make -C sim jpred` compares it with the RTL in
+every cycle.
+
+**Size.** 216 LUTs, 231 registers and three block RAMs, by Yosys for the
+F2's FPGA family. The core grows by 182 LUTs (0.3%) and has 29 registers fewer,
+because the old return stack was made of registers. From the predictor's
+registers to the next `pc_q` it is 7 LUT levels. The ASIC builds have no
+memory macro for the tables and leave them out (`JPRED_IW` in
+`slop_cache_pkg.sv`); they only have the return stack.
+
+Tests: `jpred_tb.cpp`; `return_stack_directed.S` (calls 8 deep without one
+wrong guess, deeper calls, functions left without a return) and
+`jpred_directed.S` (an interpreter and a switch), both with traps, interrupts
+and FENCE.I in between; `spec_fetch_io_directed.S`. `make -C sim core-xinit`
+starts the tables with random entries.
 
 ## Shifter in `slop_alu`
 

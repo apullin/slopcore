@@ -33,6 +33,7 @@ $CL_DIR/../../rtl/core/slop_pmp.sv
 $CL_DIR/../../rtl/core/slop_csr.sv
 $CL_DIR/../../rtl/core/slop_mmu.sv
 $CL_DIR/../../rtl/core/slop_bpred.sv
+$CL_DIR/../../rtl/core/slop_jpred.sv
 $CL_DIR/../../rtl/core/slop_core.sv
 $CL_DIR/../../rtl/core/slop_sram_sp.sv
 $CL_DIR/../../rtl/core/slop_icache.sv
@@ -49,6 +50,8 @@ $CL_DIR/../../rtl/soc/slop_soc_fabric.sv
 $CL_DIR/../../rtl/soc/slop_soc_top.sv
 $CL_DIR/../../rtl/fpga/slop_fifo.sv
 $CL_DIR/../../rtl/fpga/slop_mbus_axi4.sv
+$CL_DIR/../../rtl/fpga/slop_l2_ram.sv
+$CL_DIR/../../rtl/fpga/slop_l2cache.sv
 $CL_DIR/../../rtl/fpga/slop_axi_memeng.sv
 $CL_DIR/../../rtl/fpga/slop_fpga_top.sv
 $CL_DIR/../../rtl/fpga/slop_ocl_regs.sv

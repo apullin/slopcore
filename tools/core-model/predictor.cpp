@@ -50,6 +50,13 @@ void PredictDirection(const Predictor& p, const Inst& x, Guess* g) {
 }
 
 uint64_t PredictTarget(Predictor* p, const Inst& x) {
+  if (p->indirect == 3) {
+    Jpred* j = &p->jumps;
+    const Jpred::Look l = j->Read(j->Start(j->now.taken - 1), j->Path(j->now.taken));
+    const uint64_t guess = l.Known() ? l.to : 0;
+    if (guess != x.next) j->Learn(l, x.next, l.Known());
+    return guess;
+  }
   const uint64_t pc = x.pc >> 1;
   Predictor::Target* last = &p->last[pc & (kIndirectEntries - 1)];
   uint64_t to = last->pc == x.pc ? last->to : 0;
@@ -99,6 +106,7 @@ Predictor MakePredictor(const PredictorConfig& cfg) {
   }
   p.indirect = cfg.indirect;
   p.stack.assign(cfg.returns, 0);
+  p.jumps = Jpred(cfg.returns);
   p.last.resize(kIndirectEntries);
   p.near_path.resize(kIndirectEntries);
   p.far_path.resize(kIndirectEntries);
@@ -133,6 +141,7 @@ Guess Predict(Predictor* p, const Inst& x) {
     p->stack[p->top] = x.pc + x.len;
     p->top = (p->top + 1) % p->stack.size();
   }
+  if (Jumps(x)) p->jumps.Start(p->jumps.now.taken++) = x.next;
   if (p->kind == Predictor::kPerfect) g.wrong = false;
   return g;
 }

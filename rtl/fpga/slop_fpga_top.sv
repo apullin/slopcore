@@ -57,6 +57,15 @@
 // while the SoC is held are kept and delivered after release.
 // The TX FIFO is never flushed: the host drains what is left.
 //
+// Second-level cache (slop_l2cache, #160): L2_KIB != 0 puts it between
+// the SoC and the bridge. While the SoC is held, memory belongs to the
+// host, so with the cache a SoC reset first waits until every dirty line
+// is written back and the cache is empty: soc_in_reset_o = 1 still means
+// that memory is up to date. The cache is in this reset domain, not in
+// the SoC's. Off by default, and slop_fpga_ocl keeps the switch l2_en_i
+// at 0: before Linux may use it, slop_host and the way to power off have
+// to know about it (docs/FPGA_F2.md "Second-level cache").
+//
 // RAM window (issues #65, #66): SoC [0x8000_0000, +RAM_SIZE) -> AXI
 // [DDR_BASE, +RAM_SIZE), no aliasing; other RAM-space addresses get a
 // local error response (slop_mbus_axi4). Simulation builds keep the
@@ -95,7 +104,10 @@ module slop_fpga_top #(
     // Virtual UART FIFO depths (powers of two).
     parameter int unsigned UART_TX_DEPTH = 1024,
     parameter int unsigned UART_RX_DEPTH = 64,
-    parameter int unsigned RX_HOLDOFF = 8
+    parameter int unsigned RX_HOLDOFF = 8,
+    // Second-level cache: size in KiB (0 = none) and ways.
+    parameter int unsigned L2_KIB = 0,
+    parameter int unsigned L2_WAYS = 8
 ) (
     input  wire        clk_i,
     input  wire        rst_ni,
@@ -103,6 +115,12 @@ module slop_fpga_top #(
     input  wire        soc_reset_req_i,   // 1 = hold the SoC in reset
     input  wire [63:0] boot_pc_i,         // reset PC (0x1000 = boot ROM)
     input  wire        cache_en_i,        // L1 strap, sampled while in reset
+    /* verilator lint_off UNUSEDSIGNAL */
+    input  wire        l2_en_i,           // second-level cache on (any time)
+    /* verilator lint_on UNUSEDSIGNAL */
+    output logic [63:0] l2_hits_o,        // since rst_ni, see slop_l2cache
+    output logic [63:0] l2_misses_o,
+    output logic [63:0] l2_wbacks_o,
     output logic       soc_in_reset_o,
     output logic [63:0] cycle_count_o,    // clk_i cycles since rst_ni release
     output logic       mem_err_o,         // sticky AXI error (SLVERR/DECERR/ID/window)
@@ -204,12 +222,13 @@ module slop_fpga_top #(
   end
   assign rst_n = rst_sync_q;
 
-  // SoC reset sequencing: RUN -> (request) QUIESCE -> (bridge idle)
-  // HOLD -> (request released) RUN. Starts in HOLD.
+  // SoC reset sequencing: RUN -> (request) QUIESCE -> (bridge idle, L2
+  // written back) HOLD -> (request released) RUN. Starts in HOLD.
   typedef enum logic [1:0] {C_HOLD, C_RUN, C_QUIESCE} cstate_e;
   cstate_e cst_q;
   logic    soc_rst_soon;   // the SoC reset follows in the next cycle, or is on
-  logic    br_idle;
+  logic    soc_stop;       // no new memory requests from the SoC
+  logic    br_idle, l2_flushed;
   logic [$clog2(RX_HOLDOFF + 1)-1:0] holdoff_q;
   logic [63:0] cycle_q;
   logic        rx_flush_q;  // one cycle as the SoC enters reset
@@ -225,7 +244,7 @@ module slop_fpga_top #(
       rx_flush_q <= 1'b0;
       unique case (cst_q)
         C_RUN: if (soc_reset_req_i) cst_q <= C_QUIESCE;
-        C_QUIESCE: if (br_idle) begin
+        C_QUIESCE: if (br_idle && l2_flushed) begin
           cst_q <= C_HOLD;
           rx_flush_q <= 1'b1;
         end
@@ -252,6 +271,7 @@ module slop_fpga_top #(
     soc_rst_n_q <= soc_on_q[1];
   end
   assign soc_rst_soon = !soc_on_q[1];
+  assign soc_stop = (cst_q != C_RUN) || soc_rst_soon;
 `ifndef SYNTHESIS
   // No AES table is read at the clock edge that starts the reset, and
   // none can be at the next one.
@@ -347,6 +367,68 @@ module slop_fpga_top #(
       .trap_pc_o       (trap_pc_o)
   );
 
+  // Second-level cache, or none: the bus to the bridge.
+  logic        br_req_valid, br_req_ready, br_req_write, br_req_last;
+  logic        br_req_inst, br_rsp_valid, br_rsp_last;
+  logic [63:0] br_req_addr, br_req_wdata, br_rsp_rdata;
+  logic [7:0]  br_req_len, br_req_be;
+  if (L2_KIB != 0) begin : g_l2
+    slop_l2cache #(
+        .SIZE_KIB(L2_KIB), .WAYS(L2_WAYS),
+        .MEM_BASE(RAM_BASE), .MEM_SIZE(RAM_SIZE)
+    ) u_l2 (
+        .clk_i         (clk_i),
+        .rst_ni        (rst_n),
+        .en_i          (l2_en_i),
+        .flush_i       (soc_stop),
+        .flushed_o     (l2_flushed),
+        .hits_o        (l2_hits_o),
+        .misses_o      (l2_misses_o),
+        .wbacks_o      (l2_wbacks_o),
+        .s_req_valid_i (mem_req_valid),
+        .s_req_ready_o (mem_req_ready),
+        .s_req_addr_i  (mem_req_addr),
+        .s_req_write_i (mem_req_write),
+        .s_req_len_i   (mem_req_len),
+        .s_req_wdata_i (mem_req_wdata),
+        .s_req_be_i    (mem_req_be),
+        .s_req_last_i  (mem_req_last),
+        .s_req_inst_i  (mem_req_inst),
+        .s_rsp_valid_o (mem_rsp_valid),
+        .s_rsp_rdata_o (mem_rsp_rdata),
+        .s_rsp_last_o  (mem_rsp_last),
+        .m_req_valid_o (br_req_valid),
+        .m_req_ready_i (br_req_ready),
+        .m_req_addr_o  (br_req_addr),
+        .m_req_write_o (br_req_write),
+        .m_req_len_o   (br_req_len),
+        .m_req_wdata_o (br_req_wdata),
+        .m_req_be_o    (br_req_be),
+        .m_req_last_o  (br_req_last),
+        .m_req_inst_o  (br_req_inst),
+        .m_rsp_valid_i (br_rsp_valid),
+        .m_rsp_rdata_i (br_rsp_rdata),
+        .m_rsp_last_i  (br_rsp_last)
+    );
+  end else begin : g_no_l2
+    assign l2_flushed = 1'b1;
+    assign l2_hits_o = 64'd0;
+    assign l2_misses_o = 64'd0;
+    assign l2_wbacks_o = 64'd0;
+    assign br_req_valid = mem_req_valid;
+    assign mem_req_ready = br_req_ready;
+    assign br_req_addr = mem_req_addr;
+    assign br_req_write = mem_req_write;
+    assign br_req_len = mem_req_len;
+    assign br_req_wdata = mem_req_wdata;
+    assign br_req_be = mem_req_be;
+    assign br_req_last = mem_req_last;
+    assign br_req_inst = mem_req_inst;
+    assign mem_rsp_valid = br_rsp_valid;
+    assign mem_rsp_rdata = br_rsp_rdata;
+    assign mem_rsp_last = br_rsp_last;
+  end
+
   // Bridge-side AXI master (muxed with the memory engine below).
   logic [AXI_ID_W-1:0]     b_awid, b_arid, b_bid, b_rid;
   logic [AXI_ADDR_W-1:0]   b_awaddr, b_araddr;
@@ -380,25 +462,25 @@ module slop_fpga_top #(
   ) u_bridge (
       .clk_i         (clk_i),
       .rst_ni        (rst_n),
-      .quiesce_i     ((cst_q != C_RUN) || soc_rst_soon),
+      .quiesce_i     (soc_stop && (L2_KIB == 0)),   // else the cache stops the SoC
       .idle_o        (br_idle),
       .err_clr_i     (err_clr_i),
       .err_o         (mem_err_o),
       .err_addr_o    (err_addr_o),
       .err_info_o    (err_info_o),
       .err_count_o   (err_count_o),
-      .req_valid_i   (mem_req_valid),
-      .req_ready_o   (mem_req_ready),
-      .req_addr_i    (mem_req_addr),
-      .req_write_i   (mem_req_write),
-      .req_len_i     (mem_req_len),
-      .req_wdata_i   (mem_req_wdata),
-      .req_be_i      (mem_req_be),
-      .req_last_i    (mem_req_last),
-      .req_inst_i    (mem_req_inst),
-      .rsp_valid_o   (mem_rsp_valid),
-      .rsp_rdata_o   (mem_rsp_rdata),
-      .rsp_last_o    (mem_rsp_last),
+      .req_valid_i   (br_req_valid),
+      .req_ready_o   (br_req_ready),
+      .req_addr_i    (br_req_addr),
+      .req_write_i   (br_req_write),
+      .req_len_i     (br_req_len),
+      .req_wdata_i   (br_req_wdata),
+      .req_be_i      (br_req_be),
+      .req_last_i    (br_req_last),
+      .req_inst_i    (br_req_inst),
+      .rsp_valid_o   (br_rsp_valid),
+      .rsp_rdata_o   (br_rsp_rdata),
+      .rsp_last_o    (br_rsp_last),
       .m_axi_awid (b_awid),
       .m_axi_awaddr (b_awaddr),
       .m_axi_awlen (b_awlen),

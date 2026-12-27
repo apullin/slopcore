@@ -164,10 +164,50 @@ branches ahead and is as fast there. A fast guess that the four tables correct
 a cycle later would only have brought 0.7% on CoreMark. The planned cores lose
 about 1% with `ahead:2048`, because wrong guesses cost them more.
 
-**Indirect jumps (#182).** A table that uses the path of earlier jumps makes
-the interpreter 17% faster today, 2.4x with two lanes and 3.2x with four.
-Remembering only the last target brings nothing there. A return stack of 8
-is enough here: 16 entries add 0.5% on Linux.
+**Indirect jumps (#182).** Speed against a core that does not guess them, with
+4 returns, today and with two lanes:
+
+| Indirect jumps | Returns | Today, mean | `interp` | Linux | 2 lanes, mean | `interp` | Linux |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| not guessed | 8 | 0 | 0 | +0.1% | 0 | 0 | +0.7% |
+| the last target (`indirect=1`) | 8 | +0.1% | 0 | +0.8% | +0.5% | +0.1% | +5.5% |
+| two tables of 1,024 picked by the last 3 and 16 targets, read at once (`indirect=2`) | 8 | +2.4% | +17% | +0.8% | +14.6% | 2.4x | +6.0% |
+| **`slop_jpred` (`indirect=3`): today's core** | 8 | +2.7% | +20% | +0.6% | +18.6% | 3.2x | +5.7% |
+| the same | 4 | | | | +18.5% | 3.2x | +4.9% |
+| the same | 16 | +2.7% | +20% | +0.6% | +18.6% | 3.2x | +6.2% |
+
+The path of earlier jumps is what the interpreter needs; the last target brings
+nothing there. [`CORE.md`](CORE.md#jump-predictor) describes the circuit. In
+the model of the planned core it always answers in time.
+
+Of the designs tried, `slop_jpred` is the smallest that keeps nearly all of the
+gain. The sizes come from replaying the indirect jumps of CoreMark, `interp`,
+Linux and six small programs written for this (two interpreters, virtual
+calls, a scanner, a sort through a function pointer, a tree walk). These
+programs and the replay are not in the repository. Wrong or missing guesses,
+if every guess came in time:
+
+| Tables | CoreMark | `interp` | Linux | Scanner | Virtual calls |
+|---|---:|---:|---:|---:|---:|
+| 512 by address only | 1.2% | 99.9% | 11.5% | 99.9% | 73% |
+| 512 by address and path only | 8.1% | 0.06% | 31.5% | 17% | 12% |
+| 512 by address, 512 by path | 0.6% | 0.05% | 9.9% | 17% | 12% |
+| **512 by address, 2 times 512 by path** | 0.6% | 0.05% | 9.8% | 7.0% | 5.5% |
+| the same with confidence bits | 1.3% | 0.05% | 7.6% | 5.4% | 6.4% |
+| 4 of 16,384 with several path lengths | 1.1% | 0.04% | 4.1% | 4.1% | 2.9% |
+
+Left out, with what it would bring:
+
+- **The directions of `slop_bpred` as history.** They do not tell the cases of an
+  interpreter apart: 53% of the jumps in `interp` stay wrong.
+- **1,024 entries by address:** 7.7% instead of 9.8% wrong on Linux.
+- **Far calls.** Half of the indirect jumps in Linux are the second half of an
+  `auipc`/`jalr` pair, a direct call to a far function. IF could compute their
+  target. With 512 entries for the others, 763 instead of 4,031 of the 37,286
+  jumps would go wrong.
+- **Waiting for a late guess.** 9% of the jumps in Linux come so soon after the
+  one before that the guess is not there yet. On today's core waiting costs as
+  much as a wrong guess.
 
 **Taken branches.** Today 16 targets are remembered. 64 bring 1.4% on
 average. The planned cores need 128 or more.
@@ -198,10 +238,12 @@ one or two cycles, and CoreMark takes 5,219,307 cycles. The model does not
 know this yet: those instructions still take one cycle in it, on today's core
 and on the planned ones. Adjusting it and recording again is still to do.
 
-Since #180 the preset `today` has the new direction predictor. The tables on
-this page and all traces recorded before need `pred=counters:64`:
-`core-model rtl pred=counters:64 : TRACE...`. With the new predictor the model
-expects 9,106 wrong guesses on CoreMark, and the RTL makes 9,115.
+Since then the preset `today` has got the new direction predictor (#180), the
+jump predictor and the return stack of 8 (#182). The tables on this page, except
+where they say something else, and all traces recorded before need the old ones:
+`core-model rtl pred=counters:64 indirect=0 returns=4 : TRACE...`. With the
+new ones the model expects 9,106 wrong branches on CoreMark, and the RTL makes
+9,115. For `interp` it expects 1,366,124 cycles, and the RTL takes 1,366,127.
 
 The kernel that is 2.35% off (region 20, `vadd_i64`) is short, and the vector
 version of another kernel ran just before it. The model does not follow
@@ -251,7 +293,7 @@ than half a minute, on seven tiny traces in `tools/core-model/tests`:
   mistake can be switched on (`plantbug=1`), and both checks above must
   notice it;
 - the in-order model within 2% of the RTL on a short Dhrystone run (recorded
-  before #180, so with `pred=counters:64`);
+  before #180 and #182, so with the old predictors);
 - the cycles of every preset must equal `tests/expected.txt`. After a wanted
   change: `make check-accept`.
 
