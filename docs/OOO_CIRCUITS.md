@@ -15,7 +15,7 @@ then the logic levels below are the only hint.
 - [Wake and pick](#wake-and-pick)
 - [Rename](#rename)
 - [Load against stores](#load-against-stores)
-- [Register read and ALUs](#register-read-and-alus)
+- [Registers, ALUs and branches](#registers-alus-and-branches)
 - [Reorder buffer](#reorder-buffer)
 - [Slow units](#slow-units)
 - [Memory queue and load pipe](#memory-queue-and-load-pipe)
@@ -35,7 +35,8 @@ LUT levels / LUTs, from `make -C sim ooo-levels`:
 | Rename | 64 / 80 / 96 registers, 8 / 12 / 12 snapshots | 7 / 2,196 | 7 / 4,357 | 7 / 4,858 | |
 | Load against stores | 8 stores, 1 load per cycle | 6 / 817 | | | |
 | before #191 | 8 / 12 / 16 stores, 1 / 2 / 2 loads per cycle | 7 / 1,334 | 7 / 5,731 | 8 / 8,201 | |
-| Register read and ALUs | 64 / 80 / 96 registers | 8 / 7,090 | 8 / 17,672 | **9** / 26,203 | 8 / 24,847 |
+| Registers, ALUs and branches | 64 / 80 / 96 registers | 8 / 6,549 | **9** / 14,908 | **9** / 21,618 | |
+| before #189: x registers and ALUs only | 64 / 80 / 96 registers | 8 / 7,090 | 8 / 17,672 | **9** / 26,203 | 8 / 24,847 |
 | Reorder buffer | 32 places | 6 / 1,497 | | | |
 | Slow units, the queue with today's units | queue of 3 | **10** / 6,677 | | | |
 | Memory queue and load pipe | 8 places, 64 pages | 7 / 1,910 | | | |
@@ -46,12 +47,13 @@ queue are gone; commit e0c63a6 has them. The one queue handed through 16 bits pe
 mapped with a simpler script, because the usual one fails on it. That script gave one
 level more for the queue of 16 for four lanes, so 8 may be one too many here.
 
-**What this says.** With two lanes, and with three, every circuit stays
-within the 7 to 8 levels that 300 MHz allows. With four lanes the ALU loop
-does not: it has 9. Two things bring it to 8. One is to build the four lanes
-as two pairs, which also made the one queue a third smaller. The other is to give
-shift-and-add (`sh1add` to `sh3add`, `add.uw`) a second cycle. The smaller
-queues save LUTs but hardly any levels, so there is no reason to give up
+**What this says.** With two lanes every circuit but the slow units, measured
+alone, stays within the 7 to 8 levels that 300 MHz allows. Together with the queues, reading the registers
+[may take 9](#registers-alus-and-branches). With three or four lanes the ALU loop
+has 9 by itself. Two things brought the first version with four lanes to 8. One was
+to build the four lanes as two pairs, which also made the one queue a third smaller.
+The other was to give shift-and-add (`sh1add` to `sh3add`, `add.uw`) a second cycle.
+The smaller queues save LUTs but hardly any levels, so there is no reason to give up
 speed for them.
 
 **What a level is.** One step through a LUT, the FPGA's basic logic cell, on
@@ -150,7 +152,7 @@ What keeps it small:
 If this one turns out too slow, the data can come one cycle after the
 answer. The model says that costs 0 / 0.1% / 0.2%.
 
-## Register read and ALUs
+## Registers, ALUs and branches
 
 [`slop_ooo_exec.sv`](../rtl/ooo/slop_ooo_exec.sv) reads the operands and
 computes. The result of an ALU goes back to the operand registers of all ALUs
@@ -162,12 +164,30 @@ same loss as above.
   operations of today's core with one carry chain. The control signals come
   decoded from registers.
 - The forwarding is chosen while the registers are read. In the loop there is
-  only the last multiplexer.
-- The registers are in LUT RAM, which has one write port. So every writer has
-  its own copy of all registers, and a small table says whose is the newest.
-  Every reader needs one of each. This grows most with more lanes: 16 / 36 /
-  56 copies for 2 / 3 / 4 lanes.
-- Without shift-and-add, minimum and maximum the two-lane loop has 7 levels.
+  only the last multiplexer: the two ALUs, the load pipe, or everything else.
+  With two lanes that is one LUT. A third lane makes it two.
+- The registers are in LUT RAM, which has one write port. So each ALU and the
+  load pipe write a bank of their own. The number of a register says which bank
+  holds it, so nobody has to look up who wrote it last.
+- Every reader needs a copy of each bank. There are 6 read ports for x registers:
+  two for each ALU, one for addresses, one for store data. The slow units and the
+  head borrow them, so that these have none of their own. The f registers have one
+  bank and three ports.
+- An ALU result goes into its bank at the end of the cycle that computes it. If
+  these wires turn out too long, a register in front of the bank takes them away,
+  for about 800 LUTs and the same 8 levels.
+
+ALU 0 also decides branches ([`slop_ooo_branch.sv`](../rtl/ooo/slop_ooo_branch.sv)).
+A JALR goes to a register plus an offset, and fetch has guessed the sum. Whether the
+guess is right is seen without adding (Cortadella and Llaberia, 1992), so it takes no
+longer than any other branch. A wrong guess sends fetch elsewhere in the next cycle,
+unless an older one has done so already.
+
+**In the core it may be 9 levels.** The registers in front of this circuit stand for
+the LUT RAM of the queues. With that RAM in front (a scratch copy, not in git) Yosys
+counts 9 levels, and the longest way is then reading the registers, not the ALU loop.
+With trivial ALUs in the same copy, that way has 6. So Yosys probably gives levels
+away there, but only place and route can tell.
 
 ## Reorder buffer
 
@@ -265,7 +285,8 @@ on random input and on the corners: full and empty queues, wrong guesses
 inside wrong guesses, traps, and results that are used in the first possible
 cycle. It counts flushes, traps, forwarded loads and cycles without room, and
 fails if one of them never happened. For the queues, rename, the reorder
-buffer and the store queue there are also [proofs](VERIFICATION.md#formal-proofs).
+buffer, the store queue, the ALU and the branches there are also
+[proofs](VERIFICATION.md#formal-proofs).
 
 On a machine with Vivado (costs money on AWS, ask first):
 
@@ -279,7 +300,5 @@ These circuits are the loops alone. The core still has to add:
 
 - the choice of the pair for each instruction. The model puts instructions
   where their operands are made
-- comparing branches, the PC as an operand, and register read ports for
-  addresses, store data and multiplies
 - one stage between rename and queue, because one circuit's output register
   is the other one's input register here
