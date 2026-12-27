@@ -37,12 +37,12 @@ LUT levels / LUTs, from `make -C sim ooo-levels`:
 | before #189: x only | 64 / 80 / 96 registers, 8 / 12 / 12 snapshots | 7 / 2,196 | 7 / 4,357 | 7 / 4,858 | |
 | Load against stores | 8 stores, 1 load per cycle | 6 / 817 | | | |
 | before #191 | 8 / 12 / 16 stores, 1 / 2 / 2 loads per cycle | 7 / 1,334 | 7 / 5,731 | 8 / 8,201 | |
-| Registers, ALUs and branches | 64 / 80 / 96 registers | 8 / 6,549 | **9** / 14,908 | **9** / 21,618 | |
+| Registers, ALUs and branches | 64 / 80 / 96 registers | 8 / 6,533 | **9** / 14,908 | **9** / 21,618 | |
 | before #189: x registers and ALUs only | 64 / 80 / 96 registers | 8 / 7,090 | 8 / 17,672 | **9** / 26,203 | 8 / 24,847 |
 | Reorder buffer | 32 places | 6 / 1,497 | | | |
 | Slow units, the queue with today's units | queue of 3 | **10** / 6,677 | | | |
 | Memory queue and load pipe | 8 places, 64 pages | 7 / 1,910 | | | |
-| Decode | two groups of two decoded instructions wait | 7 / 2,641 | | | |
+| Decode | two groups of two decoded instructions wait | 7 / 2,618 | | | |
 
 LUTs used as RAM are included. The one queue for all lanes, the old rename and the
 old store queue are gone; commit e0c63a6 has them. The one queue handed through 16 bits per instruction, the new queues also the constants
@@ -309,6 +309,8 @@ What keeps it fast:
   to fetch: there is room when registers say so.
 
 About 1,200 of the LUTs are the two decoders, which today's core has as well.
+Rename says in the same cycle what it takes. Decode and rename joined, without
+registers between them, have 7 levels, too (measured once by hand).
 
 ## Run it
 
