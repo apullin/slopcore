@@ -69,7 +69,7 @@ CORE_RTL := $(PKG) $(RTL)/slop_cache_pkg.sv $(RTL)/slop_regfile.sv \
             $(RTL)/slop_rvc.sv \
             $(RTL)/slop_decoder.sv \
             $(RTL)/slop_pmp.sv $(RTL)/slop_csr.sv $(RTL)/slop_mmu.sv \
-            $(RTL)/slop_bpred.sv \
+            $(RTL)/slop_bpred.sv $(RTL)/slop_jpred.sv \
             $(RTL)/slop_core.sv
 # L1 caches + CPU wrapper (slop_cpu is the harness top).
 CACHE_RTL := $(RTL)/slop_cache_pkg.sv $(RTL)/slop_sram_sp.sv \
@@ -97,7 +97,7 @@ TESTS    := rv64i_directed rv64m_directed md_directed md_irq_directed md_kill_di
             pmp_partial_directed pmp_modes_directed pmp_whole64_directed \
             mem53r_vmisal_fault_directed mem53r_vmisal_dbit_directed \
             irq_csr_window_directed irq_csr_window_stall_directed instret_exact_directed irq_ctl_window_directed irq_mie_sweep_directed \
-            pa56_trap_directed vm_bound_trap_directed vls_io_once_directed vls_pack_directed target_buffer_directed pair_directed block_timer_directed hpm_directed bpred_directed \
+            pa56_trap_directed vm_bound_trap_directed vls_io_once_directed vls_pack_directed target_buffer_directed pair_directed block_timer_directed hpm_directed bpred_directed return_stack_directed jpred_directed \
             mem53r_pmpvec_directed mem53r_pmpwalk_directed mem53r_vmisal_directed \
             mem53r_tlbthrash_directed mem53r_vst_ad_directed mem53r_race_directed \
             pipe53_page_hazard_directed pipe53_page_rand_1_directed pipe53_page_rand_2_directed \
@@ -325,6 +325,18 @@ $(BUILD)/bpred_tb: $(ROOT)/tb/cpp/bpred_tb.cpp $(BPRED_REF) $(RTL)/slop_bpred.sv
 
 bpred: $(BUILD)/bpred_tb
 	cd $(BUILD) && COV_FILE=cov_bpred.dat ./bpred_tb
+
+## ---- Jump predictor unit test (#182) --------------------------------------
+JPRED_REF := $(ROOT)/tools/core-model/jpred.h
+$(BUILD)/jpred_tb: $(ROOT)/tb/cpp/jpred_tb.cpp $(JPRED_REF) $(RTL)/slop_jpred.sv | $(BUILD) $(OBJ)
+	$(VERILATOR) $(VFLAGS) $(OBJ)/jpred -CFLAGS -I$(abspath $(ROOT)/tools/core-model) \
+	  --top-module slop_jpred -o $(abspath $(BUILD)/jpred_tb) $(RTL)/slop_jpred.sv \
+	  $(abspath $(ROOT)/tb/cpp/jpred_tb.cpp)
+
+.PHONY: jpred
+all: jpred
+jpred: $(BUILD)/jpred_tb
+	cd $(BUILD) && COV_FILE=cov_jpred.dat ./jpred_tb
 
 CRYPTO_RTL := $(RTL)/slop_bext_pkg.sv $(RTL)/slop_aes.sv $(RTL)/slop_clmul.sv \
               $(RTL)/slop_crypto_pipe.sv

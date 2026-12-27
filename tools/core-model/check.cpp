@@ -148,7 +148,8 @@ int CheckPredictors() {
   for (const char* name : {"gshare:4096", "tage:256", "tage:4096", "tagebig:1024", "ahead:2048"})
     expect(name, WrongLate({name, 0, 4}, LoopOfSeven), 0);
   expect("last target, 3 targets", WrongLate({"counters:64", 1, 4}, JumpToOneOfThree), 700);
-  expect("path history, 3 targets", WrongLate({"counters:64", 2, 4}, JumpToOneOfThree), 0);
+  for (int indirect : {2, 3})
+    expect("path history, 3 targets", WrongLate({"counters:64", indirect, 4}, JumpToOneOfThree), 0);
   return failed;
 }
 
@@ -172,7 +173,7 @@ const std::vector<std::string> kInOrderSteps = {
     "icache=2,8,32",
     "dcache=4,16,64",
     "returns=1,4,16",
-    "indirect=0,1,2",
+    "indirect=0,2,3",
     "pred=counters:64,ahead:2048,tage:1024,perfect",
 };
 
@@ -270,9 +271,11 @@ int Check(const std::vector<Trace>& traces) {
   }
   for (const Trace& t : traces) {
     if (!t.marked) continue;  // cut out: the RTL started it with warm caches
-    // These traces come from the core before its direction predictor (#180).
+    // These traces come from the core before its predictors (#180, #182).
     Config c = FromPreset("today");
     Set(&c, "pred", "counters:64");
+    Set(&c, "indirect", "0");
+    Set(&c, "returns", "4");
     const Result r = Run(t, c);
     const double diff = double(r.cycles[0]) / double(r.rtl[0]) - 1;
     std::printf("%s: in-order model %" PRIu64 " cycles, RTL %" PRIu64 "\n", t.name.c_str(),
