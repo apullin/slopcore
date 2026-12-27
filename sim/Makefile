@@ -507,6 +507,15 @@ ooo-lint: ooo-lint_decode
 ooo-list: ooo-list_decode
 ooo-levels: ooo-levels_decode
 
+# A chain of N additions takes N cycles (#190): the ALU queues with the registers
+# and ALUs behind them.
+OOO_TOP_chain := slop_ooo_chain
+OOO_FILES_chain := slop_ooo_pkg.sv slop_ooo_iq.sv slop_ooo_alu.sv slop_ooo_branch.sv slop_ooo_regfile.sv \
+                   slop_ooo_exec.sv ../../tb/sv/slop_ooo_chain.sv
+$(eval $(call OOO_RULE,chain,chain))
+.PHONY: ooo_chain
+ooo: ooo_chain
+
 ## ---- RVC decompressor unit test --------------------------------------------
 $(BUILD)/rvc_tb: $(ROOT)/tb/cpp/rvc_tb.cpp $(RTL)/slop_rvc.sv | $(BUILD) $(OBJ)
 	$(VERILATOR) $(VFLAGS) $(OBJ)/rvc --top-module slop_rvc \

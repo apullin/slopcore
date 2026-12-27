@@ -85,7 +85,8 @@ experiments with the model that are not in git.
 ALUs that wait for their operands: one queue of 6 for each ALU. Every cycle each
 queue starts its oldest instruction that has its operands, and tells all that
 waited for it. They can start in the next cycle, so a chain of additions runs at
-one per cycle, also across both queues. If this took two cycles the core
+one per cycle, also across both queues. `make -C sim ooo_chain` checks that with the
+real registers and ALUs behind the queues. If this took two cycles the core
 would lose 7.5% / 9.9% / 14.1% with 2 / 3 / 4 lanes
 ([CORE_MODEL.md](CORE_MODEL.md#other-choices)).
 
