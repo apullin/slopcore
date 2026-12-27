@@ -190,6 +190,7 @@ module fv_ooo_rename import slop_ooo_pkg::*; #(
     input wire                           irq_i,
     input wire         [NUM_LANES-1:0]   com_i,        // this lane commits
     input wire                           flush_i,
+    input wire                           steer_i,
     input wire                           to_head_i,
     input wire resolve_t                 resolve_i,
     input wire         [NUM_LANES+2:0]   leaves_i,     // one leaves this queue
@@ -262,7 +263,7 @@ module fv_ooo_rename import slop_ooo_pkg::*; #(
       if (dec_i[l].fpd ? (dec_i[l].unit == U_ALU) || (dec_i[l].unit == U_BRANCH) : dec_i[l].rd == '0)
         dec[l].writes = 1'b0;
     end
-    // What the design says of the marker, and of the instruction after to_head.
+    // What the design says of the marker, and of an instruction that is done again.
     d = dec;
     if (marker) begin
       d[0].unit = U_STOP;
@@ -320,7 +321,8 @@ module fv_ooo_rename import slop_ooo_pkg::*; #(
     left.store = s_left_q;
     flush = '0;
     flush.valid = flush_i;
-    flush.to_head = to_head_i;
+    flush.steer = steer_i;
+    flush.to_head = to_head_i;                   // without steer it means nothing
     runs.valid = over;
     runs.rob = rob_of(take_q + place_t'(spot_t'(over_at - take_q[AT_W-1:0])));
   end
@@ -408,7 +410,7 @@ module fv_ooo_rename import slop_ooo_pkg::*; #(
         waits_q <= '0;
         in_window_q <= '0;
         stop_q <= 1'b0;
-        first_q <= to_head_i;
+        first_q <= steer_i && to_head_i;
       end
     end
 

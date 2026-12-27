@@ -352,7 +352,7 @@ module slop_ooo_rename import slop_ooo_pkg::*; #(
   logic               stop_q;                          // closed until the window is empty
   logic               bar_q;                           // closed for loads until this access is over
   rob_t               bar_rob_q;
-  logic               first_q;                         // flush_t.to_head means the next instruction
+  logic               first_q;                         // the next instruction is done again: flush_t.to_head
   logic [5:0]         fill_q;                          // after the reset: fills the tables
 
   // ---- What wants to go in ----
@@ -588,7 +588,7 @@ module slop_ooo_rename import slop_ooo_pkg::*; #(
         gone_q <= '0;
         for (int q = 0; q < QUEUES; q++) free_q[q] <= size_of(q);
         {wrong_q, stop_q, bar_q} <= '0;
-        first_q <= flush_i.to_head;
+        first_q <= flush_i.steer && flush_i.to_head;
       end
     end
 

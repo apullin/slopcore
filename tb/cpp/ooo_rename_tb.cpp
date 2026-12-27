@@ -78,7 +78,7 @@ static struct {
        with_commit = 0, right_away = 0, wrong = 0, wrong_twice = 0, stops = 0, stop_left = 0, bars = 0,
        bar_waits = 0, window_full = 0, no_store = 0, queue_full[kQueues] = {}, second_alu = 0,
        both_f = 0, same_name = 0, in_group = 0, com_same = 0, all_x = 0, all_f = 0, empties = 0,
-       noise = 0;
+       noise = 0, no_redo = 0;
 } seen;
 
 static int Places(int q) {            // free ones: a place is filled again two cycles after it was left
@@ -343,7 +343,8 @@ static void Cycle(const Inputs& in) {
     window.clear();
     for (auto& f : freed) f.clear();
     wrong = stopped = barred = false;
-    first = in.to_head;
+    first = in.steer && in.to_head;
+    seen.no_redo += !in.steer && in.to_head;
     if (in.steer) program.clear();
   }
 }
@@ -397,7 +398,7 @@ static Inputs NextInputs(const Mix& mix) {
   if (in.flush) {                     // the failed one commits alone, or not at all
     in.commits = std::min(in.commits, 1);
     in.steer = !wrong || Percent(50);
-    in.to_head = in.steer && Percent(50);
+    in.to_head = Percent(50);         // means nothing without steer
   }
   in.resolve = Percent(20);
   in.redirect = Rnd(1000) < 5 * mix.wrong;
@@ -504,6 +505,7 @@ int main(int argc, char** argv) {
   Happened("groups in the cycle after a stop has left", seen.stop_left);
   Happened("interrupt markers", seen.markers);
   Happened("loads and stores done again at the head", seen.redone);
+  Happened("flushes by a wrong branch that say to_head", seen.no_redo);
   Happened("accesses of the head that hold loads", seen.bars);
   Happened("such accesses over at once", seen.right_away);
   Happened("loads that waited for one", seen.bar_waits);
