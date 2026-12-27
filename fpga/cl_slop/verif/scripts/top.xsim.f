@@ -36,6 +36,7 @@ $CL_DIR/../../rtl/core/slop_bpred.sv
 $CL_DIR/../../rtl/core/slop_jpred.sv
 $CL_DIR/../../rtl/core/slop_vlegal.sv
 $CL_DIR/../../rtl/core/slop_amo.sv
+$CL_DIR/../../rtl/core/slop_vls.sv
 $CL_DIR/../../rtl/core/slop_core.sv
 $CL_DIR/../../rtl/core/slop_sram_sp.sv
 $CL_DIR/../../rtl/core/slop_icache.sv

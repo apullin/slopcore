@@ -1550,341 +1550,78 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
   logic        mem_pmp_fault, mem_trans_fault;
   logic [63:0] mem_cause, mem_tval;
 
-  // ---- Vector load/store sequencer (MEM) ----
-  // All classes (unit-stride, strided, indexed, segment,
-  // whole-register, mask, fault-only-first) step one element
-  // (one field of a segment) at a time through the existing
-  // MMU/PMP/data-port path, with no register-group snapshots:
-  // index and store-data elements are read from the VRF word
-  // ports in an RD cycle, the access happens in an ACC cycle
-  // (held across translation misses), and each completed
-  // load element is written straight back to the VRF with
-  // byte enables. Segment loads buffer the fields of one
-  // element and write them out after the last field, so a
-  // fault never leaves a partial segment. Element addresses
-  // advance by accumulation (no address multiplier); the
-  // loop always starts at element 0 and skips elements below
-  // vstart (and masked-off elements) at one cycle each,
-  // without an access. On a fault the elements before it
-  // are committed and vstart is set to the faulting index
-  // (resumable traps); fault-only-first loads instead trim
-  // vl and do not trap unless element 0 itself faults
-  // (RVV 1.0 7.7). Whole-register transfers iterate bytes;
-  // their vstart (in encoded-EEW elements) is scaled to
-  // bytes on entry and back to elements on a fault.
-  //
-  // Packing (#111). A consecutive access (unit-stride, whole-register,
-  // mask, fault-only-first; no segments) moves every element that lies
-  // in the same 64-bit memory word and the same VRF word at once. The
-  // first of them is active, so a page fault is that element's. A
-  // packed access needs a cacheable word that the PMP allows as a
-  // whole; if not (vls_unpack), nothing is accessed and the rest of
-  // the instruction goes element by element, with exact device
-  // accesses and exact PMP faults.
-  // VLS_RW (VRF_OREG only): the cycle between an element's VRF
-  // read in VLS_RD and its use in VLS_ACC (two-cycle VRF reads).
-  localparam logic [1:0] VLS_RD = 2'd0, VLS_ACC = 2'd1, VLS_WO = 2'd2,
-                         VLS_RW = 2'd3;
-  logic        vls_done, vls_elem_done;
-  logic        vls_whole, vls_strided, vls_indexed, vls_ff, vls_maskls;
-  logic        vls_started_q;
-  logic [1:0]  vls_ph_q, vls_ph;
-  logic [9:0]  vls_i_q, vls_i, vls_vl10, vls_start10;
-  logic [2:0]  vls_f_q, vls_f;
-  logic [63:0] vls_ea_q, vls_ea;
-  logic [63:0] vls_cur, vls_addr, vls_index, vls_step;
-  logic [63:0] vls_vl_eff, vls_start_eff;
-  logic        vls_vm_eff, vls_misalign, vls_ff_trim;
-  logic        vls_in_range, vls_act, vls_last_field;
-  logic [2:0]  vls_eew_code, vls_idx_eew;
-  logic [63:0] vls_seg_q [8];
+  // ---- Vector load/store sequencer (slop_vls) ----
+  // It uses the MEM datapath (MMU/PMP/D$ port); an element is held in
+  // MEM across D-TLB misses. It gives mem_va its next address one cycle
+  // early (vls_next), for the look-ahead of the D$ and the D-side.
+  logic        vls_done, vls_fault, vls_ff_trim;
+  logic [9:0]  vls_elem;
+  logic [8:0]  vls_vstart;
+  logic        vls_acc, vls_wide, vls_misalign, vls_unpack, vls_next;
+  /* verilator lint_off UNUSEDSIGNAL */ // FPGA_TIMING only
+  logic        vls_late;
+  /* verilator lint_on UNUSEDSIGNAL */
+  logic [63:0] vls_addr, vls_wdata;
+  logic [7:0]  vls_be;
+  logic [63:0] mem_va;
   assign vls_is = exmem_valid_q && !exmem_exc_q && exmem_ctrl_q.vec &&
                   (exmem_ctrl_q.mem_read || exmem_ctrl_q.mem_write);
-  assign vls_whole = exmem_ctrl_q.bext_op == VLS_WHOLE;
-  assign vls_strided = exmem_ctrl_q.bext_op == VLS_STRIDED;
-  assign vls_indexed = exmem_ctrl_q.bext_op == VLS_INDEXED;
-  assign vls_ff = exmem_ctrl_q.bext_op == VLS_FF;
-  assign vls_maskls = exmem_ctrl_q.bext_op == VLS_MASK;
-  assign vls_idx_eew = (exmem_ctrl_q.funct3 == 3'b000) ? 3'd0 :
-                       (exmem_ctrl_q.funct3 == 3'b101) ? 3'd1 :
-                       (exmem_ctrl_q.funct3 == 3'b110) ? 3'd2 : 3'd3;
-  // Data EEW: bytes for whole-register, SEW for indexed.
-  assign vls_eew_code = vls_whole ? 3'd0 :
-                        vls_indexed ? csr_vtype[5:3] : vls_idx_eew;
-  assign vls_vl_eff = vls_whole
-      ? {54'd0, ({1'b0, exmem_vec_nf_q} + 4'd1), 6'd0}
-      : vls_maskls ? ((csr_vl + 64'd7) >> 3) : csr_vl;
-  // Whole-register transfers iterate bytes; vstart counts
-  // elements of the encoded EEW, so it is scaled to bytes.
-  assign vls_start_eff = !vls_whole ? csr_vstart : (csr_vstart << vls_idx_eew);
-  assign vls_vm_eff = (vls_whole || vls_maskls) ? 1'b1 : exmem_vm_q;
-  assign vls_vl10 = (vls_vl_eff > 64'd512) ? 10'd512 : vls_vl_eff[9:0];
-  assign vls_start10 = (vls_start_eff > 64'd512) ? 10'd512
-                                                 : vls_start_eff[9:0];
-  // Effective sequencer state (initial values before the
-  // first cycle of an instruction).
-  assign vls_ph = vls_started_q ? vls_ph_q : VLS_RD;
-  assign vls_i = vls_started_q ? vls_i_q : 10'd0;
-  assign vls_f = vls_started_q ? vls_f_q : 3'd0;
-  assign vls_ea = vls_started_q ? vls_ea_q : exmem_addr_q;
-  assign vls_cur = {54'd0, vls_i};
-  assign vls_in_range = vls_i < vls_vl10;
-  assign vls_act = vls_in_range && (vls_i >= vls_start10) &&
-                   (vls_vm_eff || vec_v0[vls_i[8:0]]);
-  // Segments (nf>0, non-whole classes) iterate fields inside
-  // each element; field f of element i lives in memory right
-  // after field f-1 and in the register file at register
-  // vd + f*EMUL, element i at EEW.
-  logic        vls_seg;
-  logic [3:0]  vls_nfields, vls_field_stride;
-  logic signed [3:0] vls_emul_log2;
-  assign vls_seg = !vls_whole && (exmem_vec_nf_q != 3'd0);
-  assign vls_nfields = vls_seg
-      ? ({1'b0, exmem_vec_nf_q} + 4'd1) : 4'd1;
-  // EMUL for the destination group: (EEW/SEW)*LMUL.
-  always_comb begin
-    logic signed [3:0] lmul_log2;
-    unique case (csr_vtype[2:0])
-      3'd5: lmul_log2 = -4'sd3;
-      3'd6: lmul_log2 = -4'sd2;
-      3'd7: lmul_log2 = -4'sd1;
-      default: lmul_log2 = 4'(signed'({1'b0, csr_vtype[2:0]}));
-    endcase
-    vls_emul_log2 = vls_maskls ? 4'sd0
-        : (4'(signed'({1'b0, vls_eew_code})) -
-           4'(signed'({1'b0, csr_vtype[5:3]})) + lmul_log2);
-  end
-  assign vls_field_stride =
-      4'd1 << ((vls_emul_log2 < 0) ? 3'd0 : vls_emul_log2[2:0]);
-  assign vls_last_field = ({1'b0, vls_f} == (vls_nfields - 4'd1));
-  // VRF word addressing (element idx at width code w in the
-  // group at register r; groups wrap mod 32 registers).
-  /* verilator lint_off UNUSEDSIGNAL */
-  function automatic logic [7:0] vls_el_addr(
-      input logic [4:0] r, input logic [9:0] idx, input logic [2:0] w);
-    logic [12:0] bo;
-    bo = 13'(idx) << w;
-    vls_el_addr = {r, 3'b000} + bo[10:3];
-  endfunction
-  function automatic logic [2:0] vls_el_off(
-      input logic [9:0] idx, input logic [2:0] w);
-    logic [12:0] bo;
-    bo = 13'(idx) << w;
-    vls_el_off = bo[2:0];
-  endfunction
-  /* verilator lint_on UNUSEDSIGNAL */
-  // Bytes moved up by n lanes, around the word.
-  function automatic logic [63:0] vls_rotl(input logic [63:0] d,
-                                           input logic [2:0] n);
-    vls_rotl = 64'({d, d} >> (7'd64 - {1'b0, n, 3'b000}));
-  endfunction
-  function automatic logic [63:0] vls_ones(input logic [2:0] w);
-    unique case (w)
-      3'd0: vls_ones = 64'h0000_0000_0000_00ff;
-      3'd1: vls_ones = 64'h0000_0000_0000_ffff;
-      3'd2: vls_ones = 64'h0000_0000_ffff_ffff;
-      default: vls_ones = 64'hffff_ffff_ffff_ffff;
-    endcase
-  endfunction
-  logic [4:0] vls_freg;
-  assign vls_freg = exmem_rd_q + 5'({1'b0, vls_f} * vls_field_stride);
-  assign vls_re_a = vls_is && (vls_ph == VLS_RD) && vls_act && vls_indexed;
-  assign vls_ra_a = vls_el_addr(exmem_vs2_q, vls_i, vls_idx_eew);
-  assign vls_re_c = vls_is && (vls_ph == VLS_RD) && vls_act &&
-                    exmem_ctrl_q.mem_write;
-  assign vls_ra_c = vls_el_addr(vls_freg, vls_i, vls_eew_code);
-  assign vls_index = (vrf_rd_a >> {vls_el_off(vls_i, vls_idx_eew), 3'b000}) &
-                     vls_ones(vls_idx_eew);
-
-  // ---- Element group of the current access ----
-  // vls_lanes: VRF byte lanes of the active elements in the group that
-  // starts at element vls_i; vls_n: elements it steps over. One element
-  // unless the access is packed. Computed in RD, used from ACC on.
-  logic        vls_pack, vls_slow_q, vls_pack_q, vls_unpack;
-  logic [2:0]  vls_vo, vls_mo;
-  logic [3:0]  vls_room, vls_n, vls_n_q, vls_adv;
-  logic [7:0]  vls_v0b, vls_slot_act, vls_lanes, vls_lanes_q;
-  assign vls_vo = vls_el_off(vls_i, vls_eew_code);
-  assign vls_mo = vls_ea[2:0];
-  assign vls_pack = !vls_seg && !vls_strided && !vls_indexed &&
-                    !(vls_started_q && vls_slow_q) &&
-                    (vls_eew_code != 3'd3) &&
-                    !((vls_eew_code == 3'd1) && exmem_addr_q[0]) &&
-                    !((vls_eew_code == 3'd2) && |exmem_addr_q[1:0]);
-  // Bytes up to the end of the memory word or of the VRF word.
-  assign vls_room = 4'd8 - {1'b0, (vls_mo > vls_vo) ? vls_mo : vls_vo};
-  assign vls_n = vls_pack ? (vls_room >> vls_eew_code) : 4'd1;
-  assign vls_v0b = vec_v0[{vls_i[8:3], 3'b000} +: 8];
-  always_comb begin
-    logic [9:0] idx;
-    // Elements of the VRF word that holds element vls_i, by slot.
-    for (int k = 0; k < 8; k++) begin
-      unique case (vls_eew_code)
-        3'd0: idx = {vls_i[9:3], 3'(k)};
-        3'd1: idx = {vls_i[9:2], 2'(k)};
-        3'd2: idx = {vls_i[9:1], 1'(k)};
-        default: idx = vls_i;
-      endcase
-      vls_slot_act[k] = (idx < vls_vl10) && (idx >= vls_start10) &&
-                        (vls_vm_eff || vls_v0b[idx[2:0]]);
-    end
-    for (int b = 0; b < 8; b++) begin
-      vls_lanes[b] = vls_slot_act[3'(b) >> vls_eew_code] &&
-          (vls_pack ? ((4'(b) >= {1'b0, vls_vo}) &&
-                       (4'(b) < ({1'b0, vls_vo} + vls_room)))
-                    : ((3'(b) >> vls_eew_code) == (vls_vo >> vls_eew_code)));
-    end
-  end
-  // Elements passed when this group is done: all of them after an
-  // access or if none is active, else one (up to the first active one).
-  assign vls_adv = (vls_ph != VLS_RD) ? vls_n_q
-                 : (vls_lanes == 8'd0) ? vls_n : 4'd1;
-  assign vls_step = vls_strided ? exmem_vec_stride_q
-                  : vls_seg ? ({60'd0, vls_nfields} << vls_eew_code)
-                            : ({60'd0, vls_adv} << vls_eew_code);
-  always_ff @(posedge clk_i) begin
-    if (vls_ph == VLS_RD) begin
-      vls_lanes_q <= vls_lanes;
-      vls_n_q <= vls_n;
-      vls_pack_q <= vls_pack;
-    end
-  end
-  assign vls_addr = (vls_indexed ? (exmem_addr_q + vls_index) : vls_ea) +
-                    ({61'd0, vls_f} << vls_eew_code);
-  logic [63:0] mem_va;
-  logic        vls_acc;
-  assign vls_acc = vls_is && (vls_ph == VLS_ACC);
   assign mem_va = vls_is ? vls_addr : exmem_addr_q;
-  assign vls_misalign = vls_acc &&
-      (((vls_eew_code == 3'd1) && vls_addr[0]) ||
-       ((vls_eew_code == 3'd2) && |vls_addr[1:0]) ||
-       ((vls_eew_code == 3'd3) && |vls_addr[2:0]));
-  // VRF lane 0 of the element group is memory lane vls_rot.
-  logic [2:0]  vls_rot;
-  logic [7:0]  vls_be;
-  assign vls_rot = vls_addr[2:0] - vls_vo;
-  assign vls_be = 8'({vls_lanes_q, vls_lanes_q} >> (4'd8 - {1'b0, vls_rot}));
-  assign vls_unpack = vls_acc && vls_pack_q && mmu_d_ok &&
-      (!pmp_allow_data ||
-       !pma_cacheable(mmu_d_pa, cache_en_i, C0_BASE, C0_SIZE, C1_BASE, C1_SIZE));
-  assign vls_elem_done = vls_acc && !vls_misalign && !vls_unpack &&
-                         mmu_d_ok && pmp_allow_data &&
-                         !(|mmu_d_pa[63:56]) && mem_port_done;
-  // Fault-only-first: a fault after at least one completed
-  // element trims vl to the faulting index, no trap.
-  logic vls_fault_raw;
-  assign vls_fault_raw = vls_is &&
-      (mem_trans_fault || mem_pmp_fault || vls_misalign);
-  // RVV 1.0 7.7: only a fault on element 0 traps; a fault on
-  // any later element (even if element 0 was masked off or
-  // below vstart) trims vl to that index.
-  assign vls_ff_trim = vls_ff && vls_fault_raw && (vls_cur != 64'd0);
-  assign vls_done = vls_is &&
-                    (vls_ff_trim || ((vls_ph == VLS_RD) && !vls_in_range));
-  logic vls_fault;
-  assign vls_fault = vls_fault_raw && !vls_ff_trim;
-  // Load data write-back: one element group per completed access,
-  // or the buffered fields of a segment in the write-out
-  // phase. Never while an older instruction traps.
-  logic [63:0] vls_ld_wd;
-  assign vls_ld_wd = vls_rotl(drsp_rdata_i, 3'd0 - vls_rot);
-  always_comb begin
-    vls_vrf_we = 1'b0;
-    vls_vrf_wd = vls_ld_wd;
-    if (vls_is && exmem_ctrl_q.mem_read && !trap_fire) begin
-      if (vls_ph == VLS_WO) begin
-        vls_vrf_we = 1'b1;
-        vls_vrf_wd = vls_seg_q[vls_f];
-      end else if (vls_elem_done && !vls_seg) begin
-        vls_vrf_we = 1'b1;
-      end
-    end
-    vls_vrf_wa = vls_el_addr(vls_freg, vls_i, vls_eew_code);
-    vls_vrf_wbe = vls_lanes_q;
-  end
-
-  // The sequence ends with the instruction leaving MEM. FPGA_TIMING
-  // (#53): an element can be held in ACC while its translation is
-  // looked up (mmu_d_* registered); a fault or trim seen then ends the
-  // sequence only once the translation resolves and MEM moves on
-  // (main's sequencer would restart at element 0 meanwhile).
-  // Off: main's condition as written (same netlist as main).
-  logic vls_clear;
-  if (FPGA_TIMING) begin : g_vls_end
-    logic vls_end;
-    assign vls_end = (vls_done || vls_fault) &&
-                     !(data_xlate && !mmu_d_ok && !mmu_d_fault);
-    assign vls_clear = !vls_is || vls_end || trap_fire;
-  end else begin : g_vls_end_off
-    assign vls_clear = !vls_is || vls_done || vls_fault || trap_fire;
-  end
-  always_ff @(posedge clk_i or negedge rst_ni) begin
-    if (!rst_ni) begin
-      vls_started_q <= 1'b0;
-      vls_ph_q <= VLS_RD;
-      vls_f_q <= 3'd0;
-      vls_i_q <= 10'd0;
-      vls_ea_q <= 64'd0;
-      vls_slow_q <= 1'b0;
-    end else if (vls_clear) begin
-      vls_started_q <= 1'b0;
-      vls_slow_q <= 1'b0;
-      vls_ph_q <= VLS_RD;
-      vls_f_q <= 3'd0;
-    end else begin
-      vls_started_q <= 1'b1;
-      vls_ph_q <= vls_ph;
-      vls_f_q <= vls_f;
-      vls_i_q <= vls_i;
-      vls_ea_q <= vls_ea;
-      unique case (vls_ph)
-        VLS_RD: begin
-          if (vls_act) begin
-            vls_ph_q <= (VRF_OREG && (vls_re_a || vls_re_c)) ? VLS_RW : VLS_ACC;
-          end else begin
-            vls_i_q <= vls_i + 10'(vls_adv);  // skip
-            vls_ea_q <= vls_ea + vls_step;
-          end
-        end
-        VLS_ACC: begin
-          if (vls_elem_done) begin
-            if (!vls_last_field) begin
-              vls_f_q <= vls_f + 3'd1;
-              vls_ph_q <= VLS_RD;
-            end else if (vls_seg && exmem_ctrl_q.mem_read) begin
-              vls_f_q <= 3'd0;
-              vls_ph_q <= VLS_WO;
-            end else begin
-              vls_f_q <= 3'd0;
-              vls_ph_q <= VLS_RD;
-              vls_i_q <= vls_i + 10'(vls_adv);
-              vls_ea_q <= vls_ea + vls_step;
-            end
-          end else if (vls_unpack) begin
-            vls_slow_q <= 1'b1;
-            vls_ph_q <= VLS_RD;
-          end
-        end
-        VLS_RW: vls_ph_q <= VLS_ACC;
-        default: begin  // VLS_WO
-          if (!vls_last_field) begin
-            vls_f_q <= vls_f + 3'd1;
-          end else begin
-            vls_f_q <= 3'd0;
-            vls_ph_q <= VLS_RD;
-            vls_i_q <= vls_i + 10'd1;
-            vls_ea_q <= vls_ea + vls_step;
-          end
-        end
-      endcase
-    end
-  end
-  // Segment field buffer (no reset needed: written before read).
-  always_ff @(posedge clk_i) begin
-    if (vls_elem_done && vls_seg && exmem_ctrl_q.mem_read) begin
-      vls_seg_q[vls_f] <= vls_ld_wd;
-    end
-  end
+  slop_vls #(
+      .C0_BASE (C0_BASE),
+      .C0_SIZE (C0_SIZE),
+      .C1_BASE (C1_BASE),
+      .C1_SIZE (C1_SIZE)
+  ) u_vls (
+      .clk_i       (clk_i),
+      .rst_ni      (rst_ni),
+      .cache_en_i  (cache_en_i),
+      .valid_i     (vls_is),
+      .kill_i      (trap_fire),
+      .ctrl_i      (exmem_ctrl_q),
+      .vm_i        (exmem_vm_q),
+      .vs2_i       (exmem_vs2_q),
+      .vd_i        (exmem_rd_q),
+      .nf_i        (exmem_vec_nf_q),
+      .base_i      (exmem_addr_q),
+      .stride_i    (exmem_vec_stride_q),
+      .sew_i       (csr_vtype[5:3]),
+      .lmul_i      (csr_vtype[2:0]),
+      .vl_i        (csr_vl),
+      .vstart_i    (csr_vstart),
+      .v0_i        (vec_v0),
+      .done_o      (vls_done),
+      .trim_o      (vls_ff_trim),
+      .fault_o     (vls_fault),
+      .elem_o      (vls_elem),
+      .vstart_o    (vls_vstart),
+      .re_a_o      (vls_re_a),
+      .raddr_a_o   (vls_ra_a),
+      .rdata_a_i   (vrf_rd_a),
+      .re_c_o      (vls_re_c),
+      .raddr_c_o   (vls_ra_c),
+      .rdata_c_i   (vrf_rd_c),
+      .we_o        (vls_vrf_we),
+      .waddr_o     (vls_vrf_wa),
+      .wbe_o       (vls_vrf_wbe),
+      .wdata_o     (vls_vrf_wd),
+      .acc_o       (vls_acc),
+      .addr_o      (vls_addr),
+      .wide_o      (vls_wide),
+      .mem_be_o    (vls_be),
+      .mem_wdata_o (vls_wdata),
+      .misalign_o  (vls_misalign),
+      .unpack_o    (vls_unpack),
+      .next_o      (vls_next),
+      .late_o      (vls_late),
+      .wait_i      (data_xlate && !mmu_d_ok && !mmu_d_fault),
+      .pa_ok_i     (mmu_d_ok),
+      .pa_i        (mmu_d_pa),
+      .allow_i     (pmp_allow_data),
+      .fault_i     (mem_trans_fault || mem_pmp_fault),
+      .mem_done_i  (mem_port_done),
+      .mem_rdata_i (drsp_rdata_i)
+  );
 
   // A translation miss parks the access in MEM (pipeline hold);
   // a translation fault or a PMP denial on the PA excepts it.
@@ -1977,18 +1714,16 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
   // be accessed (RD with elements left, RW), or an AMO's write phase
   // during its read phase. The set index lies inside the page offset,
   // so the virtual address is enough.
-  logic        pre_vls, pre_amo;
+  logic        pre_amo;
   logic [11:0] pre_ex_addr;
-  assign pre_vls = vls_is && (((vls_ph == VLS_RD) && vls_in_range) ||
-                              (vls_ph == VLS_RW));
   assign pre_amo = data_access && exmem_ctrl_q.amo && !amo_wr;
   assign pre_ex_addr = ex_rs1[11:0] + idex_imm_q[11:0];
-  assign dpre_valid_o = pre_vls || pre_amo ||
+  assign dpre_valid_o = vls_next || pre_amo ||
                         (idex_valid_q && !idex_exc_q &&
                          (idex_ctrl_q.mem_read || idex_ctrl_q.mem_write));
-  assign dpre_load_o = pre_vls ? exmem_ctrl_q.mem_read
+  assign dpre_load_o = vls_next ? exmem_ctrl_q.mem_read
                      : !pre_amo && idex_ctrl_q.mem_read && !idex_ctrl_q.sc;
-  assign dpre_addr_o = (pre_vls || pre_amo) ? mem_va[11:0] : pre_ex_addr;
+  assign dpre_addr_o = (vls_next || pre_amo) ? mem_va[11:0] : pre_ex_addr;
   assign fencei_block = mem_fencei;
   assign icache_inval_o = mem_fencei && mem_rsp;
 
@@ -2057,10 +1792,10 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
       pma_cacheable(mmu_if_pa, cache_en_i, C0_BASE, C0_SIZE, C1_BASE, C1_SIZE))
     else $error("core: uncached code in the target buffer");
   a_vl_max: assert property (@(posedge clk_i) disable iff (!chk_live_q)
-      (!vls_ff_trim || (vls_cur <= 64'd512)) && (csr_vset_vl <= 64'd512))
+      (!vls_ff_trim || (vls_elem <= 10'd512)) && (csr_vset_vl <= 64'd512))
     else $error("core: vl above VLMAX");
   a_vstart_max: assert property (@(posedge clk_i) disable iff (!chk_live_q)
-      vls_fault |-> !vls_i[9])
+      vls_fault |-> !vls_elem[9])
     else $error("core: vstart does not fit in 9 bits");
   a_vmul: assert property (@(posedge clk_i) disable iff (!chk_live_q)
       vmul_req |-> !mem_stall && !exmem_valid_q && !memwb_mulh_q)
@@ -2079,7 +1814,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
         f_hit(chk_uses_q, idex_rs1_addr_q, idex_rs2_addr_q, memwb_rd_q)))
     else $error("core: a result still in a pipelined unit was needed in EX");
   a_vls_pack: assert property (@(posedge clk_i) disable iff (!chk_live_q)
-      (mem_issue && vls_is && vls_pack_q) |->
+      (mem_issue && vls_is && u_vls.vls_pack_q) |->
       ((dreq_be_o != 8'd0) && dreq_be_o[mem_va[2:0]] &&
        pma_cacheable(dreq_addr_o, cache_en_i, C0_BASE, C0_SIZE, C1_BASE, C1_SIZE)))
     else $error("core: packed vector access outside cacheable memory or its lanes");
@@ -2175,44 +1910,26 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
       .sc_ok_o    (sc_success)
   );
 
-  // Size of the MEM access (0: 1 byte .. 3: 8 bytes): the vector
-  // element width or the scalar funct3; also the PMP check width.
-  logic [1:0] mem_size_code;
-  assign mem_size_code = vls_is ? vls_eew_code[1:0] : exmem_ctrl_q.funct3[1:0];
-  // PMP checks both words of an 8-byte access. Whole-register loads
-  // with EEW=64 move bytes but their elements are 8-byte accesses: the
-  // first byte of each element (base 8-byte aligned) is checked as the
-  // whole element, so a split element faults there (tval = element
-  // address, vstart = its index), as on Spike and Sail. A misaligned
-  // base keeps per-byte checks (a misaligned element may be split).
-  // FPGA_TIMING (#53): the element's byte offset comes from mmu_d_pa
-  // (mt_q, flops) instead of mem_va (the vls_addr adder), so the PMP
-  // check still starts from flops. The page offset is the same in the
-  // VA and the PA, and the PMP verdict is only used with mmu_d_ok, when
-  // mt_q is MEM's own translation (g_dreg's check).
-  logic pmp_wide_data, pmp_el_off0;
-  if (FPGA_TIMING) begin : g_pmp_wide
-    assign pmp_el_off0 = (mmu_d_pa[2:0] == 3'd0);
+  // PMP checks both words of an 8-byte access.
+  logic pmp_wide_data;
+  assign pmp_wide_data = vls_is ? vls_wide
+                                : (exmem_ctrl_q.funct3[1:0] == 2'b11);
 `ifndef SYNTHESIS
+  // slop_vls relies on it for vls_wide.
+  if (FPGA_TIMING) begin : g_pa_off
     always_ff @(posedge clk_i) begin
       if (chk_armed && data_access && mmu_d_ok && (mmu_d_pa[2:0] != mem_va[2:0]))
         $error("slop_core: registered PA byte offset differs from MEM's VA");
     end
-`endif
-  end else begin : g_pmp_wide_off
-    assign pmp_el_off0 = (mem_va[2:0] == 3'd0);
   end
-  // A packed access is checked as the 8-byte word it reads or writes.
-  assign pmp_wide_data = (mem_size_code == 2'b11) || (vls_acc && vls_pack_q) ||
-      (vls_is && vls_whole && (vls_idx_eew == 3'd3) &&
-       (exmem_addr_q[2:0] == 3'd0) && pmp_el_off0);
+`endif
 
   // Data-port request payload. be names the accessed lanes for
   // loads too (an uncached I/O load sees its exact width).
   always_comb begin
     logic [7:0]  be;
     logic [63:0] wdata;
-    unique case (mem_size_code)
+    unique case (exmem_ctrl_q.funct3[1:0])
       2'b00: begin
         be = 8'h01 << mem_va[2:0];
         wdata = {8{eff_store_data[7:0]}};
@@ -2233,7 +1950,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
     if (vls_is) begin
       // Store data read from the VRF in RD.
       be = vls_be;
-      wdata = vls_rotl(vrf_rd_c, vls_rot);
+      wdata = vls_wdata;
     end
     if (!mem_port_sel) begin
       // PTE read, or A/D writeback of the leaf PTE.
@@ -2406,10 +2123,9 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
       // the faulting element index.
       .vstart_we_i   (vec_commit ||
                       (vls_is && !trap_fire && (vls_done || vls_fault))),
-      .vstart_wdata_i(!vls_fault ? 9'd0 :
-                      vls_whole ? (vls_i[8:0] >> vls_idx_eew) : vls_i[8:0]),
+      .vstart_wdata_i(vls_vstart),
       .vl_we_i       (vls_ff_trim && !trap_fire),
-      .vl_wdata_i    (vls_cur[9:0]),
+      .vl_wdata_i    (vls_elem),
       .vxrm_o        (csr_vxrm),
       .vxsat_set_i   (vec_sat && vec_commit),
       .wdata_i       (csr_wdata),
@@ -2484,12 +2200,11 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
     logic [63:0] agu;
     assign agu = ex_rs1 + idex_imm_q;
     assign dl_mem = (data_xlate && !mmu_d_ok && !mmu_d_fault) ||
-                    (vls_is && (((vls_ph == VLS_RD) && vls_in_range) ||
-                                (vls_ph == VLS_RW)));
+                    vls_next;
     assign dl_va = dl_mem ? mem_va : agu;
     assign dl_write = dl_mem ? exmem_ctrl_q.mem_write : idex_ctrl_q.mem_write;
     assign dl_ld = dl_mem || (!trap_take && !freeze && !mem_stall);
-    assign dl_vld = !(dl_mem && vls_is && vls_indexed && (vls_ph != VLS_ACC));
+    assign dl_vld = !(dl_mem && vls_is && vls_late);
 `ifndef SYNTHESIS
     always_ff @(posedge clk_i) begin
       if (chk_armed && idex_valid_q &&

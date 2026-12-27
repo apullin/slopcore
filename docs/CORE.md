@@ -357,7 +357,7 @@ Pipeline behaviour:
 - The vector load/store sequencer in MEM issues one D$
   request per element group (see "Packing" below) or per active
   element (or segment field) and completes it only on its response
-  (`vls_elem_done` waits for `mem_port_done`); MEM is frozen while
+  (`slop_vls` waits for `mem_port_done`); MEM is frozen while
   it waits. Vector accesses to I/O addresses go out as single
   uncached beats per element, like scalar ones.
 - Front-end holds: IF consumes its word only when ID can
