@@ -175,10 +175,10 @@ module fv_dcache import slop_cache_pkg::*; #(
   assign {tag, set, beat} = {48'd0, watch_word};
   for (genvar w = 0; w < 2; w++) begin : g_way
     assign valid[w] = dut.valid_q[w];
-    assign dirty[w] = dut.dirty_q[w] & dut.valid_q[w];
     assign tag_read[w] = dut.tag_rdata[w];
     assign cell_read[w] = dut.data_rdata[w][LANE*8+:8];
     for (genvar i = 0; i < 2; i++) begin : g_set
+      assign dirty[w][i] = dut.dirty_q[i][w] && dut.valid_q[w][i];
       assign tags[w][i] = dut.g_way[w].u_tag.g_behav.mem_q[i];
     end
     for (genvar i = 0; i < 4; i++) begin : g_beat
@@ -192,7 +192,7 @@ module fv_dcache import slop_cache_pkg::*; #(
   logic [1:0][7:0] cell_now;               // with the store buffer
   assign cleans = op_q == DOP_CLEAN;
   assign victim = dut.victim_q;
-  assign line_set = cleans ? dut.sc_set_q : addr_q[4];
+  assign line_set = cleans ? dut.da_q[1] : addr_q[4];
   assign in_wb = state == S_WB_RD;
   assign in_unc = state inside {S_UNC_REQ, S_UNC_RSP, S_UNC_DONE};
   assign in_fill = state inside {S_FILL_REQ, S_FILL};
@@ -200,16 +200,19 @@ module fv_dcache import slop_cache_pkg::*; #(
     for (int w = 0; w < 2; w++) begin
       holds[w] = valid[w][set] && (tags[w][set] == tag);
       holds_req[w] = valid[w][addr_q[4]] && (tags[w][addr_q[4]] == {48'd0, addr_q[7:5]});
-      cell_now[w] = (dut.sb_valid_q && (dut.sb_way_q == 1'(w)) && (dut.sb_da_q == {set, beat}) &&
+      cell_now[w] = (dut.sb_valid_q && dut.sb_way_q[w] && (dut.sb_da_q == {set, beat}) &&
                      dut.sb_be_q[LANE]) ? dut.sb_data_q[LANE*8+:8] : cells[w][{set, beat}];
     end
 
   // The byte after its line had to make room: leaving, while the new line comes
-  // in, then buffered, until its beat is sent.
+  // in, then buffered, until its beat is sent. going: S_WB_RD reads its line,
+  // which does not count as dirty any more.
   logic       leaving, buffered;
+  logic [1:0] going;
   logic [7:0] on_its_way;
   assign leaving = in_fill && dut.vdirty_q && ({dut.vtag_q, addr_q[4]} == {tag, set});
   assign buffered = sending && (dut.buf_line_q == {tag, set}) && (cnt <= 2'(beat));
+  for (genvar w = 0; w < 2; w++) assign going[w] = in_wb && (victim == 1'(w)) && (line_set == set);
   always_comb begin
     on_its_way = dut.linebuf_q[beat][LANE*8+:8];
     if (SRAM_SWAP) begin
@@ -232,13 +235,14 @@ module fv_dcache import slop_cache_pkg::*; #(
     for (int w = 0; w < 2; w++) begin
       for (int i = 0; i < 2; i++) begin
         if (valid[w][i]) lines &= cache_en && (tags[w][i][50:2] == 49'd1);
-        if (cleans && ({1'(i), 1'(w)} < {dut.sc_set_q, dut.sc_way_q})) cleaned &= !dirty[w][i];
+        if (cleans && (1'(i) < dut.da_q[1])) cleaned &= !dirty[w][i];
       end
-      if (holds[w]) value &= (cell_now[w] == seen) && (dirty[w][set] || buffered || (mem_q == seen));
+      if (holds[w]) value &= (cell_now[w] == seen) && (dirty[w][set] || going[w] || leaving || buffered ||
+                                                   (mem_q == seen));
       reads &= tag_read[w] == tags[w][addr_q[4]];
       if (op_q == DOP_LOAD) reads &= cell_read[w] == cells[w][addr_q[4:3]];
-      if (dut.e_tag_q) ahead &= tag_read[w] == tags[w][dut.e_da_q[1]];
-      if (dut.e_data_q) ahead &= cell_read[w] == cells[w][dut.e_da_q];
+      if (dut.e_tag_q) ahead &= tag_read[w] == tags[w][dut.da_q[1]];
+      if (dut.e_data_q) ahead &= cell_read[w] == cells[w][dut.da_q];
     end
     // A line that S_WB_RD reads into the buffer.
     for (int b = 0; b < int'(BEATS); b++)
@@ -274,7 +278,12 @@ module fv_dcache import slop_cache_pkg::*; #(
       a_device_behind: assert ((holds != '0) || (mem_q == seen));
     h_ahead: assert (ahead);
     if (dut.sb_valid_q)
-      h_buffer: assert (dirty[dut.sb_way_q][dut.sb_da_q[1]] &&
+      h_buffer: assert ((dut.sb_way_q inside {2'b01, 2'b10}) &&
+                        valid[dut.sb_way_q[1]][dut.sb_da_q[1]] &&
+                        (dut.sb_tag_q == tags[dut.sb_way_q[1]][dut.sb_da_q[1]]) &&
+                        (dirty[dut.sb_way_q[1]][dut.sb_da_q[1]] ||
+                         ((state inside {S_FILL_REQ, S_WB_RD}) && dut.vdirty_q &&
+                          (victim == dut.sb_way_q[1]) && (addr_q[4] == dut.sb_da_q[1]))) &&
                         !((state == S_LOOKUP) && (op_q == DOP_STORE)) &&
                         !(state inside {S_FILL, S_REPLAY}));
     if (busy_q) begin
@@ -282,20 +291,18 @@ module fv_dcache import slop_cache_pkg::*; #(
                         (dev_q == (state == S_UNC_REQ)) &&
                         (in_unc || in_wb || (cleans == (state inside {S_CLEAN, S_CLEAN_TAG}))));
       if (cleans) h_cleaned: assert (cleaned);
-      if (cleans && (in_wb || (state == S_CLEAN_TAG)))
-        h_clean_way: assert ((victim == dut.sc_way_q) && dirty[victim][line_set]);
+      if (cleans && (state != S_CLEAN)) h_clean_now: assert (!dut.sb_valid_q);
       if (state == S_CLEAN_TAG)
-        h_clean_tag: assert (tag_read[victim] == tags[victim][line_set]);
-      if (state == S_LOOKUP) h_reads: assert (reads);
+        h_clean_tag: assert (dirty[victim][line_set] && (tag_read[victim] == tags[victim][line_set]));
+      if (state == S_LOOKUP) h_reads: assert (reads && (dut.da_q == addr_q[4:3]));
       if (!cleans && (in_wb || in_fill)) h_missed: assert (holds_req == '0);
       if (in_fill && dut.vdirty_q)
         h_victim: assert (cache_en && (dut.vtag_q[50:2] == 49'd1));
       if ((state == S_FILL_REQ) && valid[victim][addr_q[4]])
-        h_leaves: assert ((dut.vdirty_q == dirty[victim][addr_q[4]]) &&
-                          (dut.vtag_q == tags[victim][addr_q[4]]));
+        h_leaves: assert (!dirty[victim][addr_q[4]] && (dut.vtag_q == tags[victim][addr_q[4]]));
     end
     if (in_wb)
-      h_going: assert (dirty[victim][line_set] && (dut.vtag_q == tags[victim][line_set]) &&
+      h_going: assert (valid[victim][line_set] && !dirty[victim][line_set] && (dut.vtag_q == tags[victim][line_set]) &&
                        copied && (cleans || (dut.vdirty_q && !SRAM_SWAP)));
     if (state == S_FILL) begin
       h_empty: assert (!valid[victim][addr_q[4]]);
