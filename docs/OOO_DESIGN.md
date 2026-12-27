@@ -361,7 +361,7 @@ LUTs as Yosys counts them for the F2's FPGA. "Study" circuits only measure size.
 | Store queue, with its search | 633 + 184 | 484 | 6 |
 | Reorder buffer | 1,401 + 96 | 211 | 6 |
 | Decode, with two decoders like today's (about 1,200) and three groups that wait | 2,641 | 1,716 | 7 |
-| Rename for x and f, and all places. Registers: 672 of them are the two `uop_t` | 859 + 280 | 800 | 6 |
+| Rename for x and f, and all places. Registers: 672 of them are the two `uop_t` | 811 + 280 | 800 | 6 |
 | Today's multiplier, divider, crypto unit with the slow queue. The queue alone, about 1,250 (e), belongs to the next line | 6,677 | 1,860 | 10 |
 | Slow and head queue, commit, head, rest of load pipe and front end (e) | about 2,900 | | |
 | Parts of today's pipeline that go away (e) | about -5,500 | | |

@@ -89,8 +89,9 @@ endmodule
 //   com_*    the instructions that commit and write a register, in order
 //   fill_*   after the reset the tables get their first contents
 module slop_ooo_map import slop_ooo_pkg::*; #(
-    parameter int unsigned LANES = NUM_LANES,  // 1 or 2
-    parameter int unsigned READS = 2 * NUM_LANES
+    parameter int unsigned LANES  = NUM_LANES, // 1 or 2
+    parameter int unsigned READS  = 2 * NUM_LANES,
+    parameter int unsigned PLACES = WINDOW     // in the ring: as many as in the window
 ) (
     input  wire                          clk_i,
     input  wire                          rst_ni,
@@ -111,9 +112,10 @@ module slop_ooo_map import slop_ooo_pkg::*; #(
   // Neighbours in the ring are in different RAMs, so a group finds all its
   // registers at once.
   localparam int unsigned RAMS  = LANES;
-  localparam int unsigned ROWS  = WINDOW / RAMS;
+  localparam int unsigned ROWS  = PLACES / RAMS;
   localparam int unsigned ROW_W = $clog2(ROWS);
-  typedef logic [ROB_W-1:0] at_t;              // a place in the ring: as many as in the window
+  localparam int unsigned AT_W  = $clog2(PLACES);
+  typedef logic [AT_W-1:0]  at_t;              // a place in the ring
   typedef logic [ROW_W-1:0] row_t;
   typedef struct packed {
     bank_t bank;
@@ -124,7 +126,7 @@ module slop_ooo_map import slop_ooo_pkg::*; #(
   function automatic at_t plus(input at_t p, input logic n);
     logic carry;
     carry = n;
-    for (int i = 0; i < int'(ROB_W); i++) begin
+    for (int i = 0; i < int'(AT_W); i++) begin
       plus[i] = p[i] ^ carry;
       carry &= p[i];
     end
@@ -244,16 +246,16 @@ module slop_ooo_map import slop_ooo_pkg::*; #(
 `ifndef SYNTHESIS
   // The promises of docs/VERIFICATION.md, against a list of the names that the
   // instructions in the window write.
-  logic [WINDOW-1:0][4:0] chk_name;            // by place in the ring
-  logic [ROB_W:0]         chk_count;           // how many are given out
-  tag_t [WINDOW-1:0]      chk_spare;
-  for (genvar i = 0; i < WINDOW; i++) begin : g_chk
+  logic [PLACES-1:0][4:0] chk_name;            // by place in the ring
+  logic [AT_W:0]          chk_count;           // how many are given out
+  tag_t [PLACES-1:0]      chk_spare;
+  for (genvar i = 0; i < PLACES; i++) begin : g_chk
     assign chk_spare[i] = g_ring[i%RAMS].spare_q[i/RAMS];
   end
   always @(posedge clk_i or negedge rst_ni) begin : chk
     logic [NUM_REGS-1:0] seen;
     tag_t [31:0]         want;
-    logic [ROB_W:0]      count;
+    logic [AT_W:0]       count;
     if (!rst_ni) chk_count <= '0;
     else if (!fill_i) begin
       seen = '0;
@@ -261,13 +263,14 @@ module slop_ooo_map import slop_ooo_pkg::*; #(
         want[n] = tag_t'(u_cmap.chk_all[n]);
         seen[want[n]] = 1'b1;
       end
-      for (int i = 0; i < int'(WINDOW); i++) begin
+      for (int i = 0; i < int'(PLACES); i++) begin
         at_t at;
         at = take_q + at_t'(i);
         seen[chk_spare[at]] = 1'b1;
         if (i < int'(chk_count)) want[chk_name[at]] = chk_spare[at];
       end
-      if (!(&seen)) $error("slop_ooo_map: a register is in two places, or in none");
+      if ($countones(seen) != 32 + int'(PLACES))
+        $error("slop_ooo_map: a register is in two places, or in none");
       for (int n = 0; n < 32; n++)
         if (tag_t'(spec_q[n] ? u_smap.chk_all[n] : u_cmap.chk_all[n]) != want[n])
           $error("slop_ooo_map: a name does not stand for the register of its last writer");
@@ -281,7 +284,7 @@ module slop_ooo_map import slop_ooo_pkg::*; #(
         if (go_i[l] && wants_i[l]) begin
           chk_name[give[l]] <= name_i[l];
           count++;
-          if (int'(chk_count) + l >= int'(WINDOW)) $error("slop_ooo_map: no register is free");
+          if (int'(chk_count) + l >= int'(PLACES)) $error("slop_ooo_map: no register is free");
         end
       end
       chk_count <= flush_i ? '0 : count;
@@ -290,7 +293,9 @@ module slop_ooo_map import slop_ooo_pkg::*; #(
 `endif
 endmodule
 
-module slop_ooo_rename import slop_ooo_pkg::*; (
+module slop_ooo_rename import slop_ooo_pkg::*; #(
+    parameter int unsigned PLACES = WINDOW             // a power of two. Fewer in proofs
+) (
     input  wire                          clk_i,
     input  wire                          rst_ni,
     input  wire dec_t    [NUM_LANES-1:0] dec_i,
@@ -328,6 +333,10 @@ module slop_ooo_rename import slop_ooo_pkg::*; (
       plus1[i] = p[i] ^ carry;
       carry &= p[i];
     end
+  endfunction
+  // The next place in the window. Behind the last one the lap bit changes.
+  function automatic rob_t after(input rob_t p);
+    after = (p[ROB_W-1:0] == ROB_W'(PLACES - 1)) ? {!p[ROB_W], ROB_W'(0)} : plus1(p);
   endfunction
   function automatic free_t minus1(input free_t n);
     return ~free_t'(plus1(~rob_t'(n)));
@@ -409,7 +418,7 @@ module slop_ooo_rename import slop_ooo_pkg::*; (
       com_x[l] = commit_i[l].valid && commit_i[l].writes && !commit_i[l].fpd;
       com_name[l] = commit_i[l].rd;
       if (commit_i[l].valid) begin
-        rob_take = plus1(rob_take);
+        rob_take = after(rob_take);
         if (commit_i[l].is_store) store_take = store_t'(plus1(rob_t'(store_take)));
         if (commit_i[l].writes && commit_i[l].fpd) begin
           com_f = 1'b1;
@@ -434,7 +443,7 @@ module slop_ooo_rename import slop_ooo_pkg::*; (
     store = {(LANES+1){store_give_q}};
     for (int l = 0; l < LANES; l++) begin
       rob_full |= rob[l] == {!rob_take_q[ROB_W], rob_take_q[ROB_W-1:0]};
-      rob[l+1] = plus1(rob[l]);
+      rob[l+1] = after(rob[l]);
       store[l+1] = store[l];
       if (d[l].unit == U_STORE) begin
         store_full |= store[l] == {!left_i.store[STORE_W], left_i.store[STORE_W-1:0]};
@@ -482,14 +491,14 @@ module slop_ooo_rename import slop_ooo_pkg::*; (
       names_x[l] = names[l][1:0];
     end
   end
-  slop_ooo_map #(.LANES(NUM_LANES), .READS(2 * NUM_LANES)) u_x (
+  slop_ooo_map #(.LANES(NUM_LANES), .READS(2 * NUM_LANES), .PLACES(PLACES)) u_x (
       .clk_i, .rst_ni, .fill_i(!fill_q[5]), .fill_no_i(fill_q[4:0]), .wants_i(wants_x),
       .go_i(go), .name_i(name), .bank_i(bank), .new_o(new_x), .read_i(names_x), .from_o(from_x),
       .from_bank_o(bank_x), .com_i(com_x), .com_name_i(com_name), .flush_i(flush_i.valid));
   // Only the load pipe writes f registers. So nobody asks who, and the memory
   // for it goes away.
   /* verilator lint_off PINCONNECTEMPTY */
-  slop_ooo_map #(.LANES(1), .READS(3 * NUM_LANES)) u_f (
+  slop_ooo_map #(.LANES(1), .READS(3 * NUM_LANES), .PLACES(PLACES)) u_f (
       .clk_i, .rst_ni, .fill_i(!fill_q[5]), .fill_no_i(fill_q[4:0]), .wants_i(wants_f != '0),
       .go_i((wants_f & go) != '0), .name_i(name_f), .bank_i(BANK_W'(BANK_L)), .new_o(new_f),
       .read_i(names), .from_o(from_f), .from_bank_o(), .com_i(com_f), .com_name_i(com_name_f),
@@ -590,21 +599,21 @@ module slop_ooo_rename import slop_ooo_pkg::*; (
   logic [WINDOW-1:0]  chk_taken;
   free_t [QUEUES-1:0] chk_in;                          // instructions in each queue
   initial
-    if ((WINDOW != 1 << ROB_W) || (NUM_STORES != 1 << STORE_W) || (NUM_LANES > 2))
+    if ((PLACES != 1 << $clog2(PLACES)) || (NUM_STORES != 1 << STORE_W) || (NUM_LANES > 2))
       $error("slop_ooo_rename: not made for these sizes");
   always @(posedge clk_i or negedge rst_ni) begin : chk
-    logic [ROB_W-1:0] at;
-    free_t            in;
+    rob_t  at;
+    free_t in;
     if (!rst_ni) begin
       chk_taken <= '0;
       chk_in <= '0;
     end else begin
-      at = rob_take_q[ROB_W-1:0];
+      at = rob_take_q;
       for (int l = 0; l < LANES; l++) begin
         if (commit_i[l].valid) begin
-          if (!chk_taken[at]) $error("slop_ooo_rename: a commit, but the window is empty");
-          chk_taken[at] <= 1'b0;
-          at++;
+          if (!chk_taken[at[ROB_W-1:0]]) $error("slop_ooo_rename: a commit, but the window is empty");
+          chk_taken[at[ROB_W-1:0]] <= 1'b0;
+          at = after(at);
         end
         if (go[l]) begin
           if (chk_taken[rob[l][ROB_W-1:0]])

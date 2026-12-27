@@ -33,7 +33,7 @@ LUT levels / LUTs, from `make -C sim ooo-levels`:
 | the same, with the early wakeup | 2 queues of 6 | 6 / 2,789 | | | |
 | before #190: one queue | 12 / 16 / 16 entries, pairs 8 each | 7 / 3,802 | 8 / 9,279 | 8 / 12,193 | 7 / 7,922 |
 | the same, smaller | 8 / 12 / 12 entries, pairs 6 each | 7 / 2,468 | 7 / 6,874 | 8 / 9,139 | 7 / 6,537 |
-| Rename, for x and f, and all places (#189) | 64 + 64 registers | 6 / 1,139 | | | |
+| Rename, for x and f, and all places (#189) | 64 + 64 registers | 6 / 1,091 | | | |
 | before #189: x only | 64 / 80 / 96 registers, 8 / 12 / 12 snapshots | 7 / 2,196 | 7 / 4,357 | 7 / 4,858 | |
 | Load against stores | 8 stores, 1 load per cycle | 6 / 817 | | | |
 | before #191 | 8 / 12 / 16 stores, 1 / 2 / 2 loads per cycle | 7 / 1,334 | 7 / 5,731 | 8 / 8,201 | |
