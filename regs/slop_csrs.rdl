@@ -115,6 +115,7 @@ addrmap slop_csrs {
     field { sw = r; hw = w; desc = "Timer interrupt"; } STIP[5:5] = 0;
     field { sw = r; hw = w; desc = "External interrupt"; } SEIP[9:9] = 0;
   };
+  field fiom_f { desc = "A fence of I/O orders memory too. Storage only: loads and stores already happen in order"; };
   field perm_f { encode = perm_e; illegal = "zero"; };
   field pmp_a_f { encode = pmp_a_e; };
   field pmp_l_f { locks = true; };
@@ -154,11 +155,11 @@ addrmap slop_csrs {
   } fcsr @ 0x003*8;
 
   // ---- vector ----
-  word_t vstart @ 0x008*8;
-  vstart->name = "First element to execute";
-  vstart->desc = "Cleared by every vector instruction that completes.";
-  vstart->spec = "V: Vector Start Index CSR vstart";
-  vstart->needs = "VS";
+  reg {
+    name = "First element to execute"; spec = "V: Vector Start Index CSR vstart"; needs = "VS";
+    desc = "Cleared by every vector instruction that completes.";
+    field { hw = rw; desc = "Element number"; } INDEX[8:0] = 0;
+  } vstart @ 0x008*8;
   reg {
     name = "Fixed-point saturation flag"; spec = "V: Vector Fixed-Point Saturation Flag vxsat";
     needs = "VS"; view_of = "vcsr";
@@ -244,9 +245,10 @@ addrmap slop_csrs {
   stvec->name = "Supervisor trap vector"; stvec->spec = "Supervisor: Supervisor Trap Vector Base Address (stvec) Register";
   counteren_t scounteren @ 0x106*8;
   scounteren->name = "Counters U-mode may read"; scounteren->spec = "Supervisor: Counter-Enable (scounteren) Register";
-  word_t senvcfg @ 0x10A*8;
-  senvcfg->name = "Supervisor environment configuration"; senvcfg->spec = "Supervisor: Supervisor Environment Configuration (senvcfg) Register";
-  senvcfg->desc = "Storage only: nothing in the core depends on it.";
+  reg {
+    name = "Supervisor environment configuration"; spec = "Supervisor: Supervisor Environment Configuration (senvcfg) Register";
+    fiom_f FIOM[0:0] = 0;
+  } senvcfg @ 0x10A*8;
   word_t sscratch @ 0x140*8;
   sscratch->name = "Supervisor scratch"; sscratch->spec = "Supervisor: Supervisor Scratch (sscratch) Register";
   epc_t sepc @ 0x141*8;
@@ -325,9 +327,11 @@ addrmap slop_csrs {
   mtvec->name = "Machine trap vector"; mtvec->spec = "Machine: Machine Trap-Vector Base-Address (mtvec) Register";
   counteren_t mcounteren @ 0x306*8;
   mcounteren->name = "Counters S-mode may read"; mcounteren->spec = "Machine: Machine Counter-Enable (mcounteren) Register";
-  word_t menvcfg @ 0x30A*8;
-  menvcfg->name = "Machine environment configuration"; menvcfg->spec = "Machine: Machine Environment Configuration (menvcfg) Register";
-  menvcfg->desc = "Storage only: nothing in the core depends on it, and a 1 that reads back does not mean the feature exists.";
+  reg {
+    name = "Machine environment configuration"; spec = "Machine: Machine Environment Configuration (menvcfg) Register";
+    fiom_f FIOM[0:0] = 0;
+    field { desc = "Hardware sets the A and D bits of page tables. Storage only: the core always sets them"; } ADUE[61:61] = 0;
+  } menvcfg @ 0x30A*8;
   reg {
     name = "Stop counters"; spec = "Machine: Machine Counter-Inhibit (mcountinhibit) Register";
     field { desc = "Stop mcycle"; } CY[0:0] = 0;

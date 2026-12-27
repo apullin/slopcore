@@ -124,10 +124,10 @@ int main(int argc, char** argv) {
   CHECK(rd(0x340) == 0xdeadbeefcafef00dULL);
   wr(0x140, 0x1122334455667788ULL);
   CHECK(rd(0x140) == 0x1122334455667788ULL);
-  wr(0x30A, 0x5a5a5a5a5a5a5a5aULL);
-  CHECK(rd(0x30A) == 0x5a5a5a5a5a5a5a5aULL);
-  wr(0x10A, 0xa5a5a5a5a5a5a5a5ULL);
-  CHECK(rd(0x10A) == 0xa5a5a5a5a5a5a5a5ULL);
+  wr(0x30A, ~0ull);
+  CHECK(rd(0x30A) == ((1ull << 61) | 1));  // menvcfg: ADUE and FIOM
+  wr(0x10A, ~0ull);
+  CHECK(rd(0x10A) == 1);                   // senvcfg: FIOM
   wr(0x306, 0xffffffffULL);
   CHECK(rd(0x306) == 0x7FFULL);  // CY|TM|IR and counters 3 to 10 exist
   wr(0x106, 0x7ULL);
@@ -643,6 +643,8 @@ int main(int argc, char** argv) {
   wr(0x003, (2ull << 5) | 0x15ull);            // fcsr: RDN + NV|UF|NX
   CHECK(rd(0x001) == 0x15 && d->frm_o == 2);
   wr(0x001, 0);
+  CHECK(d->fs_o == 3);                         // a write makes FS Dirty
+  wr(0x300, 1ull << 13);
   d->fflags_i = 0x0A;                          // DZ|UF from the FPU
   d->fflags_we_i = 1;
   tick();
@@ -692,6 +694,22 @@ int main(int argc, char** argv) {
       }
       d->sys_op_i = 0;
       leave();
+    }
+  }
+  // MRET and SRET: MPRV is cleared on the way to a lower mode only.
+  for (int op : {1, 2}) {
+    for (int to : {0, 1, 3}) {
+      if (op == 2 && to == 3) continue;
+      wr(0x300, (1ull << 17) | (static_cast<uint64_t>(to) << (op == 1 ? 11 : 8)));
+      d->sys_op_i = static_cast<uint8_t>(op);
+      d->ret_en_i = 1;
+      tick();
+      d->ret_en_i = 0;
+      d->sys_op_i = 0;
+      d->eval();
+      CHECK(d->priv_o == to);
+      CHECK(((d->mstatus_o >> 17) & 1) == (to == 3));
+      if (to != 3) leave();
     }
   }
   // Interrupt choice and destination against a model written from the
@@ -789,6 +807,16 @@ int main(int argc, char** argv) {
   d->vset_vlmax_i = 0;
   d->eval();
   CHECK(d->vl_o == 32 && rd(0xC20) == 32);
+  // vstart: 9 bits for the 512 elements of the longest vector.
+  wr(0x008, ~0ull);
+  CHECK(rd(0x008) == 511 && d->vstart_o == 511);
+  wr(0x008, 512);
+  CHECK(rd(0x008) == 0);
+  d->vstart_wdata_i = 511;                           // from a fault
+  d->vstart_we_i = 1;
+  tick();
+  d->vstart_we_i = 0;
+  CHECK(rd(0x008) == 511);
 
   // PMP verdicts of all three ports against a model written from the
   // specification: random entries whose bounds lie at and around word,
