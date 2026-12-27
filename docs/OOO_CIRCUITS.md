@@ -16,6 +16,7 @@ then the logic levels below are the only hint.
 - [Rename](#rename)
 - [Load against stores](#load-against-stores)
 - [Register read and ALUs](#register-read-and-alus)
+- [Reorder buffer](#reorder-buffer)
 - [Run it](#run-it)
 - [What is left out](#what-is-left-out)
 
@@ -30,6 +31,7 @@ LUT levels / LUTs, from `make -C sim ooo-levels`:
 | Rename | 64 / 80 / 96 registers, 8 / 12 / 12 snapshots | 7 / 2,196 | 7 / 4,357 | 7 / 4,858 | |
 | Load against stores | 8 / 12 / 16 stores, 1 / 2 / 2 loads per cycle | 7 / 1,334 | 7 / 5,731 | 8 / 8,201 | |
 | Register read and ALUs | 64 / 80 / 96 registers | 8 / 7,090 | 8 / 17,672 | **9** / 26,203 | 8 / 24,847 |
+| Reorder buffer | 32 places | 6 / 1,446 | | | |
 
 LUTs used as RAM are included. The queue of 16 for three lanes is mapped with
 a simpler script, because the usual one fails on it. That script gave one
@@ -138,6 +140,33 @@ same loss as above.
   56 copies for 2 / 3 / 4 lanes.
 - Without shift-and-add, minimum and maximum the two-lane loop has 7 levels.
 
+## Reorder buffer
+
+[`slop_ooo_rob.sv`](../rtl/ooo/slop_ooo_rob.sv) (#188) has a place for every
+instruction between rename and commit. It stores no results, only what has
+become of each instruction: is it done, can it still fail, has it failed? In
+every cycle it does three things. [Commit](OOO_DESIGN.md#commit) has the
+rules.
+
+- The oldest instructions retire, up to two, if they are done and cannot fail
+  any more.
+- If the oldest one has failed, everything behind it is thrown away one cycle
+  later.
+- Everybody is told which place is the oldest one that can still fail. Loads
+  that need a page and instructions at the head wait for that.
+
+What keeps it small:
+
+- PC, `rd` and the class of an instruction are written once and read once. So
+  they are in LUT RAM, with one bank for even and one for odd places.
+- Of a free place all bits are 0. So nobody compares with the end of the
+  window.
+- That a retired instruction was done is cleared one cycle later, from
+  registers. Nobody looks at it in between.
+
+With 48 places it has 6 levels and 2,089 LUTs, with 64 places 8 levels and
+2,611 (`WINDOW` in `slop_ooo_pkg.sv`).
+
 ## Run it
 
 ```sh
@@ -150,8 +179,8 @@ Each testbench compares the circuit in every cycle with a simple reference,
 on random input and on the corners: full and empty queues, wrong guesses
 inside wrong guesses, traps, and results that are used in the first possible
 cycle. It counts flushes, traps, forwarded loads and cycles without room, and
-fails if one of them never happened. For the queue and rename there are also
-[proofs](VERIFICATION.md#formal-proofs).
+fails if one of them never happened. For the queue, rename and the
+reorder buffer there are also [proofs](VERIFICATION.md#formal-proofs).
 
 On a machine with Vivado (costs money on AWS, ask first):
 

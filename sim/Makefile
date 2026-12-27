@@ -459,6 +459,18 @@ ooo-levels: $(addprefix ooo-levels_,$(OOO_SIZES))
 .PHONY: ooo ooo-small ooo-lint ooo-list ooo-levels
 all: ooo
 
+# Reorder buffer (#188). Its size is WINDOW in slop_ooo_pkg.sv; with 24 places
+# the ring is not a power of two, as it would be with 48.
+OOO_FILES_rob := slop_ooo_pkg.sv slop_ooo_rob.sv slop_ooo_rob_top.sv
+OOO_rob_24 := PLACES=24
+OOO_rob_32 := PLACES=32
+$(foreach s,rob_24 rob_32,$(eval $(call OOO_RULE,$(s),rob)))
+.PHONY: ooo_rob_24 ooo_rob_32
+ooo: ooo_rob_24 ooo_rob_32
+ooo-lint: ooo-lint_rob_24 ooo-lint_rob_32
+ooo-list: ooo-list_rob_32
+ooo-levels: ooo-levels_rob_32
+
 ## ---- RVC decompressor unit test --------------------------------------------
 $(BUILD)/rvc_tb: $(ROOT)/tb/cpp/rvc_tb.cpp $(RTL)/slop_rvc.sv | $(BUILD) $(OBJ)
 	$(VERILATOR) $(VFLAGS) $(OBJ)/rvc --top-module slop_rvc \

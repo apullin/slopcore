@@ -7,8 +7,8 @@ effect in program order, so no program, trap or debugger can tell the difference
 
 This page says how it is built and in which steps, so that several people can work at
 once. The structs between its parts are in
-[`slop_ooo_pkg.sv`](../rtl/ooo/slop_ooo_pkg.sv). So far only four circuits exist
-([OOO_CIRCUITS.md](OOO_CIRCUITS.md)). No code of another core was used; published ideas
+[`slop_ooo_pkg.sv`](../rtl/ooo/slop_ooo_pkg.sv). So far only some blocks exist,
+each alone ([OOO_CIRCUITS.md](OOO_CIRCUITS.md)). No code of another core was used; published ideas
 are named. (m): measured with the core model or Yosys, (e): an
 [estimate](#how-the-numbers-were-made).
 
@@ -130,7 +130,8 @@ data cache. There are registers between all stages.
 
 Every simulation checks them. P: proven for any number of cycles on a small prototype
 (4 to 8 places). The real blocks need
-[proofs of their own](VERIFICATION.md#what-the-out-of-order-core-must-promise).
+[proofs of their own](VERIFICATION.md#what-the-out-of-order-core-must-promise); that
+page says which have one.
 
 | | Rule | Owner |
 |---|---|---|
@@ -326,8 +327,8 @@ holds the wires between them and today's modules.
 | `slop_ooo_mem.sv`: memory queue, small TLB, load pipe | `uop_t` x2, `wait_t`, `places_t`, `pause_t`, address, `page_t`, `found_t`, `cache_tell_t`, `book_t` and results of slow units and head | `mem_go_t`, `data_go_t`, `search_t`, `leave_t`, `page_ask_t`, `cache_ask_t`, `cache_page_t`, `wake_t`, `write_t`, `report_t`, `mem_left_t` |
 | `slop_ooo_sq.sv`: store queue | `search_t`, `leave_t`, `data_go_t` and the data, `commit_t` | `found_t`, `report_t`, `store_put_t`, `mem_left_t` |
 | `slop_ooo_dport.sv`: adapter to today's D$; from step 9 `slop_ooo_dcache.sv` | `cache_ask_t`, `cache_page_t`, `store_put_t`; today's data port for head and walker | `cache_tell_t`; today's answers |
-| `slop_ooo_rob.sv`: reorder buffer | `uop_t` x2, `report_t` x5, `head_runs_t`, next PC from the head | `commit_t` x2, `flush_t`, `progress_t` |
-| `slop_ooo_head.sv` | `uop_t` x2 with `ctrl_t`, `wait_t`, `places_t`, `wake_t`, operands, `mem_left_t` | `head_go_t`, `pause_t`, `head_runs_t`, `book_t` and results, `report_t`, next PC; requests to CSRs, FPU, vector unit, MMU and D$ |
+| `slop_ooo_rob.sv`: reorder buffer | `uop_t` x2, `report_t` x5, `head_runs_t`, `head_next_t` | `commit_t` x2, `flush_t`, `progress_t` |
+| `slop_ooo_head.sv` | `uop_t` x2 with `ctrl_t`, `wait_t`, `places_t`, `wake_t`, operands, `mem_left_t` | `head_go_t`, `pause_t`, `head_runs_t`, `book_t` and results, `report_t`, `head_next_t`; requests to CSRs, FPU, vector unit, MMU and D$ |
 
 | Today's module | In the new core |
 |---|---|
@@ -353,7 +354,7 @@ LUTs as Yosys counts them for the F2's FPGA. "Study" circuits only measure size.
 | Two ALUs, branches, bypass, registers (study) | 4,762 + 1,440 | 755 | 8 |
 | ALU queues with the early wakeup (study) | 1,477 | 1,058 | 5 |
 | Load pipe, small TLB, store search (study) | 1,020 + 120 | 963 | 7 |
-| Reorder buffer (study) | 1,679 + 192 | 263 | 7 |
+| Reorder buffer | 1,350 + 96 | 211 | 6 |
 | Rename for x and f (study) | 834 + 280 | 164 | 6 |
 | Memory queue, order of the store data (study) | 830 + 304 | 377 | 7 |
 | Slow and head queue, commit, head, rest of load pipe and front end (e) | about 2,900 | | |
@@ -367,7 +368,8 @@ RAM not counted. Vector unit, FPU, CSRs and MMU stay and are 34,000 of them (m).
 | Operand, ALU, bypass, operand | 8 | the 14 rarest operations in two cycles: -0.2%; all shifts in two: -1.5% |
 | M2: tags, way, store data, align, bypass | 7 | load in 4 cycles: -3.8%, CoreMark -8% |
 | M2: from the hit to all queues, steps 6 to 9 | about 7 (e) | the early wakeup takes this path away |
-| Search in the store queue; reorder buffer: who may leave | 7 | one more stage in front of each |
+| Search in the store queue | 7 | one more stage in front of it |
+| Reorder buffer: who may leave | 6 | |
 | Pick, clear, ready | 5 | |
 | FPU, vector unit, CSRs, MMU as they are | up to 31 | registers around them, or half the clock (#158): step 12 |
 
