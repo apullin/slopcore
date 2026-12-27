@@ -395,20 +395,14 @@ crypto_pipe: $(BUILD)/crypto_pipe_tb $(BUILD)/crypto_pipe_tb_fpga
 OOO_TOP_rename := slop_ooo_rename
 OOO_RTL := $(ROOT)/rtl/ooo
 OOO_FILES_iq := slop_ooo_pkg.sv slop_ooo_iq.sv slop_ooo_iq_top.sv
-OOO_FILES_rename := slop_ooo_rename.sv slop_ooo_rename_top.sv
+OOO_FILES_rename := slop_ooo_pkg.sv slop_ooo_rename.sv slop_ooo_rename_top.sv
 OOO_FILES_exec := slop_ooo_pkg.sv slop_ooo_alu.sv slop_ooo_branch.sv slop_ooo_regfile.sv \
                   slop_ooo_exec.sv slop_ooo_exec_top.sv
-OOO_2 := LANES=2 TAG_W=6 BRANCHES=8
-OOO_3 := LANES=3 TAG_W=7 BRANCHES=12
-OOO_4 := LANES=4 TAG_W=7 BRANCHES=12
 OOO_iq_2      := BETS=0
 OOO_iq_2_bets := BETS=1
-OOO_rename_2  := $(OOO_2)
-OOO_rename_3  := $(OOO_3)
-OOO_rename_4  := $(OOO_4)
+OOO_rename_2  :=   # its sizes are in slop_ooo_pkg.sv
 OOO_exec_2    :=   # its sizes are in slop_ooo_pkg.sv
-OOO_SIZES := iq_2 iq_2_bets rename_2 rename_3 rename_4 \
-             exec_2
+OOO_SIZES := iq_2 iq_2_bets rename_2 exec_2
 
 # $(1): size, $(2): circuit
 define OOO_RULE
