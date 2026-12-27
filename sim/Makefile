@@ -773,7 +773,7 @@ axibridge: $(addprefix $(BUILD)/axi_bridge_tb_,$(AXIB_WIDTHS))
 
 # Second-level cache unit TB: <KiB>_<ways>_<DATA_LAT>, on the F2's 80 GiB
 # window. Part of `all`.
-L2_GEOMS := 1_2_2 16_4_3 1024_8_2 8192_16_4
+L2_GEOMS := 1_2_2 16_4_3 1024_8_2 4096_8_3 8192_16_4
 l2_geom = $(word $(1),$(subst _, ,$*))
 $(BUILD)/l2cache_tb_%: $(ROOT)/tb/cpp/l2cache_tb.cpp $(ROOT)/tb/cpp/l2cache_tb.vlt $(ROOT)/tb/cpp/mbus_model.h $(L2_RTL) | $(BUILD) $(OBJ)
 	$(VERILATOR) $(VFLAGS_FAST) $(OBJ)/l2_$* --top-module slop_l2cache \
@@ -958,15 +958,17 @@ fpgatop-f2-examples: $(addprefix fpgatop-f2-example-,$(F2_EXAMPLES))
 
 # With the second-level cache: resets, reboots, the F2 map and the examples.
 # 16 KiB, no more than the L1 has, so that lines are evicted all the time;
-# 1 MiB on the F2 map. The last run has the cache but switched off.
+# 1 MiB on the F2 map. The last run has the cache but switched off. Both
+# sizes also with slop_host and a disk (slop-host-sim).
+# fpgaocl-quick: the registers of an image without the cache.
 # The firmware is built here first: the makes below may run side by side.
-L2_FW := $(FPGA_FW) $(addprefix $(SOCFW)/,f2_platform_test.bin f2_memtest.bin ram_range_test.bin) \
+L2_FW := $(FPGA_FW) $(addprefix $(SOCFW)/,f2_platform_test.bin f2_memtest.bin ram_range_test.bin disk_test.bin) \
          $(addprefix example-bin-,$(EXAMPLES) $(F2_EXAMPLES))
 fpgatop-l2: fpgatop-l2-16 fpgatop-l2-1024
 fpgatop-l2-16: $(L2_FW)
-	$(MAKE) L2_KIB=16 fpgatop-quick fpgatop-examples fpgatop-aes-reset fpgatop-ram-range
+	$(MAKE) L2_KIB=16 fpgatop-quick fpgatop-examples fpgatop-aes-reset fpgatop-ram-range slop-host-sim fpgaocl-quick
 fpgatop-l2-1024: $(L2_FW)
-	$(MAKE) L2_KIB=1024 fpgatop-f2-quick fpgatop-f2-examples
+	$(MAKE) L2_KIB=1024 fpgatop-f2-quick fpgatop-f2-examples slop-host-sim
 	$(MAKE) L2_KIB=1024 fpgatop-f2-examples FPGA_AXI_ARGS="$(FPGA_AXI_ARGS) --no-l2"
 
 fpgatop: fpgatop-quick fpgatop-examples
@@ -995,7 +997,8 @@ fpgatop-hello: $(BUILD)/fpga_top_tb$(L2X) $(ROOT)/build/linux/s_hello.bin
 
 ## ---- AWS F2 CL core-clock half via its OCL registers (issue #54) ------
 FPGA_OCL_RTL := $(FPGA_RTL) $(FPGADIR)/slop_ocl_regs.sv $(FPGADIR)/slop_fpga_ocl.sv
-$(BUILD)/fpga_ocl_tb: $(ROOT)/tb/cpp/fpga_ocl_tb.cpp $(AXI_TB_H) $(FPGA_OCL_RTL) $(CPU_INC) | $(BUILD) $(OBJ)
+OCL_TB_H     := $(ROOT)/tb/cpp/fpga_ocl_harness.h $(AXI_TB_H)
+$(BUILD)/fpga_ocl_tb: $(ROOT)/tb/cpp/fpga_ocl_tb.cpp $(OCL_TB_H) $(FPGA_OCL_RTL) $(CPU_INC) | $(BUILD) $(OBJ)
 	$(VERILATOR) $(VFLAGS_FAST) $(OBJ)/fpgaocl --top-module slop_fpga_ocl \
 	  -CFLAGS -I$(abspath $(ROOT)/tb/cpp) \
 	  -o $(abspath $@) $(FPGA_OCL_RTL) $(abspath $(ROOT)/tb/cpp/fpga_ocl_tb.cpp)
@@ -1010,6 +1013,19 @@ fpgaocl: fpgaocl-quick $(FPGA_FW)
 	  --load 0x80000000=$(SOCFW)/fpga_smoke_test.bin \
 	  --uart-in $(abspath $(ROOT)/sw/fpga-tests/fpga_smoke_uart_in.txt) \
 	  --exit-string "FPGA SMOKE PASS"
+
+# fpga/host/slop_host.c against the simulated FPGA with a second-level cache
+# of L2_KIB: a disk larger than the cache is written, saved, booted again.
+HOSTDIR := $(ROOT)/fpga/host
+$(OBJ)/slop_host_sim.o: $(HOSTDIR)/slop_host.c $(HOSTDIR)/cosim/slop_host_cosim.h | $(OBJ)
+	$(CC) -std=gnu11 -O1 -Wall -Wextra -Werror -DSV_TEST -I$(HOSTDIR)/test/mock -c -o $@ $<
+$(BUILD)/slop_host_tb$(L2X): $(ROOT)/tb/cpp/slop_host_tb.cpp $(OBJ)/slop_host_sim.o $(OCL_TB_H) $(FPGA_OCL_RTL) $(CPU_INC) | $(BUILD) $(OBJ)
+	$(VERILATOR) $(VFLAGS_FAST) $(OBJ)/slophost$(L2X) --top-module slop_fpga_ocl $(L2_DEF) "-GRAM_SIZE=64'h1400000000" \
+	  -CFLAGS -I$(abspath $(ROOT)/tb/cpp) -CFLAGS -I$(abspath $(HOSTDIR)/test/mock) -CFLAGS -DL2_KIB=$(L2_KIB) \
+	  -o $(abspath $@) $(FPGA_OCL_RTL) $(abspath $(ROOT)/tb/cpp/slop_host_tb.cpp $(OBJ)/slop_host_sim.o)
+.PHONY: slop-host-sim
+slop-host-sim: $(BUILD)/slop_host_tb$(L2X) $(SOCFW)/disk_test.bin
+	cd $(BUILD) && ./slop_host_tb$(L2X) $(SOCFW)/disk_test.bin $$(($(L2_KIB) * 3 / 2 + 256)) $(FPGA_AXI_ARGS)
 
 $(BUILD)/%.bin: $(ROOT)/sw/core-tests/%.S $(ROOT)/sw/core-tests/link.ld | $(BUILD)
 	$(RISCV_GCC) $(SWFLAGS) $< -o $(BUILD)/$*.elf

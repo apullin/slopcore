@@ -25,7 +25,8 @@
 // per OCL read) to stdout, forward stdin (--stdin) or a raw terminal
 // (--console, Ctrl-] detaches) -> stop on the test finisher (power
 // off / fail code / reboot), an exit or failure marker, the riscv-tests
-// tohost word or the timeout -> optional --save of memory ranges to
+// tohost word or the timeout -> hold the SoC, which also writes back a
+// second-level cache (--l2, #160) -> optional --save of memory ranges to
 // files -> report the measured core clock.
 //
 // Register map: docs/FPGA_F2.md (rtl/fpga/slop_ocl_regs.sv).
@@ -83,15 +84,17 @@ enum {
   R_MEM_SEED_HI = 0x0B8, R_MEM_MISM = 0x0BC, R_MEM_FADDR_LO = 0x0C0,
   R_MEM_FADDR_HI = 0x0C4, R_MEM_CYC_LO = 0x0C8, R_MEM_CYC_HI = 0x0CC,
   R_MEM_RERR = 0x0D0,
+  R_L2_HITS_LO = 0x0D8,  // then misses and write-backs, 64 bits each
 };
 enum {
   CTRL_RESET_REQ = 1u << 0, CTRL_CACHE_EN = 1u << 1, CTRL_TX_DROP = 1u << 2,
-  CTRL_ERR_CLR = 1u << 3,
+  CTRL_ERR_CLR = 1u << 3, CTRL_L2_EN = 1u << 4,
   ST_IN_RESET = 1u << 0, ST_MEM_ERR = 1u << 1, ST_TX_OVF = 1u << 2,
   ST_RX_FULL = 1u << 3, ST_TRAP_SEEN = 1u << 4, ST_TX_VALID = 1u << 5,
   ST_DDR_READY = 1u << 6, ST_HBM_READY = 1u << 7, ST_MEM_BUSY = 1u << 8,
   ST_MEM_DONE = 1u << 9, ST_MEM_FAIL = 1u << 10, ST_FIN = 1u << 11,
   HF_DDR_SCRUBBED = 1u << 0, HF_HBM_SCRUBBED = 1u << 1,
+  CAPS_HBM = 1u << 0, CAPS_L2 = 1u << 1,  // 7:4 HBM recipe + 1, 31:16 KiB of the L2
 };
 #define SLOP_ID 0x534C4F50u       // "SLOP"
 #define SLOP_ID_SIGL 0x5349474Cu  // pre-rename AFIs, e.g. agfi-0c8aa56fde1a48495
@@ -192,6 +195,37 @@ static void wr64(uint64_t lo_off, uint64_t v) {
   wr(lo_off + 4, (uint32_t)(v >> 32));
 }
 static uint64_t cycles(void) { return rd64(R_CYCLE_LO); }  // LO snapshots HI
+
+// Hold the SoC in reset; returns how long that took. The FPGA first writes
+// the second-level cache back, so STATUS.soc_in_reset is the only sign that
+// the memory is valid: without it, nothing may be read, saved or loaded.
+//
+// The limit: the largest cache, 8 MiB, has 131,072 lines. A dirty one takes
+// 16 cycles and what the memory needs for a write, 38 cycles on the F2 (an
+// estimate). At 62.5 MHz, the slowest core clock, that is 0.11 s. Giving up
+// too early costs the user the disk, so the limit is far above that.
+#define HOLD_LIMIT_S 10
+static double hold_soc(uint32_t ctrl) {
+  wr(R_CTRL, ctrl | CTRL_RESET_REQ);
+  const double t0 = now_s();
+  for (;;) {
+    const double t = now_s() - t0;
+    if (rd(R_STATUS) & ST_IN_RESET) return t;
+    if (t > HOLD_LIMIT_S)
+      die(1, "the SoC is not in reset after %d s, so its memory is not valid: nothing saved", HOLD_LIMIT_S);
+  }
+}
+// The same at the end of a run, when the memory is used afterwards.
+static double stop_soc(uint32_t ctrl, bool ignore_mem_err) {
+  const uint32_t errors = rd(R_ERR_COUNT);
+  const double t = hold_soc(ctrl);
+  if (rd(R_ERR_COUNT) != errors && !ignore_mem_err)
+    die(1, "memory errors while the SoC was stopped: nothing saved");
+  return t;
+}
+static void l2_counters(uint64_t n[3]) {
+  for (int k = 0; k < 3; k++) n[k] = rd64(R_L2_HITS_LO + 8 * k);
+}
 
 // ---- console (raw terminal) -------------------------------------------
 static struct termios tty_saved;
@@ -825,6 +859,7 @@ static void usage(const char *p) {
 "                     memory at ADDR to file F (repeatable)\n"
 "  --boot-pc 0xADDR   reset PC (default 0x1000, the boot ROM)\n"
 "  --no-cache         L1 caches off\n"
+"  --l2               switch the second-level cache on, if the AFI has one\n"
 "  --exit TEXT        pass marker (repeatable; default: LINUX_BOOT_OK, SLOP TEST\n"
 "                     PASS, SOC CPU PASS, FPGA SMOKE PASS,\n"
 "                     HELLO FROM S-MODE, F2 PLATFORM PASS, F2 MEMTEST PASS)\n"
@@ -835,10 +870,12 @@ static void usage(const char *p) {
 "  --stdin            forward stdin to the UART RX\n"
 "  --console          interactive raw-terminal console (implies --stdin and\n"
 "                     --no-markers, no timeout); Ctrl-] detaches (exit 4,\n"
-"                     the SoC keeps running with the UART in drop mode)\n"
+"                     the SoC keeps running with the UART in drop mode; with\n"
+"                     --save it is held in reset instead)\n"
 "  --log F            also write the UART stream to F\n"
 "  --verify           read every loaded byte back (default: head/tail)\n"
-"  --keep-running     leave the SoC running on exit (default: hold in reset)\n"
+"  --keep-running     leave the SoC running on exit (default: hold in reset);\n"
+"                     not with --save\n"
 "  --on-reboot MODE   finisher reboot (0x7777): rerun (reload the boot images --\n"
 "                     not those in the pmem window 0xC80000000..0x107FFFFFFF --\n"
 "                     and release again; default) or exit (status 5)\n"
@@ -862,7 +899,7 @@ int main(int argc, char **argv) {
   double calibrate_s = 0;
   const char *afi = NULL, *fw = NULL, *image = NULL, *dtb = NULL, *initrd = NULL;
   const char *log_path = NULL, *memtest_what = NULL;
-  bool linux_mode = false, cache_en = true, use_stdin = false, verify_all = false;
+  bool linux_mode = false, cache_en = true, l2 = false, use_stdin = false, verify_all = false;
   bool keep_running = false, ignore_mem_err = false, console = false, no_markers = false;
   bool scrub_hbm = false, use_mmap = true, have_rtc = false, have_mailbox = false;
   bool info_only = false;
@@ -921,6 +958,7 @@ int main(int argc, char **argv) {
     }
     else if (!strcmp(a, "--boot-pc")) { NEXT(); boot_pc = strtoull(v, NULL, 0); }
     else if (!strcmp(a, "--no-cache")) cache_en = false;
+    else if (!strcmp(a, "--l2")) l2 = true;
     else if (!strcmp(a, "--exit")) { NEXT(); if (nexit < MAX_MARKERS) exits[nexit++] = v; }
     else if (!strcmp(a, "--fail")) { NEXT(); if (nfail < MAX_MARKERS) fails[nfail++] = v; }
     else if (!strcmp(a, "--no-markers")) no_markers = true;
@@ -960,6 +998,9 @@ int main(int argc, char **argv) {
     if (initrd) loads[nloads++] = (struct load){initrd_addr, initrd, false};
   }
   if (nloads == 0 && !memtest_what && !info_only) usage(argv[0]);
+  if (keep_running && nsaves)
+    die(3, "--save needs the SoC held in reset, --keep-running leaves it running: use only one of them");
+  if (tohost && l2) die(3, "--tohost reads the memory during the run, but with --l2 the word stays in the cache");
   if (nexit == 0) {
     static const char *dflt[] = {"LINUX_BOOT_OK", "SLOP TEST PASS",
                                  "SIGIL TEST PASS",  // pre-rename program binaries
@@ -1022,10 +1063,13 @@ int main(int argc, char **argv) {
   const bool v4 = (version >> 16) >= 4;
   ram_size = v4 ? (uint64_t)rd(R_RAM_SIZE_MB) << 20 : 0x08000000ull;
   const uint32_t caps = v4 ? rd(R_CAPS) : 0;
-  const bool has_hbm = caps & 1u;
+  const bool has_hbm = caps & CAPS_HBM;
+  const uint32_t l2_kib = caps & CAPS_L2 ? caps >> 16 : 0;
   info("Slopcore CL version 0x%08x, RAM window %" PRIu64 " MiB at 0x80000000%s", version,
        ram_size >> 20, has_hbm ? " (DDR4 64 GiB + HBM 16 GiB)" : "");
   if (has_hbm && (caps >> 4) & 0xF) info("HBM AXI clock: AWS_CLK_GEN recipe H%u", ((caps >> 4) & 0xF) - 1);
+  if (l2 && !l2_kib) die(3, "--l2: this AFI has no second-level cache");
+  if (l2_kib) info("second-level cache: %u KiB, %s", l2_kib, l2 ? "on" : "off (--l2 switches it on)");
   // The core clock is also the mtime rate, so the Linux DTB's
   // timebase-frequency must equal it (checked when --dtb is loaded).
   core_khz = recipe_b >= 0 ? RECIPE_B_KHZ[recipe_b] : khz <= 1000000 ? khz : 0;
@@ -1042,8 +1086,8 @@ int main(int argc, char **argv) {
          dtb_name ? ": boot with " : "", dtb_name ? dtb_name : "");
   if (info_only) {
     printf("slot=%d\nafi=%s\nshell=0x%08x\ncl_version=0x%08x\ncore_clk_khz=%u\nbuild_clk_khz=%u\n"
-           "ram_mb=%" PRIu64 "\nhbm=%d\n", slot, loaded.ids.afi_id, loaded.sh_version, version,
-           core_khz, khz, ram_size >> 20, has_hbm ? 1 : 0);
+           "ram_mb=%" PRIu64 "\nhbm=%d\nl2_kib=%u\n", slot, loaded.ids.afi_id, loaded.sh_version,
+           version, core_khz, khz, ram_size >> 20, has_hbm ? 1 : 0, l2_kib);
     if (has_hbm && (caps >> 4) & 0xF) printf("hbm_recipe=H%u\n", ((caps >> 4) & 0xF) - 1);
     if (dtb_name) printf("dtb=%s\n", dtb_name);
     fflush(stdout);
@@ -1069,10 +1113,8 @@ int main(int argc, char **argv) {
 #endif
 
   // ---- hold, ready, scrub, memtest ----------------------------------
-  const uint32_t ctrl_run = cache_en ? CTRL_CACHE_EN : 0;
-  wr(R_CTRL, ctrl_run | CTRL_RESET_REQ);
-  for (int k = 0; !(rd(R_STATUS) & ST_IN_RESET); k++)
-    if (k > 100000) die(1, "SoC never entered reset");
+  const uint32_t ctrl_run = (cache_en ? CTRL_CACHE_EN : 0) | (l2 ? CTRL_L2_EN : 0);
+  hold_soc(ctrl_run);
   unsigned stale = 0;
   while (rd(R_TX_DATA) & 0x80000000u) stale++;
   if (stale) info("discarded %u UART bytes from a previous run", stale);
@@ -1130,7 +1172,7 @@ int main(int argc, char **argv) {
   int rc = 2;
   const char *why = "timeout";
   int reboots = 0;
-  uint64_t c0 = 0;
+  uint64_t c0 = 0, l2_n0[3] = {0};
   struct clk_point p0 = {0};
   double t0 = 0;
 
@@ -1173,6 +1215,7 @@ run_again:
   if (reboots == 0) {
     p0 = clk_point();
     c0 = cycles();
+    if (l2) l2_counters(l2_n0);
     t0 = now_s();
   }
   wr(R_CTRL, ctrl_run);  // release (UART back-pressure on: no tx_drop)
@@ -1316,9 +1359,7 @@ run_again:
             restore_tty();
             fprintf(stderr, "\n[slop_host] finisher: reboot (#%d) -- reloading and releasing again\n",
                     reboots);
-            wr(R_CTRL, ctrl_run | CTRL_RESET_REQ);
-            for (int k = 0; !(rd(R_STATUS) & ST_IN_RESET); k++)
-              if (k > 100000) die(1, "SoC never entered reset");
+            stop_soc(ctrl_run, ignore_mem_err);
             fin_seen = 0;
             goto run_again;
           }
@@ -1364,20 +1405,23 @@ run_again:
           rd(R_TRAP_COUNT), rd(R_TRAP_CAUSE_HI), rd(R_TRAP_CAUSE_LO), rd(R_TRAP_PC_HI),
           rd(R_TRAP_PC_LO), rd(R_STATUS));
   if (v4) print_err_capture();
-  if (rc == 4 || keep_running) {
+  if (keep_running || (rc == 4 && !nsaves)) {
     // Leave the SoC running; drop UART bytes nobody drains.
     wr(R_CTRL, ctrl_run | (v4 ? CTRL_TX_DROP : 0));
     info("SoC left running (UART TX in drop mode until the next slop_host run)");
   } else {
-    wr(R_CTRL, ctrl_run | CTRL_RESET_REQ);
-    for (int k = 0; !(rd(R_STATUS) & ST_IN_RESET); k++)
-      if (k > 100000) break;
+    if (rc == 4) info("--save: the SoC is held in reset, it does not keep running");
+    const double t = stop_soc(ctrl_run, ignore_mem_err);
+    if (l2) info("second-level cache written back and SoC held in %.3f ms", t * 1e3);
+  }
+  if (l2) {
+    uint64_t n[3];
+    l2_counters(n);
+    fprintf(stderr, "[slop_host] second-level cache: %" PRIu64 " hits, %" PRIu64 " misses, %" PRIu64
+            " lines written back\n", n[0] - l2_n0[0], n[1] - l2_n0[1], n[2] - l2_n0[2]);
   }
   if (rc > 128 && nsaves) info("interrupted: nothing saved");
-  for (int k = 0; k < nsaves && rc <= 128; k++) {
-    if (rc == 4 || keep_running) info("note: --save while the SoC runs (its L1 D$ may hold newer data)");
-    save_range(&saves[k]);
-  }
+  for (int k = 0; k < nsaves && rc <= 128; k++) save_range(&saves[k]);
   fpga_pci_detach(ocl);
   fpga_pci_detach(pcis);
   if (rc == 0 && rc_mem) rc = 1;

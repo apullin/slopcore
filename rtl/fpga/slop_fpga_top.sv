@@ -62,9 +62,7 @@
 // host, so with the cache a SoC reset first waits until every dirty line
 // is written back and the cache is empty: soc_in_reset_o = 1 still means
 // that memory is up to date. The cache is in this reset domain, not in
-// the SoC's. Off by default, and slop_fpga_ocl keeps the switch l2_en_i
-// at 0: before Linux may use it, slop_host and the way to power off have
-// to know about it (docs/FPGA_F2.md "Second-level cache").
+// the SoC's. No cache by default (docs/FPGA_F2.md "Second-level cache").
 //
 // RAM window (issues #65, #66): SoC [0x8000_0000, +RAM_SIZE) -> AXI
 // [DDR_BASE, +RAM_SIZE), no aliasing; other RAM-space addresses get a
