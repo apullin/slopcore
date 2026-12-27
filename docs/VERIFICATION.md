@@ -68,6 +68,7 @@ make -C sim formal LARGE=1           # also the sizes that take many minutes (CI
 | `slop_bpred` | a branch keeps its number from IF to MEM; every lookup uses exactly the directions before it, also after a wrong guess or a trap; training changes only what was read for that branch |
 | `slop_ooo_iq` | every instruction that goes in leaves once, unless a wrong guess drops it; not before its operands are there; the oldest ready ones first, and none is left behind for a younger one |
 | `slop_ooo_rename` | every source gets the register of the last instruction before it that writes it, also after a wrong guess and a trap; a new register is used by nobody else; none is ever lost |
+| `slop_ooo_rob` | instructions retire in program order, each once, as soon as they are done and cannot fail, and none with or behind one that failed; one cycle after a failed one was the oldest, all that is left is removed; whoever is told that nothing older can fail can rely on it; a place is free only after the cycle in which its instruction retired |
 
 Three steps for each unit, and the run is green only if all of them are:
 
@@ -97,10 +98,11 @@ the reset (`base`) or one cycle later (`step`). In the second case the state
 may be one the unit never reaches: then a fact is missing.
 
 What the proofs do not say: they hold for the sizes in `run.cpp` (the cache
-has 2 sets, 2 ways and 16-byte lines there; the predictor has its real size,
-the FIFO up to 1,024 entries; the queue and the rename stage of the
-out-of-order core have their real size for two lanes with `LARGE=1`), and
-only simulation checks that the neighbours keep to the assumptions. The cache variant with registered SRAM outputs
+has 2 sets, 2 ways and 16-byte lines there; the predictor and the reorder
+buffer have their real size, the FIFO up to 1,024 entries; the queue and the
+rename stage of the out-of-order core have their real size for two lanes with
+`LARGE=1`), and only simulation checks that the neighbours keep to the
+assumptions. The cache variant with registered SRAM outputs
 (`SLOP_SRAM_OREG`) has no proof.
 
 ## riscv-dv random-instruction regression vs Spike (issue #8)
@@ -749,15 +751,15 @@ promises are checked in every cycle of every simulation instead, and name
 the block that broke them. Each block of the core (#185,
 [OOO_DESIGN.md](OOO_DESIGN.md)) brings its own, as assertions in its own file;
 the last column says which ones also get a proof in `tb/formal`. The rename
-stage and the integer queue have theirs already, the rest comes with each
-ticket.
+stage, the integer queue and the reorder buffer have theirs already, the rest
+comes with each ticket.
 
 | Promise | Where | Also proven |
 |---|---|---|
-| Instructions retire in program order, each once, and none that a wrong guess or a trap has removed | reorder buffer (#188) | yes |
-| An instruction retires only when it is done, and nothing younger than a trap retires with it | reorder buffer (#188) | yes |
-| Nobody is told too early that nothing older can fail any more | reorder buffer (#188) | yes |
-| A place in the reorder buffer is given out again only after the cycle in which its instruction retired | reorder buffer, rename (#188, #189) | yes |
+| Instructions retire in program order, each once, and none that a wrong guess or a trap has removed | reorder buffer (#188) | done, `fv_ooo_rob.sv` |
+| An instruction retires only when it is done, and nothing younger than a trap retires with it | reorder buffer (#188) | done, `fv_ooo_rob.sv` |
+| Nobody is told too early that nothing older can fail any more | reorder buffer (#188) | done, `fv_ooo_rob.sv` |
+| A place in the reorder buffer is given out again only after the cycle in which its instruction retired | reorder buffer, rename (#188, #189) | reorder buffer done, `fv_ooo_rob.sv`; rename yes |
 | Every physical register is in exactly one place: it belongs to a name, waits to be freed, or is free. Also in the cycle of a wrong guess or a trap | rename (#189) | done, `fv_ooo_rename.sv` |
 | After a wrong guess or a trap, each name stands for the register of its last writer that is left | rename (#189) | done, `fv_ooo_rename.sv` |
 | No register is written twice before it is given out again, and none is read before it is written | register file (#189) | no |
@@ -772,7 +774,7 @@ ticket.
 | No two lines of a set have the same 8 tag bits that pick the way | new data cache (#191) | yes |
 | A device sees an access only from an instruction that nothing older can remove any more, exactly once, in program order. Fetch and the page walks for fetch obey the same rule | uncached port to the bus (#191) | no |
 | CSRs, `fflags`, `instret`, the LR reservation and the D bits of page tables change only for instructions that retire. A bits may also change for a page walk of fetch | each writer (#192) | no |
-| Something retires at least every 100,000 cycles, unless the core sleeps in WFI | reorder buffer (#188) | no |
+| Something retires at least every 100,000 cycles. WFI does not sleep | reorder buffer (#188) | no |
 
 A new block is ready when bugs planted in it are found: by its proof, by its
 assertions, or by the random programs.
