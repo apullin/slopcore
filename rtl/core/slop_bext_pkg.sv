@@ -6,7 +6,8 @@
 package slop_bext_pkg;
 
   // Operation encoding (decoder assigns these). Each unit uses some
-  // of them.
+  // of them. The numbers left out were the shifts and rotates that are
+  // now in slop_alu (#211).
   /* verilator lint_off UNUSEDPARAM */
   localparam logic [5:0] BOP_ADD_UW   = 6'd0;
   localparam logic [5:0] BOP_SH1ADD   = 6'd1;
@@ -15,7 +16,6 @@ package slop_bext_pkg;
   localparam logic [5:0] BOP_SH1ADDUW = 6'd4;
   localparam logic [5:0] BOP_SH2ADDUW = 6'd5;
   localparam logic [5:0] BOP_SH3ADDUW = 6'd6;
-  localparam logic [5:0] BOP_SLLI_UW  = 6'd7;
   localparam logic [5:0] BOP_ANDN     = 6'd8;
   localparam logic [5:0] BOP_ORN      = 6'd9;
   localparam logic [5:0] BOP_XNOR     = 6'd10;
@@ -31,17 +31,12 @@ package slop_bext_pkg;
   localparam logic [5:0] BOP_MINU     = 6'd20;
   localparam logic [5:0] BOP_SEXT_B   = 6'd21;
   localparam logic [5:0] BOP_SEXT_H   = 6'd22;
-  localparam logic [5:0] BOP_ROL      = 6'd23;
-  localparam logic [5:0] BOP_ROLW     = 6'd24;
-  localparam logic [5:0] BOP_ROR      = 6'd25;   // incl. RORI
-  localparam logic [5:0] BOP_RORW     = 6'd26;   // incl. RORIW
   localparam logic [5:0] BOP_ORC_B    = 6'd27;
   localparam logic [5:0] BOP_REV8     = 6'd28;
   localparam logic [5:0] BOP_CLMUL    = 6'd29;
   localparam logic [5:0] BOP_CLMULH   = 6'd30;
   localparam logic [5:0] BOP_CLMULR   = 6'd31;
   localparam logic [5:0] BOP_BCLR     = 6'd32;   // incl. I forms
-  localparam logic [5:0] BOP_BEXT     = 6'd33;
   localparam logic [5:0] BOP_BINV     = 6'd34;
   localparam logic [5:0] BOP_BSET     = 6'd35;
   localparam logic [5:0] BOP_CZEQZ    = 6'd36;

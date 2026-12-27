@@ -39,7 +39,8 @@ combinational `slop_muldiv.sv` stays as its `COMB=1` mode and
 as the simulation cross-check reference. Block synthesis:
 `scripts/synth_unit_nangate45.sh`.
 
-Bit manipulation and crypto: `slop_bext.sv` has the one-cycle
+Bit manipulation and crypto: `slop_alu.sv` has the rotates and `bext`,
+which share its shifter (#211), and `slop_bext.sv` the other one-cycle
 instructions. `slop_crypto_pipe.sv` has AES (`slop_aes.sv`), SHA,
 carry-less multiply (`slop_clmul.sv`), `xperm` and bit counting; it
 moves with the pipeline like the multiplier (#207).
