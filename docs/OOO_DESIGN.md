@@ -209,6 +209,9 @@ the reader knows which copy to take.
   pipe, and `wake_t` announces it. A result of a slow unit or of the head takes the
   slot of a load. It is booked four cycles before (`book_t`), and the memory queue
   starts nothing in that cycle. Slow units go first.
+- **Slow units** ([built](OOO_CIRCUITS.md#slow-units) with today's units): a user starts 4
+  cycles after a multiply, AES or SHA instruction, 7 after a carry-less multiply. The
+  model has 5 for that one and a divide that is 3 cycles faster, see [below](#how-the-numbers-were-made).
 - Queue 0 takes branches, both take ALU instructions, each one per cycle; rename fills
   the emptier. There are 6 read ports: two for each ALU, one for addresses, one for
   store data. The head borrows the last two, slow units those of ALU 1, and the owner
@@ -358,6 +361,7 @@ LUTs as Yosys counts them for the F2's FPGA. "Study" circuits only measure size.
 | Reorder buffer | 1,401 + 96 | 211 | 6 |
 | Rename for x and f (study) | 834 + 280 | 164 | 6 |
 | Memory queue, order of the store data (study) | 830 + 304 | 377 | 7 |
+| Today's multiplier, divider, crypto unit with the slow queue. The queue alone, about 1,250 (e), belongs to the next line | 6,677 | 1,860 | 10 |
 | Slow and head queue, commit, head, rest of load pipe and front end (e) | about 2,900 | | |
 | Parts of today's pipeline that go away (e) | about -5,500 | | |
 
@@ -372,6 +376,7 @@ RAM not counted. Vector unit, FPU, CSRs and MMU stay and are 34,000 of them (m).
 | Search in the store queue | 6 | one more stage in front of it |
 | Reorder buffer: who may leave | 6 | |
 | Pick, clear, ready | 5; 6 with the early wakeup | |
+| Divider as it is; the other slow units | 10; 8 | two cycles per step |
 | FPU, vector unit, CSRs, MMU as they are | up to 31 | registers around them, or half the clock (#158): step 12 |
 
 ## Build order
@@ -452,6 +457,7 @@ cd build/core-model
 | Pages for everybody; lines only when certain | `sure=0`; `sure=2` | 1.256; 1.246 | 1.240; 1.214 | 1.579 |
 | Second miss | `misses=2` | 1.265 | 1.364 | 1.579 |
 | 8 snapshots; one queue of 12 | `flush=0 snaps=8`; `split=0` | 1.265 | 1.238; 1.237 | 1.585; 1.613 |
+| Carry-less multiply as it is built | `clmul=7 clmulbusy=5` | 1.253 | not run | 1.557 |
 | Bigger carry-less unit; multiply in 3; in 5 | `clmul=4 clmulbusy=1`; `mul=3`; `mul=5` | 1.255; 1.262; 1.244 | 1.231; 1.232; 1.230 | 1.590; 1.594; 1.551 |
 
 Real programs are ten pieces of 2.5 million instructions, two each of a Debian boot,
