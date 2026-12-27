@@ -796,7 +796,8 @@ with the B2.4 DUT config (`sw/act4-cva6/`).
   (README there records the generation commands and the
   sail.json derivation), built by
   [`scripts/build_act4_core.sh`](../../scripts/build_act4_core.sh)
-  and run by [`sim/run_act_core.sh`](../../sim/run_act_core.sh).
+  and run by `sim/run_act_core.sh` (since replaced by
+  [`sim/run_act_core_par.sh`](../../sim/run_act_core_par.sh)).
 - Result: **ACT I + M 64/64 PASS**, and the privileged
   suites for the declared scope (ExceptionsSv/SvSm, PMP
   S/Sm/U/F, Sv, SvPMP, SvSm, Svbare/Sm, SvaduPMP) bring
