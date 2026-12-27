@@ -460,6 +460,21 @@ ooo-lint: ooo-lint_rob_24 ooo-lint_rob_32
 ooo-list: ooo-list_rob_32
 ooo-levels: ooo-levels_rob_32
 
+# Slow units (#190): the queue with today's multiplier, divider and crypto unit.
+# slow_fpga: the S-boxes in block RAM, as on the FPGA.
+OOO_FILES_slow := slop_ooo_pkg.sv $(addprefix ../core/,slop_bext_pkg.sv slop_aes.sv slop_clmul.sv \
+                  slop_crypto_pipe.sv slop_muldiv.sv slop_muldiv_mc.sv slop_mul_pipe.sv) \
+                  slop_ooo_slow.sv slop_ooo_slow_top.sv
+OOO_slow      := FPGA_TIMING=0
+OOO_slow_fpga := FPGA_TIMING=1
+$(foreach s,slow slow_fpga,$(eval $(call OOO_RULE,$(s),slow)))
+$(BUILD)/ooo_slow_tb $(BUILD)/ooo_slow_fpga_tb: $(addprefix $(ROOT)/tb/cpp/,bext_golden.h muldiv_golden.h)
+.PHONY: ooo_slow ooo_slow_fpga
+ooo: ooo_slow ooo_slow_fpga
+ooo-lint: ooo-lint_slow ooo-lint_slow_fpga
+ooo-list: ooo-list_slow_fpga
+ooo-levels: ooo-levels_slow_fpga
+
 ## ---- RVC decompressor unit test --------------------------------------------
 $(BUILD)/rvc_tb: $(ROOT)/tb/cpp/rvc_tb.cpp $(RTL)/slop_rvc.sv | $(BUILD) $(OBJ)
 	$(VERILATOR) $(VFLAGS) $(OBJ)/rvc --top-module slop_rvc \
