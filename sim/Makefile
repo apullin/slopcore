@@ -18,9 +18,12 @@ VERILATOR ?= verilator
 # Verilator 5.020 intermittently aborts with "attempted to destroy locked
 # Thread Pool" when verilating multi-threaded. BJOBS=N keeps that safe and
 # still compiles the generated C++ on N cores.
+# VM_PARALLEL_BUILDS=1 compiles the files of small models one by one too:
+# Verilator would first join them with a Python script (#247).
 VJOBS     ?= 0
 BJOBS     ?=
-VJFLAGS   := $(if $(BJOBS),--verilate-jobs 1 --build-jobs $(BJOBS),-j $(VJOBS))
+VJFLAGS   := $(if $(BJOBS),--verilate-jobs 1 --build-jobs $(BJOBS),-j $(VJOBS)) \
+             -MAKEFLAGS VM_PARALLEL_BUILDS=1
 # COV=0 builds the testbenches without line and toggle coverage: the same
 # checks, many times faster (CI; `make coverage` needs the default COV=1).
 # --coverage-user only links the coverage library the testbenches call.
