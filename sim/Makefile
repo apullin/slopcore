@@ -396,7 +396,6 @@ OOO_TOP_rename := slop_ooo_rename
 OOO_RTL := $(ROOT)/rtl/ooo
 OOO_FILES_iq := slop_ooo_pkg.sv slop_ooo_iq.sv slop_ooo_iq_top.sv
 OOO_FILES_rename := slop_ooo_rename.sv slop_ooo_rename_top.sv
-OOO_FILES_sq := slop_ooo_sq.sv slop_ooo_sq_top.sv
 OOO_FILES_exec := slop_ooo_pkg.sv slop_ooo_alu.sv slop_ooo_regfile.sv slop_ooo_exec.sv \
                   slop_ooo_exec_top.sv
 OOO_2 := LANES=2 TAG_W=6 BRANCHES=8
@@ -407,14 +406,11 @@ OOO_iq_2_bets := BETS=1
 OOO_rename_2  := $(OOO_2)
 OOO_rename_3  := $(OOO_3)
 OOO_rename_4  := $(OOO_4)
-OOO_sq_2      := LANES=2 ENTRIES=8 PORTS=1
-OOO_sq_3      := LANES=3 ENTRIES=12 PORTS=2
-OOO_sq_4      := LANES=4 ENTRIES=16 PORTS=2
 OOO_exec_2    := LANES=2 NEAR=2 REGS=64 TAG_W=6 EXT=2
 OOO_exec_3    := LANES=3 NEAR=3 REGS=80 TAG_W=7 EXT=3
 OOO_exec_4    := LANES=4 NEAR=4 REGS=96 TAG_W=7 EXT=3
 OOO_exec_2x2  := LANES=4 NEAR=2 REGS=96 TAG_W=7 EXT=3
-OOO_SIZES := iq_2 iq_2_bets rename_2 rename_3 rename_4 sq_2 sq_3 sq_4 \
+OOO_SIZES := iq_2 iq_2_bets rename_2 rename_3 rename_4 \
              exec_2 exec_3 exec_4 exec_2x2
 
 # $(1): size, $(2): circuit
@@ -459,6 +455,18 @@ ooo: ooo_rob_24 ooo_rob_32
 ooo-lint: ooo-lint_rob_24 ooo-lint_rob_32
 ooo-list: ooo-list_rob_32
 ooo-levels: ooo-levels_rob_32
+
+# Store queue (#191). Its size is NUM_STORES in slop_ooo_pkg.sv; with 6 places
+# the ring is not a power of two.
+OOO_FILES_sq := slop_ooo_pkg.sv slop_ooo_sq.sv slop_ooo_sq_top.sv
+OOO_sq_6 := PLACES=6
+OOO_sq_8 := PLACES=8
+$(foreach s,sq_6 sq_8,$(eval $(call OOO_RULE,$(s),sq)))
+.PHONY: ooo_sq_6 ooo_sq_8
+ooo: ooo_sq_6 ooo_sq_8
+ooo-lint: ooo-lint_sq_6 ooo-lint_sq_8
+ooo-list: ooo-list_sq_8
+ooo-levels: ooo-levels_sq_8
 
 ## ---- RVC decompressor unit test --------------------------------------------
 $(BUILD)/rvc_tb: $(ROOT)/tb/cpp/rvc_tb.cpp $(RTL)/slop_rvc.sv | $(BUILD) $(OBJ)

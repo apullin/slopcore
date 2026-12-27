@@ -31,12 +31,13 @@ LUT levels / LUTs, from `make -C sim ooo-levels`:
 | before #190: one queue | 12 / 16 / 16 entries, pairs 8 each | 7 / 3,802 | 8 / 9,279 | 8 / 12,193 | 7 / 7,922 |
 | the same, smaller | 8 / 12 / 12 entries, pairs 6 each | 7 / 2,468 | 7 / 6,874 | 8 / 9,139 | 7 / 6,537 |
 | Rename | 64 / 80 / 96 registers, 8 / 12 / 12 snapshots | 7 / 2,196 | 7 / 4,357 | 7 / 4,858 | |
-| Load against stores | 8 / 12 / 16 stores, 1 / 2 / 2 loads per cycle | 7 / 1,334 | 7 / 5,731 | 8 / 8,201 | |
+| Load against stores | 8 stores, 1 load per cycle | 6 / 817 | | | |
+| before #191 | 8 / 12 / 16 stores, 1 / 2 / 2 loads per cycle | 7 / 1,334 | 7 / 5,731 | 8 / 8,201 | |
 | Register read and ALUs | 64 / 80 / 96 registers | 8 / 7,090 | 8 / 17,672 | **9** / 26,203 | 8 / 24,847 |
 | Reorder buffer | 32 places | 6 / 1,497 | | | |
 
-LUTs used as RAM are included. The one queue for all lanes is gone; commit e0c63a6
-has it. It handed through 16 bits per instruction, the new queues also the constants
+LUTs used as RAM are included. The one queue for all lanes and the old store
+queue are gone; commit e0c63a6 has them. The one queue handed through 16 bits per instruction, the new queues also the constants
 (153 bits), and it knew nothing of f registers. Its size of 16 for three lanes is
 mapped with a simpler script, because the usual one fails on it. That script gave one
 level more for the queue of 16 for four lanes, so 8 may be one too many here.
@@ -117,16 +118,30 @@ costs 1.5% or more, because it makes wrong guesses more expensive.
 
 ## Load against stores
 
-[`slop_ooo_sq.sv`](../rtl/ooo/slop_ooo_sq.sv) compares a load with all waiting
-stores. For every byte it finds the youngest older store that writes it, and
-answers one of three things: here is the data, go to the cache, or wait,
-because an older store has no address or no data yet or only some of the
-bytes are here. It must keep up with the cache, or every load gets slower:
-one cycle more costs 3.5% / 4.0% / 5.4%.
+[`slop_ooo_sq.sv`](../rtl/ooo/slop_ooo_sq.sv) (#191) holds the stores from
+rename until the cache has them, in program order. Every load looks here for
+older stores that write its bytes. The answer must come together with that of
+the cache, or every load gets slower: one cycle more costs 3.5% / 4.0% / 5.4%.
 
-Bytes of several stores are put together, which costs nothing because every
-byte looks for its store on its own. With 2 lanes one load asks per cycle,
-with 3 and 4 lanes two.
+- The youngest older store that writes any of the bytes decides alone. If it
+  has all of them, and its data and its page are there, the load takes the data.
+  Else the load tries again later.
+- A committed store goes to the cache in a cycle that no load needs. It is found
+  for one cycle longer than it waits there, because a load may have read the
+  cache just before the write.
+- A flush removes the stores that have not committed.
+
+What keeps it small:
+
+- The search compares address bits 11 to 3 only. They are the same before and
+  after translation, so it runs beside the TLB. The load pipe compares the page
+  one cycle later, for one store instead of eight.
+- All older stores have left their address before a load searches. So no answer
+  depends on an unknown address.
+- Bytes of several stores are never put together. Before #191 they were.
+- Page, data and all that is read by place only are in LUT RAM.
+- The data are kept as they were in the register, and shifted when they are
+  read. So they may come before or after the address.
 
 If this one turns out too slow, the data can come one cycle after the
 answer. The model says that costs 0 / 0.1% / 0.2%.
@@ -189,8 +204,8 @@ Each testbench compares the circuit in every cycle with a simple reference,
 on random input and on the corners: full and empty queues, wrong guesses
 inside wrong guesses, traps, and results that are used in the first possible
 cycle. It counts flushes, traps, forwarded loads and cycles without room, and
-fails if one of them never happened. For the queue, rename and the
-reorder buffer there are also [proofs](VERIFICATION.md#formal-proofs).
+fails if one of them never happened. For the ALU queues, rename, the
+reorder buffer and the store queue there are also [proofs](VERIFICATION.md#formal-proofs).
 
 On a machine with Vivado (costs money on AWS, ask first):
 
