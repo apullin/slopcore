@@ -16,7 +16,7 @@ the gates are listed in [`../AGENTS.md`](../AGENTS.md) (`make test`,
 | **Formal proofs** | single units, for every input and any length of time | `make -C sim formal` (this page); CI `.github/workflows/formal.yml` when one of them changes |
 | TestFloat | the FPU against SoftFloat | `scripts/testfloat_fpu_vectors.sh` |
 | **riscv-dv vs Spike** | random programs; every retired instruction compared with Spike | `make -C sim riscv-dv` (this page); nightly/manual CI `.github/workflows/riscv-dv.yml` |
-| **Random programs that fill the window** | the same instructions retire on three builds of the core and on Spike | `make -C sim random-programs` (this page); every pull request, and nightly with Spike |
+| **Our own random programs** | every instruction in every mode, and what is hard for an out-of-order core: the same instructions retire on three builds of the core and on Spike | `make -C sim random-programs` (this page); every pull request, and nightly with Spike |
 
 ## Full regression
 
@@ -111,6 +111,11 @@ two commit traces record by record: program counter, instruction bits,
 privilege, every integer/FP/vector register write, CSR writes, stores,
 and every trap. Both runs must also end the same way (HTIF `tohost` = 1).
 
+It leaves with its Python (#254) once [our own random
+programs](#our-own-random-programs) have run beside it for a week. The
+directed programs of its test list stay; `make -C sim random-directed` runs
+them already.
+
 ```
 testlist.yaml ──> pygen (target slop) ──> test.S ──gcc──> test.elf
                                                               │
@@ -169,7 +174,8 @@ minutes to generate. It installs apt Verilator 5.020 and the pinned
 GCC toolchain of `compliance.yml`, builds Spike with
 `scripts/build_spike.sh`, and caches the toolchain, Spike, and the
 riscv-dv clone with the generator's venv. The step summary lists the
-status counts and every failing (test, seed) with its first divergence;
+status counts and every failing (test, seed) with its first divergence,
+and whatever these programs reached that our own did not;
 the artifact holds `results.csv`, the log and the run directories of
 the failures. A failure reproduces locally with `make -C sim riscv-dv
 TESTS=<test> SEEDS=<seed>`.
@@ -398,7 +404,9 @@ trace; without `--drain` the harness stops at the store, as before.
 ### Comparison rules
 
 `sim/riscv-dv/rdv_trace.py` turns both logs into the same records and
-compares them in order; the first difference is reported:
+compares them in order; the first difference is reported.
+[`tools/random-programs/compare.cpp`](../tools/random-programs/compare.cpp)
+does the same for our own programs, up to the endless loop at their end:
 
 - record kind, pc and instruction bits; privilege for retired
   instructions;
@@ -638,7 +646,8 @@ Findings:
   updates (A is preset; D, whose update must be exact, is random), the
   priority of misaligned against page and access faults, a failing SC
   to a page without write permission, imprecise FS dirtying, WFI in U,
-  ASIDLEN, mixed Svnapot groups.
+  ASIDLEN, mixed Svnapot groups, PMP entries that hide only some page table
+  entries of a Svnapot group (the core may already hold all of it in its TLB).
 
 ### Limits (what this regression does not check yet)
 
@@ -668,38 +677,70 @@ Findings:
 - CI: the workflow has not run on GitHub yet (`workflow_dispatch` needs
   it on the default branch); its steps were replayed on sigil-verify.
 
-## Random programs that fill the window
+## Our own random programs
 
-riscv-dv tests each instruction in many ways, but seldom builds the
-situations in which an out-of-order core goes wrong (#193): these take
-several instructions at the right distance.
-[`tools/random-programs`](../tools/random-programs/generate.cpp) puts its
-programs together from blocks made for one situation each: long chains of
-dependent instructions, wrong guesses inside wrong guesses, loads and stores
-of all sizes in the same 64 bytes, divides next to short instructions,
-traps, interrupts, CSR writes and FENCE.I with a lot of unfinished work
-before them, and code that a store changes.
+[`tools/random-programs`](../tools/random-programs/main.cpp) writes random
+programs, runs them on builds of the core and on Spike, and compares every
+retired instruction. It is C++ and a few seconds of work per program; riscv-dv
+needs Python and minutes. Both run every night for a week, then riscv-dv
+goes (#254).
 
 ```sh
-make -C sim random-programs                    # seeds 1-20, two programs each
+make -C sim random-programs                    # seeds 1-20, three programs each
 make -C sim random-programs SEEDS=7            # one seed again, SEEDS=100-199 for more
 make -C sim random-programs SPIKE=~/opt/spike/bin/spike    # compare with Spike too
+make -C sim random-directed SPIKE=~/opt/spike/bin/spike    # the programs written by hand
 ```
 
-Each seed gives two programs. The first is compared with Spike too. The
-second one reads and writes a test device that counts accesses, and gets
-timer interrupts at any time; Spike has neither. All builds must retire the
-same instructions with the same results, stores and traps: the default core,
-the one with a single lane and the FPGA version. If a program fails, the
-first difference is printed and its files stay in `build/random-programs`.
+Each seed gives three programs:
 
-**A program that misses the hard situations proves nothing.** So the core
-model ([CORE_MODEL.md](CORE_MODEL.md)) replays every trace as the planned
-core with two lanes and 32 instructions in flight, and the run prints how
-often each situation came up. It fails if one never did.
+- **Two that fill the window** ([`generate.cpp`](../tools/random-programs/generate.cpp),
+  #193). An out-of-order core goes wrong where several instructions meet at
+  the right distance. So these are put together from blocks made for one
+  situation each: long chains of dependent instructions, wrong guesses inside
+  wrong guesses, loads and stores of all sizes in the same 64 bytes, divides
+  next to short instructions, traps, interrupts, CSR writes and FENCE.I with
+  a lot of unfinished work before them, and code that a store changes. The
+  second one also reads and writes a test device that counts accesses, and
+  gets timer interrupts at any time; Spike has neither and does not run it.
+- **One with every instruction in every mode**
+  ([`isa.cpp`](../tools/random-programs/isa.cpp), #254), out of 24 or more
+  pieces. Before each, M-mode draws the mode, the page
+  tables (4 KiB, 64 KiB and 2 MiB pages, reserved bits, D bits that the core
+  sets), three PMP entries that may also hide the page tables, the traps and
+  interrupts that go to S-mode, the interrupts that are pending, and
+  `mstatus` (MPRV, SUM, MXR, TVM, TW, TSR, FS, VS). The piece is a stream of
+  random instructions from tables of all that the core has: every size and
+  every way to address memory for vectors, all SEW and LMUL, masks, tail and
+  mask policies, misaligned accesses, illegal instructions, HINTs, CSRs,
+  calls of pages that may not be there. Handlers in M and S read what the
+  trap left behind and go on behind the instruction.
 
-Every pull request runs seeds 1-20. The nightly run (`riscv-dv.yml`) takes
-100 seeds that never change and 100 new ones, with Spike.
+All builds must retire the same instructions with the same results, stores
+and traps: the default core, the one with a single lane and the FPGA version.
+If a program fails, the first difference is printed and its files stay in
+`build/random-programs`. The rules for Spike are those of
+[Comparison rules](#comparison-rules) above, and the programs stay clear of
+the same implementation-defined behaviour.
+
+**A program that misses the hard situations proves nothing**, so both kinds
+are counted, and a run of 20 seeds or more fails if something never happened:
+
+- The core model ([CORE_MODEL.md](CORE_MODEL.md)) replays the first two as
+  the planned core with two lanes and 32 instructions in flight, and the run
+  prints how often each situation came up.
+- For the third, [`coverage.cpp`](../tools/random-programs/coverage.cpp)
+  reads the trace: which instructions and CSRs, each trap from each mode to
+  each mode, each reason for a page fault or an access fault, sizes of pages,
+  SEW and LMUL, rounding modes and flags. All counts are in
+  `build/random-programs/counts.txt`. `COVERS=DIR` counts the traces of
+  another run too (riscv-dv with `--keep`), and fails if only they reached
+  something.
+
+Every pull request runs seeds 1-20, without Spike. The nightly run
+(`riscv-dv.yml`) takes 100 seeds that never change and 100 new ones, with
+Spike, and the twelve [directed programs](#test-list) with two seeds on all three
+builds.
 
 ## What the out-of-order core must promise
 

@@ -518,7 +518,17 @@ struct CsrReg {
   return o + "};\ninline constexpr int kNumCsrs = " + std::to_string(n) + ";\n";
 }
 
-// ---- Names for the trace tools (sim/riscv-dv, which are Python) --------
+// ---- Names for tools/random-programs -----------------------------------
+string names_header(const vector<Reg>& regs) {
+  string o = "// " + kNote + "\n#pragma once\n#include <map>\n\n"
+             "// CSR number to name.\ninline const std::map<int, const char*> kCsrNames = {\n";
+  for (const Reg& r : regs)
+    for (int i = 0; i < r.count; ++i)
+      o += "    {0x" + hex(static_cast<uint64_t>(r.addr + i), 3) + ", \"" + r.name(i) + "\"},\n";
+  return o + "};\n";
+}
+
+// ---- Names for sim/riscv-dv, in Python until it goes (#254) ------------
 string trace_names(const vector<Reg>& regs) {
   string o = "# " + kNote + "\n\"\"\"CSR number to name.\"\"\"\n\nCSR_NAMES = {\n";
   for (const Reg& r : regs)
@@ -592,6 +602,7 @@ int main(int argc, char** argv) {
   const std::pair<const char*, string> files[] = {
       {"sw/sdk/include/slop_csr.h", c_header(regs)},
       {"tb/cpp/csr_desc.h", tb_table(regs)},
+      {"tools/random-programs/csr_names.h", names_header(regs)},
       {"sim/riscv-dv/csr_names.py", trace_names(regs)},
       {"docs/CSRS.md", markdown(regs, intro)},
   };

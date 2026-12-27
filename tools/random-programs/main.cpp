@@ -1,14 +1,24 @@
 // Runs random programs on builds of the core and on Spike.
 //
-//   random-programs [seeds=1-20] [jobs=2] [out=DIR] [spike=PATH] SIMULATOR...
+//   random-programs [seeds=1-20] [jobs=2] [out=DIR] [spike=PATH] [directed=DIR]
+//                   [covers=DIR] SIMULATOR...
 //
-// Two programs for each seed. The first runs on every simulator (builds of
-// core_tb), and on Spike if there is one. The second also uses the test
-// device and is interrupted by a timer at random times. All must retire the
-// same instructions with the same results. What the timer adds is left out.
+// Three programs for each seed:
+// - one that fills the window of an out-of-order core,
+// - one like it that also uses the test device and is interrupted by a timer
+//   at random times (never on Spike),
+// - one with every instruction and every kind of trap, in every mode.
+// With directed=DIR instead the programs of that folder (kDirected), which
+// draw their numbers from the seed themselves.
 //
-// The hard cases that happened are counted (measure.cpp), and the run fails
-// if one never did. The files of a program that fails stay in DIR.
+// Each runs on every simulator (builds of core_tb), and on Spike if there is
+// one. All must retire the same instructions with the same results.
+//
+// What happened is counted (measure.cpp, coverage.cpp), and a run of 20 seeds
+// or more fails if something that must happen never did. All counts are in
+// DIR/counts.txt, next to the files of the programs that fail. covers=DIR
+// also counts the traces (dut.trace) in that folder, names what only they
+// reached, and fails if there is anything.
 #include <algorithm>
 #include <atomic>
 #include <cinttypes>
@@ -29,15 +39,36 @@ using std::to_string;
 struct Options {
   uint64_t first = 1, last = 20;
   int jobs = 2;
-  string out = "build/random-programs", spike;
+  string out = "build/random-programs", spike, directed, covers, gcc = "riscv64-unknown-elf-gcc";
   std::vector<string> simulators;
 };
 
-// The ISA string must not promise less than the programs use.
-const char kMarch[] = "rv64gc_zba_zbb_zbc_zbs_zbkb_zcb";
-const char kSpike[] = " --isa=rv64gc_zba_zbb_zbc_zbs_zbkb_zcb_zicntr --priv=msu --triggers=0"
-                      " --pmpregions=16 --pmpgranularity=4 --instructions=20000000 -l --log-commits";
+
+// Spike as the core is, docs/VERIFICATION.md. It counts up to 5,000 of
+// --instructions for each trap.
+const char kSpike[] =
+    " --isa=rv64imafdcbv_zicsr_zifencei_zicntr_zbc_zbkb_zbkc_zbkx_zkne_zknd_zknh_zicond_zcb_zvl512b_svnapot_svadu"
+    " --priv=msu --triggers=0 --pmpregions=16 --pmpgranularity=4 --wfi-as-nop"
+    " --instructions=100000000 -l --log-commits";
 const char kBus[] = " --mem-lat 1:6 --mem-gap 2 --mem-ready 70";
+
+// The programs written by hand, and what defines a variant of one.
+const struct { const char *name, *file, *defines; } kDirected[] = {
+    {"bitmanip_crypto", "slop_bitmanip_crypto_test.S", ""},
+    {"hint", "slop_hint_test.S", ""},
+    {"pmp", "slop_pmp_test.S", ""},
+    {"pmp_whole64", "slop_pmp_test.S", " -DPMP_WHOLE64"},
+    {"priv", "slop_priv_test.S", ""},
+    {"vector", "slop_vector_test.S", ""},
+    {"vf_nanbox", "slop_vf_nanbox_test.S", ""},
+    {"vfcvt_sew16", "slop_vfcvt_sew16_test.S", ""},
+    {"viota", "slop_viota_test.S", ""},
+    {"viota_sweep", "slop_viota_test.S", " -DVIOTA_SWEEP=1"},
+    {"viota_vstart", "slop_viota_test.S", " -DVIOTA_VSTART=1"},
+    {"viota_overlap", "slop_viota_test.S", " -DVIOTA_OVERLAP=1"},
+};
+constexpr size_t kGenerated = 3;  // programs for a seed, without directed=
+constexpr uint64_t kEnough = 20;  // seeds in which everything must happen
 
 bool Call(const string& command) { return std::system(command.c_str()) == 0; }
 
@@ -49,56 +80,90 @@ string LastLine(const string& path) {
   return last;
 }
 
-// Runs one program everywhere; returns what went wrong.
-string Program(const Options& o, uint64_t seed, bool device, Counts* counts) {
-  const string base = o.out + "/" + to_string(seed) + (device ? "-device" : "");
-  std::ofstream(base + ".S") << Generate(seed, device);
-  const char* gcc = std::getenv("RISCV_GCC");
-  if (!Call(string(gcc ? gcc : "riscv64-unknown-elf-gcc") + " -march=" + kMarch +
-            " -mabi=lp64 -static -mcmodel=medany -nostdlib -nostartfiles -Wl,-n,-Ttext=0x80000000 " + base +
-            ".S -o " + base + ".elf"))
-    return "  does not assemble\n";
+// Runs program `which` of a seed everywhere; returns what went wrong.
+string Program(const Options& o, uint64_t seed, size_t which, Counts* counts, Coverage* coverage) {
+  const bool device = o.directed.empty() && which == 1, isa = o.directed.empty() && which == 2;
+  const string name =
+      to_string(seed) + (!o.directed.empty() ? string("-") + kDirected[which].name : device ? "-device" : isa ? "-isa" : "");
+  const string base = o.out + "/" + name;
+  string source = base + ".S", flags;
+  if (!o.directed.empty()) {
+    source = o.directed + "/" + kDirected[which].file;
+    flags = " -Wl,--no-relax -DRDV_SEED=" + to_string(seed) + kDirected[which].defines;
+  } else {
+    std::ofstream(source) << (isa ? GenerateIsa(seed) : GenerateWindow(seed, device));
+  }
+  if (!Call(o.gcc + kMarch + " -static -mcmodel=medany -nostdlib -nostartfiles" +
+            " -Wl,-n,--no-warn-rwx-segments,-Ttext=0x80000000,--section-start=.pages=0x8040a000" + flags +
+            " " + source + " -o " + base + ".elf"))
+    return "FAIL " + name + "\n  does not assemble\n";
 
   string wrong;
   Run first;
-  auto check = [&](const string& name, const Run& run, bool ended) {
-    if (!ended) wrong += "  " + name + ": did not reach the end\n";
-    const string difference = Compare(first, run, name == "Spike");
-    if (!difference.empty()) wrong += "  " + name + ": " + difference + "\n";
+  auto check = [&](const string& where, const Run& run, bool ended) {
+    if (!ended) wrong += "  " + where + ": did not reach the end\n";
+    const string difference = Compare(first, run, where == "Spike");
+    if (!difference.empty()) wrong += "  " + where + ": " + difference + "\n";
   };
   for (const string& simulator : o.simulators) {
-    const string name = simulator.substr(simulator.rfind('/') + 1), file = base + "." + name;
+    const string where = simulator.substr(simulator.rfind('/') + 1), file = base + "." + where;
     const bool passed =
-        Call(simulator + " " + base + ".elf 3000000 --drain 64 +slop_trace=" + file + ".trace" + kBus +
+        Call(simulator + " " + base + ".elf 5000000 --drain 64 +slop_trace=" + file + ".trace" + kBus +
              " --mem-seed " + to_string(seed) + (device ? " --irq-timer-every 300" : "") + " > " + file +
              ".log 2>&1");
-    if (!passed) wrong += "  " + LastLine(file + ".log") + "\n";
+    if (!passed) wrong += "  " + where + ": " + LastLine(file + ".log") + "\n";
     bool ended;
     const Run run = ReadCore(file + ".trace", device, &ended);
     if (&simulator == &o.simulators[0]) {
       first = run;
-      *counts = Measure(base + ".elf", file + ".trace", base + ".packed");
-      if (counts->empty()) wrong += "  the core model cannot read the trace\n";
+      if (isa) Cover(run, coverage);
+      if (!isa && o.directed.empty()) {
+        *counts = Measure(base + ".elf", file + ".trace", base + ".packed");
+        if (counts->empty()) wrong += "  the core model cannot read the trace\n";
+      }
     }
-    check(name, run, ended);
+    check(where, run, ended);
   }
   if (!o.spike.empty() && !device) {
-    if (!Call(o.spike + kSpike + " --log=" + base + ".spike " + base + ".elf")) wrong += "  Spike failed\n";
+    if (!Call(o.spike + kSpike + " --log=" + base + ".spike " + base + ".elf > " + base + ".spike.log 2>&1"))
+      wrong += "  Spike: " + LastLine(base + ".spike.log") + "\n";
     bool ended;
     const Run run = ReadSpike(base + ".spike", &ended);
     check("Spike", run, ended);
     (*counts)["instructions compared with Spike"] = run.size();
   }
-  if (wrong.empty())
-    for (const auto& f : std::filesystem::directory_iterator(o.out))
-      if (f.path().string().compare(0, base.size() + 1, base + ".") == 0) std::filesystem::remove(f.path());
-  return wrong;
+  if (!wrong.empty()) return "FAIL " + name + "\n" + wrong;
+  for (const auto& f : std::filesystem::directory_iterator(o.out))
+    if (f.path().string().compare(0, base.size() + 1, base + ".") == 0) std::filesystem::remove(f.path());
+  return "";
+}
+
+// Names what only the traces in o.covers reached.
+bool CoversOthers(const Options& o, const Counts& ours) {
+  Coverage others;
+  for (const auto& f : std::filesystem::recursive_directory_iterator(o.covers)) {
+    bool ended;
+    if (f.path().filename() == "dut.trace") Cover(ReadCore(f.path().string(), false, &ended), &others);
+  }
+  const Counts theirs = Name(others, o.gcc, o.out + "/names");
+  std::ofstream list(o.out + "/counts-others.txt");
+  size_t missing = 0;
+  for (const auto& [what, count] : theirs) {
+    list << count << "\t" << what << "\n";
+    if (count == 0 || (ours.count(what) && ours.at(what) > 0)) continue;
+    std::printf("only in %s: %s, %" PRIu64 " times\n", o.covers.c_str(), what.c_str(), count);
+    missing++;
+  }
+  std::printf("%zu kinds of instructions and situations in %s, %zu of them not in ours\n", theirs.size(),
+              o.covers.c_str(), missing);
+  return !theirs.empty() && missing == 0;
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
   Options o;
+  if (const char* gcc = std::getenv("RISCV_GCC")) o.gcc = gcc;
   for (int i = 1; i < argc; i++) {
     const string a = argv[i], value = a.substr(a.find('=') + 1);
     if (a.rfind("seeds=", 0) == 0) {
@@ -111,30 +176,40 @@ int main(int argc, char** argv) {
       o.out = value;
     } else if (a.rfind("spike=", 0) == 0) {
       o.spike = value;
+    } else if (a.rfind("directed=", 0) == 0) {
+      o.directed = value;
+    } else if (a.rfind("covers=", 0) == 0) {
+      o.covers = value;
     } else {
       o.simulators.push_back(a);
     }
   }
   if (o.simulators.empty() || o.last < o.first) {
-    std::fprintf(stderr, "random-programs [seeds=1-20] [jobs=2] [out=DIR] [spike=PATH] SIMULATOR...\n");
+    std::fprintf(stderr, "random-programs [seeds=1-20] [jobs=2] [out=DIR] [spike=PATH] [directed=DIR]"
+                         " [covers=DIR] SIMULATOR...\n");
     return 2;
   }
   std::filesystem::create_directories(o.out);
 
-  std::atomic<uint64_t> next{2 * o.first};
+  const size_t each = o.directed.empty() ? kGenerated : std::size(kDirected);
+  const size_t programs = each * size_t(o.last - o.first + 1);
+  std::atomic<size_t> next{0};
   std::mutex mutex;
   Counts total;
+  Coverage coverage;
   int failed = 0;
   auto work = [&] {
-    for (uint64_t i; (i = next++) < 2 * (o.last + 1);) {
+    for (size_t i; (i = next++) < programs;) {
       Counts counts;
-      const string wrong = Program(o, i / 2, i % 2, &counts);
+      Coverage covered;
+      const string wrong = Program(o, o.first + i / each, i % each, &counts, &covered);
       const std::lock_guard<std::mutex> lock(mutex);
+      Add(covered, &coverage);
       for (const auto& [what, count] : counts)
         total[what] = what == kLongest ? std::max(total[what], count) : total[what] + count;
       if (wrong.empty()) continue;
       failed++;
-      std::printf("FAIL seed %" PRIu64 "%s\n%s", i / 2, i % 2 ? ", with the device" : "", wrong.c_str());
+      std::printf("%s", wrong.c_str());
       std::fflush(stdout);
     }
   };
@@ -142,12 +217,29 @@ int main(int argc, char** argv) {
   for (int i = 0; i < o.jobs; i++) pool.emplace_back(work);
   for (std::thread& t : pool) t.join();
 
-  bool all = !total.empty();
-  for (const auto& [what, count] : total) {
-    std::printf("%10" PRIu64 "  %s%s\n", count, what.c_str(), count ? "" : ": NEVER HAPPENED");
-    all &= count > 0;
+  bool all = true;
+  const bool enough = o.last - o.first + 1 >= kEnough;
+  auto report = [&](const string& what, uint64_t count) {
+    std::printf("%10" PRIu64 "  %s%s\n", count, what.c_str(), count || !enough ? "" : ": NEVER HAPPENED");
+    all &= count > 0 || !enough;
+  };
+  for (const auto& [what, count] : total) report(what, count);
+  if (o.directed.empty()) {
+    const Counts counts = Name(coverage, o.gcc, o.out + "/names");
+    std::ofstream list(o.out + "/counts.txt");
+    for (const auto& [what, count] : counts) list << count << "\t" << what << "\n";
+    // Too many to print: only how many there are, and those that are missing.
+    std::vector<string> must = IsaInstructions();
+    for (const string& what : MustHappen()) must.push_back(what);
+    size_t reached = 0;
+    for (const string& what : must) {
+      if (counts.count(what)) reached++;
+      else if (enough) report(what, 0);
+    }
+    std::printf("%zu of %zu kinds of instructions, CSRs and situations\n", reached, must.size());
+    if (!o.covers.empty()) all &= CoversOthers(o, counts);
   }
-  std::printf("random programs: %" PRIu64 " on %zu builds%s, %d failed\n", 2 * (o.last - o.first + 1),
-              o.simulators.size(), o.spike.empty() ? "" : " and Spike", failed);
+  std::printf("random programs: %zu on %zu builds%s, %d failed\n", programs, o.simulators.size(),
+              o.spike.empty() ? "" : " and Spike", failed);
   return failed || !all;
 }
