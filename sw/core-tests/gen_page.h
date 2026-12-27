@@ -64,10 +64,10 @@ const char kPageDriver[] = R"(_start:
     csrw medeleg, x0
     csrw mideleg, x0
     li t1, (1 << 7)
-    csrw mie, t1                   // MTIE (taken in S)
+    csrw mie, t1                   // MTIE (taken in S and U)
     li t1, 7
     csrw mcounteren, t1            // S reads cycle/time/instret
-    li s9, 0                       // mode 0 = M, 1 = S
+    li s9, 0                       // mode 0 = M, 1 = S, 2 = U
 run_mode:
     call init_data
 {CLEAR}
@@ -110,7 +110,7 @@ mismatch:
     sd t1, 0(t2)
 1:  j 1b
 
-// data: 16 pages from DATA, first 1 KiB of each, copied from the
+// data: 16 pages from DATA, the start of each, copied from the
 // pristine image (data_img); word j of page p is a pointer (to a word
 // with the same property) when j % 8 == 0
 init_data:
