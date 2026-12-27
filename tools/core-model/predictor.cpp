@@ -23,6 +23,12 @@ void Count(int8_t* c, bool up, int low, int high) {
 }
 
 void PredictDirection(const Predictor& p, const Inst& x, Guess* g) {
+  if (p.kind == Predictor::kAhead) {
+    g->base = uint32_t(p.ahead.next);
+    g->other_taken = p.ahead.path & 1;
+    g->taken = p.ahead.Guess(x.pc);
+    return;
+  }
   const uint64_t pc = x.pc >> 1;
   g->base = (p.kind == Predictor::kGshare ? pc ^ p.recent : pc) & (p.base.size() - 1);
   g->taken = p.base[g->base] >= 2;
@@ -75,7 +81,10 @@ Predictor MakePredictor(const PredictorConfig& cfg) {
     std::exit(2);
   }
   p.kind = Predictor::kCounters;
-  if (kind == "perfect") p.kind = Predictor::kPerfect;
+  if (kind == "ahead") {
+    p.kind = Predictor::kAhead;
+    p.ahead = Bpred(n);
+  } else if (kind == "perfect") p.kind = Predictor::kPerfect;
   else if (kind == "gshare") p.kind = Predictor::kGshare;
   else if (kind == "tage") p.lengths = {6, 18, 54, 128};
   else if (kind == "tagebig") p.lengths = {5, 12, 27, 54, 110, 200};
@@ -103,6 +112,11 @@ Guess Predict(Predictor* p, const Inst& x) {
     if (p->kind != Predictor::kPerfect) {
       PredictDirection(*p, x, &g);
       p->recent = p->recent << 1 | x.taken;
+      if (p->kind == Predictor::kAhead) {
+        p->ahead.Give(x.taken);
+        p->ahead.start = x.next;
+        p->ahead.LookUp();
+      }
       if (p->kind == Predictor::kTage) {
         p->history.push_back(x.taken);
         if (p->history.size() > 4096) p->history.erase(p->history.begin(), p->history.begin() + 2048);
@@ -123,8 +137,9 @@ Guess Predict(Predictor* p, const Inst& x) {
   return g;
 }
 
-bool LooksTaken(const Predictor& p, const Inst& x) {
+bool LooksTaken(const Predictor& p, const Inst& x, bool second) {
   if (x.cls != kBranch) return x.cls == kJal || x.ret;
+  if (p.kind == Predictor::kAhead) return p.ahead.Guess(x.pc, second);
   if (p.kind == Predictor::kPerfect) return x.taken;
   Guess g;
   PredictDirection(p, x, &g);
@@ -133,6 +148,11 @@ bool LooksTaken(const Predictor& p, const Inst& x) {
 
 void Train(Predictor* p, const Inst& x, const Guess& g) {
   if (x.cls != kBranch || p->kind == Predictor::kPerfect) return;
+  if (p->kind == Predictor::kAhead) {
+    p->ahead.Train(g.base, g.other_taken, x.taken, g.wrong);
+    p->ahead.TrainFast(x.pc, x.taken);
+    return;
+  }
   if (g.provider < 0) {
     Count(&p->base[g.base], x.taken, 0, 3);
   } else {

@@ -6,12 +6,14 @@
 #include <string>
 #include <vector>
 
+#include "bpred.h"
 #include "trace.h"
 
 struct PredictorConfig {
   // perfect, counters:N, gshare:N, tage:N (4 tagged tables of N, 6 to 128
-  // branches of history) or tagebig:N (6 tables, 5 to 200).
-  std::string direction = "counters:64";
+  // branches of history), tagebig:N (6 tables, 5 to 200) or ahead:N, the
+  // predictor of rtl/core/slop_bpred.sv (2 tables of N, looked up early).
+  std::string direction = "ahead:2048";
   int indirect = 0;  // indirect jumps: 0 not predicted, 1 last target, 2 path history
   int returns = 4;   // return stack entries
 };
@@ -23,7 +25,7 @@ struct TaggedEntry {
 };
 
 struct Predictor {
-  enum Kind { kPerfect, kCounters, kGshare, kTage } kind;
+  enum Kind { kPerfect, kCounters, kGshare, kTage, kAhead } kind;
   int indirect;
   std::vector<int8_t> base;                       // two-bit counters, 0..3
   std::vector<std::vector<TaggedEntry>> tables;   // TAGE
@@ -37,6 +39,7 @@ struct Predictor {
   struct Target { uint64_t pc = ~UINT64_C(0), to = 0; };
   std::vector<Target> last, near_path, far_path;  // indirect jumps
   uint64_t path = 0;                              // hash of recent indirect targets
+  Bpred ahead;                                    // kAhead
 };
 
 // What a guess was based on; training needs the same entries later.
@@ -46,7 +49,7 @@ struct Guess {
   int8_t provider = -1;
   bool provider_taken = false, other_taken = false;
   bool fresh = false;  // the entry has not been right often enough yet
-  uint32_t base;      // index of the two-bit counter
+  uint32_t base;      // index of the two-bit counter; ahead: number of the branch
   uint32_t index[6];  // and of the entries in the history tables
   int16_t tag[6];
 };
@@ -56,7 +59,8 @@ Predictor MakePredictor(const PredictorConfig& cfg);
 // really happened: a wrong path is flushed and they are restored.
 Guess Predict(Predictor* p, const Inst& x);
 // Whether fetch would leave the straight line at x now. Changes nothing.
-bool LooksTaken(const Predictor& p, const Inst& x);
+// `second`: another branch comes before it in the same cycle.
+bool LooksTaken(const Predictor& p, const Inst& x, bool second = false);
 // Trains the direction tables, when the branch executes or retires.
 void Train(Predictor* p, const Inst& x, const Guess& g);
 

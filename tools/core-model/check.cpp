@@ -145,7 +145,7 @@ int CheckPredictors() {
     std::printf("FAIL %s: %d wrong guesses, expected %d\n", what, wrong, expected);
   };
   expect("counters, loop of 7", WrongLate({"counters:64", 0, 4}, LoopOfSeven), 100);
-  for (const char* name : {"gshare:4096", "tage:256", "tage:4096", "tagebig:1024"})
+  for (const char* name : {"gshare:4096", "tage:256", "tage:4096", "tagebig:1024", "ahead:2048"})
     expect(name, WrongLate({name, 0, 4}, LoopOfSeven), 0);
   expect("last target, 3 targets", WrongLate({"counters:64", 1, 4}, JumpToOneOfThree), 700);
   expect("path history, 3 targets", WrongLate({"counters:64", 2, 4}, JumpToOneOfThree), 0);
@@ -173,7 +173,7 @@ const std::vector<std::string> kInOrderSteps = {
     "dcache=4,16,64",
     "returns=1,4,16",
     "indirect=0,1,2",
-    "pred=counters:64,tage:1024,perfect",
+    "pred=counters:64,ahead:2048,tage:1024,perfect",
 };
 
 const std::vector<std::string> kSteps = {
@@ -270,7 +270,10 @@ int Check(const std::vector<Trace>& traces) {
   }
   for (const Trace& t : traces) {
     if (!t.marked) continue;  // cut out: the RTL started it with warm caches
-    const Result r = Run(t, FromPreset("today"));
+    // These traces come from the core before its direction predictor (#180).
+    Config c = FromPreset("today");
+    Set(&c, "pred", "counters:64");
+    const Result r = Run(t, c);
     const double diff = double(r.cycles[0]) / double(r.rtl[0]) - 1;
     std::printf("%s: in-order model %" PRIu64 " cycles, RTL %" PRIu64 "\n", t.name.c_str(),
                 r.cycles[0], r.rtl[0]);

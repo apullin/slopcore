@@ -188,6 +188,7 @@ Result RunInOrder(const Trace& t, const InOrderConfig& cfg) {
   r.retire.assign(n, 0);
 
   Predictor pred = MakePredictor(cfg.pred);
+  const bool timed = pred.kind == Predictor::kAhead;  // runs cycle by cycle, like the RTL
   std::vector<Guess> guess(n);
   Bus bus;
   bus.lat = cfg.mem.lat;
@@ -205,6 +206,7 @@ Result RunInOrder(const Trace& t, const InOrderConfig& cfg) {
   bool pending = false, drop = false;   // request on its way / not wanted any more
   int pending_slot = 0;
   bool wrong_path = false;
+  uint64_t lost_pc = 0;                 // where fetch is on the wrong path
   uint64_t stray = 0;                   // next doubleword of the wrong path
   int strays = 0;                       // how many more the front end has room for
   uint64_t stray_target = kNever;       // wrong target on its way
@@ -232,6 +234,9 @@ Result RunInOrder(const Trace& t, const InOrderConfig& cfg) {
   size_t region = 0;
 
   for (uint64_t now = 1; retired < n; now++) {
+    BpredIn step;
+    std::vector<bool> handed;           // branches from IF to ID: the guesses
+    step.pc = wrong_path ? lost_pc : f < n ? in[f].pc : 0;
     // ---- MEM ----
     Access op, next;
     size_t op_index = kNever;
@@ -289,6 +294,20 @@ Result RunInOrder(const Trace& t, const InOrderConfig& cfg) {
       }
     }
 
+    if (timed && !stall) {
+      step.mem_go = true;
+      for (const Issued& s : ex) {
+        if (in[s.index].cls != kBranch) continue;
+        if (s.ex == p) {
+          step.done = true;
+          step.taken = in[s.index].taken;
+          step.wrong = guess[s.index].wrong;
+        } else if (s.ex + 1 == p) {
+          step.mem_pc = in[s.index].pc;
+        }
+      }
+    }
+
     // ---- WB ----
     if (!stall) {
       while (!ex.empty() && ex.front().ex + cfg.load == p) {
@@ -330,7 +349,7 @@ Result RunInOrder(const Trace& t, const InOrderConfig& cfg) {
         if (i + 1 < n && in[i + 1].trap) trap_p = p + 1 + cfg.load + 1;
         if (x.cls == kCsr && x.insn >> 20 == 0x180) asid = x.aux >> 44 & 0xffff;
         // The counters learn when a branch leaves EX.
-        Train(&pred, x, guess[i]);
+        if (!timed) Train(&pred, x, guess[i]);
         older = &x;
         id.pop_front();
         issued++;
@@ -407,7 +426,7 @@ Result RunInOrder(const Trace& t, const InOrderConfig& cfg) {
           x.cls != kJalr && x.next == x.pc + x.len) {
         const uint64_t end = (in[f + 1].pc + in[f + 1].len - 1) >> 3, base = x.pc >> 3;
         if (end == base || (end == base + 1 && !last_dw && have[1]))
-          taken_seen = LooksTaken(pred, in[f + 1]);
+          taken_seen = LooksTaken(pred, in[f + 1], x.cls == kBranch);
       }
       size_t g = f;
       if (complete) {
@@ -421,7 +440,13 @@ Result RunInOrder(const Trace& t, const InOrderConfig& cfg) {
             if (end > base + 1 || (end == base + 1 && (last_dw || !have[1]))) break;
           }
           if (stall || redirect || given >= room) break;
-          guess[g] = Predict(&pred, y);
+          if (timed && y.cls == kBranch) {
+            guess[g].taken = pred.ahead.Guess(y.pc, !handed.empty());
+            guess[g].wrong = guess[g].taken != y.taken;
+            handed.push_back(guess[g].taken);
+          } else {
+            guess[g] = Predict(&pred, y);
+          }
           given++;
           g++;
           const bool predicted_taken =
@@ -430,6 +455,7 @@ Result RunInOrder(const Trace& t, const InOrderConfig& cfg) {
           id.push_back({g - 1, now + 1 + cfg.front});
           if (guess[g - 1].wrong || y.cls == kSystem || (g < n && in[g].trap)) {
             wrong_path = true;
+            lost_pc = y.pc + y.len;
             strays = 0;
             if (y.cls == kBranch && guess[g - 1].wrong) {
               // Fetch goes on at the wrong address until EX notices.
@@ -502,6 +528,12 @@ Result RunInOrder(const Trace& t, const InOrderConfig& cfg) {
       ic.lookup = stray++ >> (kLineShift - 3);
       strays--;
       pending = drop = true;
+    }
+    if (timed) {
+      step.redirect = redirect;
+      step.trap = redirect && p == trap_p;
+      pred.ahead.Clock(step);
+      for (bool taken : handed) pred.ahead.Give(taken);
     }
     if (redirect) {
       if (p == trap_p) trap_p = kNever;

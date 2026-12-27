@@ -66,6 +66,7 @@ CORE_RTL := $(PKG) $(RTL)/slop_cache_pkg.sv $(RTL)/slop_regfile.sv \
             $(RTL)/slop_rvc.sv \
             $(RTL)/slop_decoder.sv \
             $(RTL)/slop_pmp.sv $(RTL)/slop_csr.sv $(RTL)/slop_mmu.sv \
+            $(RTL)/slop_bpred.sv \
             $(RTL)/slop_core.sv
 # L1 caches + CPU wrapper (slop_cpu is the harness top).
 CACHE_RTL := $(RTL)/slop_cache_pkg.sv $(RTL)/slop_sram_sp.sv \
@@ -101,12 +102,12 @@ TESTS    := rv64i_directed rv64m_directed md_directed md_irq_directed md_kill_di
             irq_mie_io_sweep_directed fs_dirty_load_directed spec_fetch_io_directed \
             store_buffer_directed shift_directed
 
-.PHONY: core-single all alu muldiv muldiv_mc decoder regfile csr csr-desc plic mmu fpu fpu-ds1 bext crypto_pipe rvc vec vec-xinit icache dcache core core-par core-quick core-quick-fpga core-par-fpga core-par-fpga-nocache core-ds1 core-xinit sw coverage clean riscv-tests riscv-dv \
+.PHONY: core-single all alu muldiv muldiv_mc decoder regfile csr csr-desc plic mmu fpu fpu-ds1 bext crypto_pipe bpred rvc vec vec-xinit icache dcache core core-par core-quick core-quick-fpga core-par-fpga core-par-fpga-nocache core-ds1 core-xinit sw coverage clean riscv-tests riscv-dv \
         core-mdcomb srammacro directed-bins \
         axibridge fpgatop-quick fpgatop-aes-reset fpgatop-f2-quick fpgatop fpgatop-rvtests fpgatop-hello \
         fpgaocl-quick fpgaocl examples examples-bins crypto-header fpgatop-examples fpgatop-f2-examples \
         crypto-lib crypto-lib-files crypto-lib-secrets $(addprefix crypto-lib-trace-,0 1 2 3)
-all: alu muldiv muldiv_mc decoder regfile csr plic mmu fpu fpu-ds1 bext crypto_pipe rvc vec vec-xinit icache dcache core core-ds1 core-single core-mdcomb core-xinit srammacro axibridge fpgatop-quick fpgatop-aes-reset fpgatop-f2-quick fpgatop-f2-examples fpgaocl-quick \
+all: alu muldiv muldiv_mc decoder regfile csr plic mmu fpu fpu-ds1 bext crypto_pipe bpred rvc vec vec-xinit icache dcache core core-ds1 core-single core-mdcomb core-xinit srammacro axibridge fpgatop-quick fpgatop-aes-reset fpgatop-f2-quick fpgatop-f2-examples fpgaocl-quick \
      examples crypto-header crypto-lib fpgatop-example-hello fpgatop-example-timer_irq coverage
 
 ## ---- Stage gate: upstream riscv-tests (not part of `all`) -------------
@@ -308,6 +309,17 @@ $(BUILD)/bext_tb: $(ROOT)/tb/cpp/bext_tb.cpp $(ROOT)/tb/cpp/bext_golden.h \
 
 bext: $(BUILD)/bext_tb
 	cd $(BUILD) && COV_FILE=cov_bext.dat ./bext_tb
+
+## ---- Direction predictor unit test (#180) ---------------------------------
+# Against the predictor of the core model, cycle by cycle.
+BPRED_REF := $(ROOT)/tools/core-model/bpred.h
+$(BUILD)/bpred_tb: $(ROOT)/tb/cpp/bpred_tb.cpp $(BPRED_REF) $(RTL)/slop_bpred.sv | $(BUILD) $(OBJ)
+	$(VERILATOR) $(VFLAGS) $(OBJ)/bpred -CFLAGS -I$(abspath $(ROOT)/tools/core-model) \
+	  --top-module slop_bpred -o $(abspath $(BUILD)/bpred_tb) $(RTL)/slop_bpred.sv \
+	  $(abspath $(ROOT)/tb/cpp/bpred_tb.cpp)
+
+bpred: $(BUILD)/bpred_tb
+	cd $(BUILD) && COV_FILE=cov_bpred.dat ./bpred_tb
 
 CRYPTO_RTL := $(RTL)/slop_bext_pkg.sv $(RTL)/slop_aes.sv $(RTL)/slop_clmul.sv \
               $(RTL)/slop_crypto_pipe.sv
