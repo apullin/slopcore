@@ -112,6 +112,7 @@ module slop_csr #(
     input  wire [1:0]  pmp_priv_b_i,
     input  wire        pmp_wide_b_i,  // 8-byte access: two 4-byte PMP words
     output logic       pmp_allow_b_o,
+    output logic       pmp_page_b_o,  // and so is the whole 4 KiB page (for the out-of-order core)
     input  wire [63:0] pmp_addr_c_i,
     input  wire [1:0]  pmp_acc_c_i,
     input  wire [1:0]  pmp_priv_c_i,
@@ -671,7 +672,7 @@ module slop_csr #(
     return allow;
   endfunction
 
-  // Whether the PMP allows instruction fetch from all of a page. The
+  // Whether the PMP allows an access of one kind to all of a page. The
   // lowest-numbered entry that matches any byte of the page must match
   // all of it and permit. An entry may be taken to match when it does
   // not (a TOR entry whose bounds cross inside the page): that only
@@ -680,6 +681,7 @@ module slop_csr #(
   /* verilator lint_off UNUSEDSIGNAL */
   function automatic logic pmp_page_ok(
       input logic [43:0] page,
+      input logic [1:0]  acc,
       input logic [1:0]  priv);
     logic [53:0] enc, napot_mask;
     logic [15:0] gt, eq, lo0, any, full, perm, first;
@@ -712,7 +714,7 @@ module slop_csr #(
           full[i] = same && (&enc[8:0]);                            // at least 4 KiB
         end
       endcase
-      perm[i] = ((priv == PRIV_M) && !pmpcfg_q[i][7]) || pmpcfg_q[i][2];
+      perm[i] = ((priv == PRIV_M) && !pmpcfg_q[i][7]) || pmpcfg_q[i][{1'b0, acc}];
     end
     for (int i = 0; i < 16; i++) begin
       first[i] = any[i] && ((any & ((16'd1 << i) - 16'd1)) == 16'd0);
@@ -743,9 +745,10 @@ module slop_csr #(
         .allow_o({pmp_allow_a_o, pmp_allow_c_o, pmp_allow_b_o}),
         .block_o(block));
     assign pmp_allow_d_o = block[2];
+    assign pmp_page_b_o = block[0];
     /* verilator lint_off UNUSEDSIGNAL */
     logic unused_pmp;
-    assign unused_pmp = ^{pmp_page_d_i, block[1:0]};
+    assign unused_pmp = ^{pmp_page_d_i, block[1]};
     /* verilator lint_on UNUSEDSIGNAL */
 `ifndef SYNTHESIS
     // Every verdict handed out equals the one worked out in the cycle.
@@ -768,7 +771,8 @@ module slop_csr #(
     assign pmp_allow_a_o = pmp_check(pmp_addr_a_i, pmp_acc_a_i, pmp_priv_a_i, 1'b0);
     assign pmp_allow_b_o = pmp_check(pmp_addr_b_i, pmp_acc_b_i, pmp_priv_b_i, pmp_wide_b_i);
     assign pmp_allow_c_o = pmp_check(pmp_addr_c_i, pmp_acc_c_i, pmp_priv_c_i, pmp_wide_c_i);
-    assign pmp_allow_d_o = pmp_page_ok(pmp_page_d_i, pmp_priv_a_i);
+    assign pmp_allow_d_o = pmp_page_ok(pmp_page_d_i, 2'd2, pmp_priv_a_i);
+    assign pmp_page_b_o = pmp_page_ok(pmp_addr_b_i[55:12], pmp_acc_b_i, pmp_priv_b_i);
     assign pmp_rdy_o = 3'b111;
     logic unused_pmp;
     assign unused_pmp = ^pmp_vld_i;
