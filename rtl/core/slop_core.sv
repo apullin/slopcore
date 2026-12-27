@@ -1628,6 +1628,9 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
       .rdata_o    (mem_rdata),
       .complete_i (mem_completes),
       .trap_i     (trap_take),
+      .store_i    (1'b0),
+      .store_pa_i ('0),
+      .store_bytes_i ('0),
       .sc_ok_o    (sc_success)
   );
 
