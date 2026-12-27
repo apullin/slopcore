@@ -32,6 +32,12 @@ static Kind KindOf(int op) {
   if (op < 64) return op & 4 ? kDiv : kMul;
   return op >= 64 + 29 && op <= 64 + 31 ? kClmul : kShort;
 }
+// Encoded like an ADDI, so decode gives them a constant: bit counts, AES64IM,
+// AES64KS1I and SHA. Only AES64KS1I uses it.
+static bool HasKonst(int op) {
+  const int b = op - 64;
+  return (b >= 11 && b <= 16) || b == 48 || b == 49 || (b >= 51 && b <= 58);
+}
 static uint64_t Eval(int op, uint64_t a, uint64_t b) {
   return op < 64 ? Golden(op & 7, op >> 3 & 1, a, b) : gold::eval(op & 63, a, b);
 }
@@ -156,10 +162,10 @@ struct World {
       for (int w : mix.kinds) sum += w;
       for (int r = int(Rnd(uint64_t(sum))); r >= mix.kinds[k]; k++) r -= mix.kinds[k];
       i.op = all_ops[k][Rnd(all_ops[k].size())];
-      if (i.op == kAes64ks1i) {
+      if (HasKonst(i.op)) {
         i.use_konst = true;
         i.src[1] = 0;
-        i.konst = (i.konst & ~15ULL) | Rnd(11);
+        if (i.op == kAes64ks1i) i.konst = (i.konst & ~15ULL) | Rnd(11);
       }
       i.want = Eval(i.op, regs[i.src[0]].value, i.use_konst ? i.konst & 15 : regs[i.src[1]].value);
     } else {

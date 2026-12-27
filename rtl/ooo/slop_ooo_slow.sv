@@ -78,7 +78,7 @@ module slop_ooo_slow
     rob_t            rob;
     class_e          cls;
     logic [OP_W-1:0] op;
-    logic [3:0]      round;                      // AES64KS1I, else 0
+    logic [3:0]      round;                      // of AES64KS1I; others with a constant ignore it
     reg_t [1:0]      src;                        // tag 0: nothing to read
     tag_t            dst;                        // 0: none
   } item_t;
