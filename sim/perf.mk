@@ -11,8 +11,8 @@
 # parallel, each REPEAT times), validates every run (the exit string,
 # the bench.json "expect" lines, the SLOP_PERF record and its
 # cross-checks; with REPEAT>1 also identical counts across repeats) and
-# writes results.json, results.csv and report.md to PERF_OUT
-# (scripts/perf_run.py, scripts/perf_report.py).
+# writes results.json, results.csv and report.md to PERF_OUT. The program is
+# tools/benchmarks; it also compares two results and writes other tables.
 #
 # CONFIG (RTL build; any of):
 #   default  the default SoC build (8 KiB 2-way I$, 16 KiB 4-way D$)
@@ -70,12 +70,10 @@ $(BUILD)/fpga_top_tb_%$(L2X): $(ROOT)/tb/cpp/fpga_top_tb.cpp $(AXI_TB_H) $(FPGA_
 	  -o $(abspath $@) $(FPGA_RTL) $(abspath $(ROOT)/tb/cpp/fpga_top_tb.cpp)
 
 .PHONY: perf
-perf: $(PERF_TB_FILES)
-	python3 $(abspath $(ROOT))/scripts/perf_run.py --root $(abspath $(ROOT)) \
-	  --out $(PERF_OUT) --benches "$(BENCHES)" --jobs $(JOBS) --repeat $(REPEAT) \
-	  $(if $(ITER),--iterations $(ITER)) --riscv-prefix $(RISCV_PREFIX) \
-	  $(if $(strip $(VARIANTS)),--variants "$(VARIANTS)") \
-	  $(if $(MAX_CYCLES),--max-cycles $(MAX_CYCLES)) \
-	  $(if $(strip $(CLOCK_MHZ)),--clock-mhz "$(CLOCK_MHZ)") \
-	  --soc-args "$(PERF_SOC_ARGS)" --axi-args "$(PERF_AXI_ARGS)" \
-	  $(foreach m,$(MEM),$(foreach c,$(CONFIG),--run $m:$c=$(abspath $(call perf_tb,$m,$c))))
+perf: $(PERF_TB_FILES) $(BUILD)/benchmarks
+	cd $(ROOT) && $(abspath $(BUILD)/benchmarks) run out=$(PERF_OUT) benches="$(BENCHES)" variants="$(VARIANTS)" \
+	  iterations=$(ITER) max_cycles=$(MAX_CYCLES) jobs=$(JOBS) repeat=$(REPEAT) clock_mhz="$(CLOCK_MHZ)" \
+	  riscv_prefix=$(RISCV_PREFIX) soc_args="$(PERF_SOC_ARGS)" axi_args="$(PERF_AXI_ARGS)" \
+	  $(foreach m,$(MEM),$(foreach c,$(CONFIG),$m:$c=$(abspath $(call perf_tb,$m,$c))))
+$(BUILD)/benchmarks: $(wildcard $(ROOT)/tools/benchmarks/*) | $(BUILD)
+	$(HOST_CXX) -std=c++17 -O2 -Wall -Wextra -Werror -pthread $(filter %.cpp,$^) -o $@

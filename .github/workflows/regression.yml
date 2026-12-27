@@ -68,7 +68,7 @@ jobs:
       - name: Validate shell and Python sources
         run: |
           bash -n scripts/*.sh
-          python3 -m py_compile scripts/*.py
+          git ls-files -z '*.py' | xargs -0 python3 -m py_compile
 
       # From here on nothing needs Python.
       - name: Replace python3 by a script that fails

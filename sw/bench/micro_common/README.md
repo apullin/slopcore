@@ -31,17 +31,17 @@ operation is (the harness carries that key into `results.json`).
 source deps/env.sh
 make -C sim perf BENCHES="micro_pipe micro_units micro_dmem micro_imem micro_vec" \
     CONFIG=default MEM="soc axi" REPEAT=2 JOBS=8
-sw/bench/micro_common/micro_table.py build/perf/run      # per-op tables (markdown)
+build/sim/benchmarks micro build/perf/run      # per-op tables (markdown)
 ```
 
-[`micro_table.py`](micro_table.py) reads `results.json` and prints, per
-benchmark and region: cycles per operation for every configuration and
-memory model, the same net of the measurement window, instructions per
-operation, where the cycles go per operation (the `stk_*` accounting),
-and the I$/D$ misses per operation. It then derives the cache
-parameters the sweeps show: the miss penalties and the largest working
-set and code footprint that still hit. The harness's own `report.md`
-has the same counters as percentages.
+`benchmarks micro` ([`micro.cpp`](../../../tools/benchmarks/micro.cpp))
+reads `results.json` and prints, per benchmark and region: cycles per
+operation for every configuration and memory model, the same net of the
+measurement window, instructions per operation, where the cycles go per
+operation (the `stk_*` accounting), and the I$/D$ misses per operation.
+It then derives the cache parameters the sweeps show: the miss penalties
+and the largest working set and code footprint that still hit. The
+harness's own `report.md` has the same counters as percentages.
 
 To run one benchmark outside the harness: `make -C sw/bench/micro_pipe
 run`. Each region also prints its hardware-counter view, which is what a
@@ -91,7 +91,7 @@ number includes:
   default configuration. Each
   benchmark's `empty` region measures it. It is the bench's
   `window_region`, so the harness's `report.md` has a *Net cycles/iter*
-  column, and `micro_table.py` subtracts it in its *net of window*
+  column, and `benchmarks micro` subtracts it in its *net of window*
   column. It is 0.016 cycles/op in
   `micro_pipe`, 0.07 in `micro_units` and 0.3 in `micro_vec`.
 - the **loop overhead**: one `addi` and one taken `bnez` per trip.
@@ -165,4 +165,3 @@ as smoke tests.
 | `micro.h` | C driver helpers: `MICRO_REGION`, checks, the `MICRO` line, `micro_finish`, the fixed-seed generator |
 | `micro_asm.h` | `MICRO_FUNC` / `MICRO_ENDF` for the kernels |
 | `micro.mk` | shared Makefile part: scalar `-march`, `main.c` + `kernels.S`, `-DMICRO_ITERS=$(BENCH_ITERATIONS)`, includes `sw/sdk/sdk.mk` |
-| `micro_table.py` | per-operation tables and derived cache parameters from `results.json` |
