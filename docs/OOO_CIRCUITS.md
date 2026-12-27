@@ -17,6 +17,7 @@ then the logic levels below are the only hint.
 - [Load against stores](#load-against-stores)
 - [Register read and ALUs](#register-read-and-alus)
 - [Reorder buffer](#reorder-buffer)
+- [Slow units](#slow-units)
 - [Run it](#run-it)
 - [What is left out](#what-is-left-out)
 
@@ -35,6 +36,7 @@ LUT levels / LUTs, from `make -C sim ooo-levels`:
 | before #191 | 8 / 12 / 16 stores, 1 / 2 / 2 loads per cycle | 7 / 1,334 | 7 / 5,731 | 8 / 8,201 | |
 | Register read and ALUs | 64 / 80 / 96 registers | 8 / 7,090 | 8 / 17,672 | **9** / 26,203 | 8 / 24,847 |
 | Reorder buffer | 32 places | 6 / 1,497 | | | |
+| Slow units, the queue with today's units | queue of 3 | **10** / 6,677 | | | |
 
 LUTs used as RAM are included. The one queue for all lanes and the old store
 queue are gone; commit e0c63a6 has them. The one queue handed through 16 bits per instruction, the new queues also the constants
@@ -193,6 +195,39 @@ With 48 places it has 8 levels and 2,069 LUTs, with 64 places 7 levels and
 2,649 (`WINDOW` in `slop_ooo_pkg.sv`). These levels are not exact: before one
 small change they were 6 and 8.
 
+## Slow units
+
+[`slop_ooo_slow.sv`](../rtl/ooo/slop_ooo_slow.sv) (#190) is a queue of 3 in
+front of today's multiplier, divider and crypto unit. In every cycle the oldest
+instruction starts that has its operands and a free unit.
+
+| Cycles from its start until | a user starts | the next one of its kind starts |
+|---|---:|---:|
+| Multiply, AES, SHA, XPERM, bit counts | 4 | 1 |
+| Carry-less multiply | 7 | 5 |
+| Divide with n steps, two bits each | 7 + n | 6 + n |
+
+- **One slot per cycle.** A result takes the slot of a load, booked four cycles
+  before. A multiply needs its slot at a fixed time, so it does not start when a
+  carry-less one has that slot. A divide books when it is done, and waits if the
+  slot is taken.
+- **A flush empties everything,** also a divide that runs. A slot is booked only
+  for an instruction that is still there, so nobody hears of a removed one.
+- **The vector unit** owns the multiplier while it is busy. Then no other
+  multiply starts, but the rest of the queue goes on.
+
+The queue alone has 4 levels and about 1,250 LUTs (estimate: measured with
+registers in place of the units). The 10 levels are inside today's divider,
+from register to register. With registers in its place there are 8 at most. A
+divide could take two cycles per step if the clock asks for it.
+
+The units are not changed here, and that costs twice, compared with the
+[model](CORE_MODEL.md) of the design. A carry-less multiply takes 7 cycles instead
+of 5: 1.4% of CoreMark. One of the two is the register in which the unit takes its
+operands. A divide books three cycles later than it could, because the divider
+does not say in advance when it is done: 1.0% of Dhrystone, in an experiment with
+the model that is not in git.
+
 ## Run it
 
 ```sh
@@ -204,8 +239,8 @@ Each testbench compares the circuit in every cycle with a simple reference,
 on random input and on the corners: full and empty queues, wrong guesses
 inside wrong guesses, traps, and results that are used in the first possible
 cycle. It counts flushes, traps, forwarded loads and cycles without room, and
-fails if one of them never happened. For the ALU queues, rename, the
-reorder buffer and the store queue there are also [proofs](VERIFICATION.md#formal-proofs).
+fails if one of them never happened. For the queues, rename, the reorder
+buffer and the store queue there are also [proofs](VERIFICATION.md#formal-proofs).
 
 On a machine with Vivado (costs money on AWS, ask first):
 
