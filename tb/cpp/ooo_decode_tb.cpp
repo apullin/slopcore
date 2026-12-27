@@ -1,6 +1,6 @@
-// Testbench of decode (rtl/ooo/slop_ooo_decode.sv). The reference is the
-// instruction listing of the RISC-V manual, typed in the way it is printed
-// there: the bits of each instruction, what it reads and writes and where
+// Testbench of decode (rtl/ooo/slop_ooo_decode.sv). The reference is a
+// list of all instructions, typed by hand in the way the RISC-V manual prints
+// them: the bits of each one, what it reads and writes and where
 // docs/OOO_DESIGN.md wants it to run. An instruction that is not in the list
 // must trap; the reserved ones that today's decoder takes have a list of their own.
 // Nothing else here comes from slop_decoder or slop_rvc.
@@ -44,7 +44,7 @@ constexpr int DecLsb(int field) {
 }
 constexpr int kCtrl = 59, kCtrlValid = 18;  // slop_pkg::ctrl_t, and its field valid
 
-// ---- The manual, 32 bits ----
+// ---- The list, 32 bits ----
 // bits: 0, 1, or - for any. has: what the instruction has.
 //   d D      writes x[rd], f[rd]
 //   1 2      reads x[rs1], x[rs2]
@@ -445,8 +445,9 @@ static const VInsn kFloat[] = {        // OPFVV, OPFVF
 };
 
 // The manual reserves these, so a program must not have them and anything may
-// happen. Today's decoder takes them, and so does this one. If it learns to
-// trap, the line here has to go.
+// happen. Today's decoder takes them, and so does this one. The loads and stores
+// with a mask still trap later, in slop_vlegal, which the head needs, too. If the
+// decoder learns to trap, the line here has to go.
 static std::vector<Insn> reserved = {
     {"0000000 01011 ----- 000 ----- 0000111", kHead, 0, "1zv"},        // VLM, VSM with a mask
     {"0000000 01011 ----- 000 ----- 0100111", kHead, 0, "1zvm"},
@@ -463,7 +464,7 @@ static std::vector<Insn> reserved = {
     {"0100000 00000 ----- 101 ----- 1010111", kHead, 0, "av"},         // vfmv.s.f
 };
 
-// ---- The manual, 16 bits ----
+// ---- The list, 16 bits ----
 // imm: which bit of the immediate is in each bit of the instruction, from the
 // first of these positions down, as printed; -1 for a bit of something else. If
 // the highest one is the sign, it is extended. rd, rs1, rs2: a number, or where
