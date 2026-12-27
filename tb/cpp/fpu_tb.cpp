@@ -729,8 +729,11 @@ long run_vectors(const char* path) {
     unsigned op, d, rm, aux, fl;
     unsigned long long a, b, c, want;
     if (std::sscanf(line, "%u %u %u %u %llx %llx %llx %llx %x", &op, &d, &rm,
-                    &aux, &a, &b, &c, &want, &fl) != 9)
-      continue;
+                    &aux, &a, &b, &c, &want, &fl) != 9) {
+      std::printf("FAIL not a test vector: %s\n", line);
+      fails++;
+      break;
+    }
     int lat;
     Res got = issue((int)op, d, (int)rm, a, b, c, (int)aux, &lat);
     report("testfloat", got, Res{want, (uint8_t)fl}, (int)op, d, (int)rm, a,
