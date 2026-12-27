@@ -38,5 +38,9 @@ make openroad             # ORFS on the whole SoC (long)
 
 Pinned sources: riscv-arch-test `6af53584`, Sail 0.15,
 berkeley-softfloat-3 `a0c6494c`, berkeley-testfloat-3 `a9c849f1`.
+The ACT tests are those of riscv-arch-test, but its framework in Python and
+Ruby does not run: our own C++ programs write 2,155 of the 2,729 tests, the
+same byte for byte, and choose and build all of them
+([`sw/act4-core`](../sw/act4-core/README.md)).
 RISCOF is deprecated upstream in favour of ACT4. Archive every future
 report under `docs/evidence/`.

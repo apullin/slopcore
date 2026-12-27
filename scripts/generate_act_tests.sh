@@ -1,28 +1,22 @@
 #!/usr/bin/env bash
 # Write the official tests that are not files in riscv-arch-test: all vector
-# suites and 26 privileged ones. Suites that are there already are left out,
-# so this does nothing for I or M.
+# suites and 26 privileged ones. tools/act-generator writes the same files as
+# riscv-arch-test's own generator, which is in Python; the checksums of that
+# one's files are the check. Other suites are left out: nothing to do for I, M.
 #   scripts/generate_act_tests.sh <suite,...>
-#
-# For now this runs the suite's own generator, the last part of the official
-# tests that needs Python (with mise and uv). Our generator in C++ will write
-# the same files (#255): then its call replaces this script, and
-# .github/actions/act4-generated goes too.
 set -euo pipefail
-cd "$(dirname "$0")/../third_party/riscv-arch-test"
-# One empty file for each suite that is complete, for this version only.
-DONE=work/generated-$(git rev-parse HEAD)
-missing=()
-for e in ${1//,/ }; do
-  [ -f "$DONE/$e" ] || [ -n "$(git ls-files "tests/*/$e/*")" ] || missing+=("$e")
-done
-[ ${#missing[@]} -gt 0 ] || exit 0
-echo "Not in riscv-arch-test, to be generated: ${missing[*]}"
-command -v mise >/dev/null || { echo "their generator needs mise (https://mise.jdx.dev)" >&2; exit 1; }
-mise trust -q
-# The stamps do not depend on EXTENSIONS: without this, a second set of suites
-# would not be generated.
-rm -f work/stamps/*.stamp
-mise exec -- make tests EXTENSIONS="$(IFS=,; echo "${missing[*]}")"
-mkdir -p "$DONE"
-(cd "$DONE" && touch "${missing[@]}")
+cd "$(dirname "$0")/.."
+ACT=third_party/riscv-arch-test
+TOOL=tools/act-generator
+JOBS=${JOBS:-$(getconf _NPROCESSORS_ONLN)}
+wanted=$(awk -v suites=",${1//[[:space:]]/}," '!/^#/ && index(suites, "," $1 ",")' $TOOL/checksums.txt)
+[ -n "$wanted" ] || exit 0
+# With other test plans or helpers the old tests could be wrong unnoticed.
+grep -q "^# riscv-arch-test $(git -C $ACT rev-parse HEAD)$" $TOOL/checksums.txt ||
+  { echo "$TOOL is for another version of riscv-arch-test (sw/act4-core/README.md)" >&2; exit 1; }
+suites=$(cut -d ' ' -f 1 <<< "$wanted")
+make -s -C $TOOL -j"$JOBS"
+build/act-generator/act-generator $ACT $ACT/tests "$(paste -sd , - <<< "$suites")" "$JOBS"
+# shellcheck disable=SC2086  # one word per suite
+diff <(echo "$wanted") <($TOOL/checksums.sh $ACT/tests $suites) ||
+  { echo "these suites are not what riscv-arch-test's generator writes (< expected, > ours)" >&2; exit 1; }

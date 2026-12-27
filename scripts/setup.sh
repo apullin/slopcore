@@ -24,8 +24,6 @@ Install on macOS (Linux: use your distro equivalents):
   brew install verilator yosys riscv64-elf-gcc gh openssl@3
   # Ubuntu CI: apt-get install verilator yosys \
   #   gcc-riscv64-unknown-elf curl git make python3 libssl-dev zlib1g-dev
-  # Only for the official tests that have to be generated: mise
-  # (scripts/generate_act_tests.sh)
 
 Pinned third-party sources (Phase 1, not needed for `make test`):
   riscv-arch-test 6af53584adc8b944fdc34c361988674870146d91
