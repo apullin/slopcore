@@ -1918,13 +1918,12 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
   // flush/abort, or by the MMU itself (walk_abandon: a data miss
   // preempting a fetch walk), is marked stale (dq_drop_q) and its
   // response is swallowed. AMOs are a LOAD (value saved in
-  // amo_rdata_q) then a STORE of the combined value; the port stays
+  // slop_amo) then a STORE of the combined value; the port stays
   // MEM's between the two. A failing SC performs no access. FENCE.I
   // issues a CLEAN (D$ write-back) and invalidates the I$ on its
   // response.
   logic        dq_pend_q, dq_walk_q, dq_drop_q;
-  logic        amo_wr_q;        // AMO read phase done; write next
-  logic [63:0] amo_rdata_q;
+  logic        amo_wr;          // AMO read phase done; write next
   logic        exmem_fencei_q;
   logic        mem_fencei, mem_needs_port, mem_issue, mem_rsp;
   logic        mem_write_phase, walk_issue, walk_skip, walk_rsp;
@@ -1934,14 +1933,12 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
                            !(exmem_ctrl_q.sc && !sc_success)) ||
                           mem_fencei;
   assign mem_write_phase = exmem_ctrl_q.mem_write &&
-                           (!exmem_ctrl_q.amo || amo_wr_q);
+                           (!exmem_ctrl_q.amo || amo_wr);
   assign mem_issue = mem_needs_port && !walk_lock && !dq_pend_q &&
                      !trap_fire && !freeze;
   // A response with nothing in flight answers the request MEM presents
   // in this very cycle (a look-ahead hit; never the walker's).
   assign mem_rsp = drsp_valid_i && !(dq_pend_q && dq_walk_q);
-  // The final (or only) phase of MEM's access responds.
-  assign mem_port_done = mem_rsp && (!exmem_ctrl_q.amo || amo_wr_q);
   // Walker: PMP-denied PTE accesses complete at once with no
   // memory access (the MMU turns them into access faults).
   // The data-port payload is MEM's when MEM issues. FPGA_TIMING (#53)
@@ -1984,7 +1981,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
   logic [11:0] pre_ex_addr;
   assign pre_vls = vls_is && (((vls_ph == VLS_RD) && vls_in_range) ||
                               (vls_ph == VLS_RW));
-  assign pre_amo = data_access && exmem_ctrl_q.amo && !amo_wr_q;
+  assign pre_amo = data_access && exmem_ctrl_q.amo && !amo_wr;
   assign pre_ex_addr = ex_rs1[11:0] + idex_imm_q[11:0];
   assign dpre_valid_o = pre_vls || pre_amo ||
                         (idex_valid_q && !idex_exc_q &&
@@ -2007,8 +2004,6 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
       dq_pend_q <= 1'b0;
       dq_walk_q <= 1'b0;
       dq_drop_q <= 1'b0;
-      amo_wr_q <= 1'b0;
-      amo_rdata_q <= 64'd0;
     end else begin
       if (drsp_valid_i) begin
         dq_pend_q <= 1'b0;
@@ -2030,12 +2025,6 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
           ((dq_pend_q && dq_walk_q && !drsp_valid_i) ||
            (walk_issue && dreq_ready_i))) begin
         dq_drop_q <= 1'b1;
-      end
-      if (mem_rsp && exmem_ctrl_q.amo && !amo_wr_q) begin
-        amo_wr_q <= 1'b1;
-        amo_rdata_q <= drsp_rdata_i;
-      end else if (mem_port_done) begin
-        amo_wr_q <= 1'b0;
       end
     end
   end
@@ -2158,76 +2147,33 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
     else $error("core: walker left a live PTE request without dropping it");
   // The A/D lock never splits an AMO's read and write.
   a_walk_lock_amo: assert property (@(posedge clk_i) disable iff (!chk_live_q)
-      walk_lock |-> !amo_wr_q)
+      walk_lock |-> !amo_wr)
     else $error("core: walker A/D lock inside an AMO");
 `endif
 
+  // Atomics: the two phases of an AMO, LR/SC reservation.
   logic [63:0] mem_rdata;  // (load_shifted is forward-declared)
-  logic        res_valid_q;
-  logic [63:0] res_pa_q;
-  logic        res_is_d_q;  // reserved access size: 1 = 8B, 0 = 4B
-  assign mem_rdata = amo_wr_q ? amo_rdata_q : drsp_rdata_i;
+  logic [63:0] eff_store_data;
+  logic        mem_completes;
+  assign mem_completes = data_access && !mem_stall && !mem_exc && !freeze;
   assign load_shifted = mem_rdata >> {mem_va[2:0], 3'b000};
-
-  // AMO read-modify-write in MEM: the write phase combines the
-  // value saved from the read phase with rs2.
-  logic [63:0] eff_store_data, amo_old;
-  assign amo_old = amo_rdata_q >> {mem_va[2:0], 3'b000};
-  always_comb begin
-    logic [31:0] a32, b32, r32;
-    logic [63:0] r64;
-    a32 = amo_old[31:0];
-    b32 = exmem_store_data_q[31:0];
-    unique case (exmem_ctrl_q.amo_op)
-      5'b00000: begin  // AMOADD
-        r32 = a32 + b32;
-        r64 = amo_old + exmem_store_data_q;
-      end
-      5'b00100: begin  // AMOXOR
-        r32 = a32 ^ b32;
-        r64 = amo_old ^ exmem_store_data_q;
-      end
-      5'b01000: begin  // AMOOR
-        r32 = a32 | b32;
-        r64 = amo_old | exmem_store_data_q;
-      end
-      5'b01100: begin  // AMOAND
-        r32 = a32 & b32;
-        r64 = amo_old & exmem_store_data_q;
-      end
-      5'b10000: begin  // AMOMIN
-        r32 = ($signed(a32) < $signed(b32)) ? a32 : b32;
-        r64 = ($signed(amo_old) < $signed(exmem_store_data_q))
-              ? amo_old : exmem_store_data_q;
-      end
-      5'b10100: begin  // AMOMAX
-        r32 = ($signed(a32) > $signed(b32)) ? a32 : b32;
-        r64 = ($signed(amo_old) > $signed(exmem_store_data_q))
-              ? amo_old : exmem_store_data_q;
-      end
-      5'b11000: begin  // AMOMINU
-        r32 = (a32 < b32) ? a32 : b32;
-        r64 = (amo_old < exmem_store_data_q)
-              ? amo_old : exmem_store_data_q;
-      end
-      5'b11100: begin  // AMOMAXU
-        r32 = (a32 > b32) ? a32 : b32;
-        r64 = (amo_old > exmem_store_data_q)
-              ? amo_old : exmem_store_data_q;
-      end
-      default: begin  // AMOSWAP
-        r32 = b32;
-        r64 = exmem_store_data_q;
-      end
-    endcase
-    eff_store_data = exmem_ctrl_q.amo
-        ? ((exmem_ctrl_q.funct3 == 3'b010) ? {32'd0, r32} : r64)
-        : exmem_store_data_q;
-  end
-  // "Reserve exactly enough to cover the access": an SC
-  // succeeds iff its whole access lies within the LR's range.
-  assign sc_success = res_valid_q && (res_pa_q == mmu_d_pa) &&
-                      (res_is_d_q || (exmem_ctrl_q.funct3 == 3'b010));
+  slop_amo u_amo (
+      .clk_i      (clk_i),
+      .rst_ni     (rst_ni),
+      .ctrl_i     (exmem_ctrl_q),
+      .pa_i       (mmu_d_pa),
+      .offset_i   (mem_va[2:0]),
+      .rs2_i      (exmem_store_data_q),
+      .rsp_i      (mem_rsp),
+      .rdata_i    (drsp_rdata_i),
+      .done_o     (mem_port_done),
+      .write_o    (amo_wr),
+      .wdata_o    (eff_store_data),
+      .rdata_o    (mem_rdata),
+      .complete_i (mem_completes),
+      .trap_i     (trap_take),
+      .sc_ok_o    (sc_success)
+  );
 
   // Size of the MEM access (0: 1 byte .. 3: 8 bytes): the vector
   // element width or the scalar funct3; also the PMP check width.
@@ -2327,35 +2273,6 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
                             {32'hFFFF_FFFF, load_shifted[31:0]} :
                             load_data)
                     : exmem_result_q;
-
-  // LR/SC reservation (physical address + access size). Set
-  // by a completing LR; cleared by any SC attempt, by a
-  // store/AMO overlapping the reserved bytes, and on traps.
-  logic        mem_completes;
-  logic [63:0] store_end, res_end;
-  assign mem_completes = data_access && !mem_stall && !mem_exc && !freeze;
-  assign store_end = mmu_d_pa + (64'd1 << exmem_ctrl_q.funct3[1:0]);
-  assign res_end = res_pa_q + (res_is_d_q ? 64'd8 : 64'd4);
-  always_ff @(posedge clk_i or negedge rst_ni) begin
-    if (!rst_ni) begin
-      res_valid_q <= 1'b0;
-      res_pa_q <= 64'd0;
-      res_is_d_q <= 1'b0;
-    end else if (trap_take) begin
-      res_valid_q <= 1'b0;
-    end else if (mem_completes) begin
-      if (exmem_ctrl_q.lr) begin
-        res_valid_q <= 1'b1;
-        res_pa_q <= mmu_d_pa;
-        res_is_d_q <= (exmem_ctrl_q.funct3 == 3'b011);
-      end else if (exmem_ctrl_q.sc) begin
-        res_valid_q <= 1'b0;
-      end else if (exmem_ctrl_q.mem_write && res_valid_q &&
-                   (mmu_d_pa < res_end) && (res_pa_q < store_end)) begin
-        res_valid_q <= 1'b0;
-      end
-    end
-  end
   always_comb begin
     if (exmem_exc_q) begin
       mem_exc = exmem_valid_q;
