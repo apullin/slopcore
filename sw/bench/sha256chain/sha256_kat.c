@@ -7,8 +7,8 @@
  *            (448 bits, two blocks): plain C, Zknh, RVV (all 16 lanes,
  *            one- and two-block messages, a partial vl)
  * plus the RVV chain at a partial vl against the plain-C chain. The
- * per-region results are checked by each benchmark against Python
- * hashlib values generated at build time (gen_kat.py). */
+ * per-region results are checked by each benchmark against values
+ * computed on the host at build time (gen_kat.cpp). */
 #include "slop.h"
 #include "sha256_bench.h"
 

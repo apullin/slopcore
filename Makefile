@@ -90,6 +90,18 @@ regs: $(BUILD)/gen_regs ## Regenerate everything derived from regs/slop_csrs.rdl
 regs-check: $(BUILD)/gen_regs ## Fail if a generated CSR file is out of date
 	$(BUILD)/gen_regs . --check
 
+# Constants in git that a program computes.
+$(BUILD)/gen_aes_tower: scripts/gen_aes_tower.cpp
+$(BUILD)/kernels_model: sw/bench/kernels/kernels_model.cpp
+$(BUILD)/gen_aes_tower $(BUILD)/kernels_model:
+	@mkdir -p $(BUILD)
+	$(HOST_CXX) -std=c++17 -O1 -Wall -Wextra -Werror -o $@ $<
+
+.PHONY: constants-check
+constants-check: $(BUILD)/gen_aes_tower $(BUILD)/kernels_model ## Fail if the RTL's AES S-box or the kernels' expected results are wrong
+	$(BUILD)/gen_aes_tower --check rtl/core/slop_bext_pkg.sv
+	$(BUILD)/kernels_model --check sw/bench/kernels/kernels_kat.h
+
 core-test: ## In-house core C++ Verilator TBs + directed asm + coverage (issue #18)
 	$(MAKE) -C sim
 

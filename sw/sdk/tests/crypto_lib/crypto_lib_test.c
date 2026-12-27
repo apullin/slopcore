@@ -1,4 +1,4 @@
-/* Tests slop_crypto_lib.h against answers from outside: cases.py writes a
+/* Tests slop_crypto_lib.h against answers from outside: cases.cpp writes a
  * file with published examples and with random cases computed by OpenSSL.
  * Each case is run in one call and in pieces, at random alignments, in place
  * and not, with guard bytes around each output. For GCM, every byte of the
@@ -6,7 +6,7 @@
  *
  * Secrets: what a function leaves on the stack must not depend on them, nor
  * how long it takes, nor which instructions it runs and which addresses it
- * uses. The time and the addresses are checked by trace.py, in simulations
+ * uses. The time and the addresses are checked by trace.cpp, in simulations
  * of their own: on bare metal, with the caches off, and with a file that has
  * only one byte, the number of the secrets.
  *
@@ -398,7 +398,7 @@ static void check_stack(void) {
 #ifndef __linux__
 /* One set of secrets in each simulation: the branch predictor learns, so a
  * second set in the same one would take another time. mscratch tells
- * trace.py, which compares the simulations, which operation runs. */
+ * trace.cpp, which compares the simulations, which operation runs. */
 static void run_for_trace(int variant) {
   new_secrets(variant);
   for (int i = 0; i < OP_COUNT; i++) {

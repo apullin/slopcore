@@ -2,7 +2,7 @@
 
 This is the throughput half of issue
 [#10](https://github.com/bubblebabyboi/slopcore/issues/10). It shares its
-implementations, known-answer tests and `gen_kat.py` with
+implementations, known-answer tests and `gen_kat.cpp` with
 [`sha256chain`](../sha256chain/README.md), which documents both
 benchmarks.
 

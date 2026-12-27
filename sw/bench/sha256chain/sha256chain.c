@@ -11,8 +11,8 @@
  * RVV lane j from bench_seed(j). Before the regions every
  * implementation passes the FIPS 180-4 known answers
  * (sha256_kat.c); after each region its final chain values are checked
- * against Python hashlib (gen_kat.py, generated at build time for this
- * N). Any mismatch fails the test. */
+ * against the host's (gen_kat.cpp, run at build time for this N). Any
+ * mismatch fails the test. */
 #include "slop.h"
 #include "sha256_bench.h"
 #include SHA256CHAIN_KAT_H
@@ -51,7 +51,7 @@ int main(void) {
   slop_perf_begin_id(0);
   sha256_chain_c(h, N);
   t = slop_perf_end_id(0);
-  check_words(h, kat_chain_sha256, "chain: plain C != hashlib");
+  check_words(h, kat_chain_sha256, "chain: plain C != gen_kat");
   result("sha256 plain C", t, 32);
 
   /* 1: Zknh. */
@@ -59,7 +59,7 @@ int main(void) {
   slop_perf_begin_id(1);
   sha256_chain_zknh(h, N);
   t = slop_perf_end_id(1);
-  check_words(h, kat_chain_sha256, "chain: Zknh != hashlib");
+  check_words(h, kat_chain_sha256, "chain: Zknh != gen_kat");
   result("sha256 Zknh", t, 32);
 
   /* 2: RVV, 16 chains. */
@@ -73,7 +73,7 @@ int main(void) {
   t = slop_perf_end_id(2);
   for (unsigned j = 0; j < SHA256_LANES; j++) {
     sha256x16_lane(st16, j, h);
-    check_words(h, kat_chain_lanes[j], "chain: RVV lane != hashlib");
+    check_words(h, kat_chain_lanes[j], "chain: RVV lane != gen_kat");
   }
   result("sha256 RVV x16", t, 32);
 

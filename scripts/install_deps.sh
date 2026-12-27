@@ -51,7 +51,7 @@ case "$os" in
     sudo_cmd apt-get update
     # Second line: Verilator build dependencies.
     sudo_cmd apt-get install -y yosys z3 gcc-riscv64-unknown-elf \
-      curl git make python3 python3-cryptography xz-utils \
+      curl git make python3 libssl-dev xz-utils \
       autoconf g++ flex bison help2man perl libfl-dev zlib1g-dev
     ;;
   Darwin)
@@ -61,7 +61,7 @@ case "$os" in
     fi
     echo "== Installing Homebrew packages =="
     # Homebrew's Verilator is current, so it is not built from source.
-    brew install verilator yosys riscv64-elf-gcc mise z3 cryptography
+    brew install verilator yosys riscv64-elf-gcc mise z3 openssl@3
     ;;
   *)
     echo "unsupported OS: $os" >&2
