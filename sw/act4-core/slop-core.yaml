@@ -166,8 +166,7 @@ params:
   ASID_WIDTH: 16
   S_MODE_ENDIANNESS: little
   # SSIP/STIP/SEIP exist in mip/mie/mideleg (software bits plus
-  # irq_s_timer_i / irq_s_ext_i pins, tied low unless the
-  # directed harness drives them).
+  # irq_s_timer_i / irq_s_ext_i pins, which core_tb.cpp drives).
   SEI_INTR_IMPL: true
   SSI_INTR_IMPL: true
   STI_INTR_IMPL: true

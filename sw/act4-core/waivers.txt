@@ -2,8 +2,8 @@
 PMPSm_cfg_A_tor_zero-00 probes address 0, which is RAM in core_tb but faults in Sail's memory map
 InterruptsS_wfi_timeout_S-00 WFI traps on the core when mstatus.TW is 1, as it should, but Sail ignores TW while wfi_is_nop is set
 InterruptsSm_wfi_timeout_S-00 WFI traps on the core when mstatus.TW is 1, as it should, but Sail ignores TW while wfi_is_nop is set
-InterruptsS_wfi_timeout_U-00 as for S, and the test wants WFI in U-mode to trap with TW = 0 too, where the core completes it at once, which the specification allows
-InterruptsSm_wfi_timeout_U-00 as for S, and the test wants WFI in U-mode to trap with TW = 0 too, where the core completes it at once, which the specification allows
+InterruptsS_wfi_timeout_U-00 the same, and the test also wants WFI in U-mode to trap when TW is 0, but the core completes it at once, which the specification allows
+InterruptsSm_wfi_timeout_U-00 the same, and the test also wants WFI in U-mode to trap when TW is 0, but the core completes it at once, which the specification allows
 SmV_vset-00 the core supports SEW > LMUL*ELEN (such as e64,mf8), which the specification leaves open; Sail always sets vill
 SmV_vl_walk-01 the same: vl with e16,mf8
 SmV_vl_walk-02 the same: vl with e32,mf8 and e32,mf4
