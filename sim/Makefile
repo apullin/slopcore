@@ -399,10 +399,10 @@ ooo-lint_$(1):
 	  $(addprefix -G,$(OOO_$(1))) $(addprefix $(OOO_RTL)/,$(OOO_FILES_$(2)))
 ooo-list_$(1):
 	@echo $(1) slop_ooo_$(2)_top $(OOO_$(1)) $(addprefix rtl/ooo/,$(OOO_FILES_$(2)))
-ooo-levels_$(1):
+ooo-levels_$(1): $(BUILD)/ooo_levels
 	@printf '%-9s' $(1)
-	@cd $(ROOT) && scripts/ooo_levels.py slop_ooo_$(2)_top $(OOO_$(1)) \
-	  $(addprefix rtl/ooo/,$(OOO_FILES_$(2)))
+	@$(BUILD)/ooo_levels slop_ooo_$(2)_top $(OOO_$(1)) \
+	  $(addprefix $(OOO_RTL)/,$(OOO_FILES_$(2)))
 endef
 $(foreach s,$(OOO_SIZES),$(eval $(call OOO_RULE,$(s),$(firstword $(subst _, ,$(s))))))
 ooo: $(addprefix ooo_,$(OOO_TESTS))
@@ -410,7 +410,9 @@ ooo-small: $(addprefix ooo_,$(OOO_SMALL))
 ooo-lint: $(addprefix ooo-lint_,$(OOO_SIZES))
 # For fpga/scripts/ooo_clock.tcl: size, top module, parameters, files.
 ooo-list: $(addprefix ooo-list_,$(OOO_SIZES))
-# LUT levels and sizes with Yosys. Slow: see docs/OOO_CIRCUITS.md.
+# LUT levels and sizes with Yosys, minutes for the large ones.
+$(BUILD)/ooo_levels: $(ROOT)/scripts/ooo_levels.cpp | $(BUILD)
+	$(HOST_CXX) -std=c++17 -O2 -Wall -Wextra -Werror -o $@ $<
 ooo-levels: $(addprefix ooo-levels_,$(OOO_SIZES))
 .PHONY: ooo ooo-small ooo-lint ooo-list ooo-levels
 all: ooo
