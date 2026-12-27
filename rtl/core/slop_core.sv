@@ -1011,7 +1011,9 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
   assign csr_fflags_we = idex_valid_q && idex_ctrl_q.fp_op &&
                          !idex_exc_q && !ex_illegal && !trap_fire &&
                          !mem_exc && !mem_stall && fpu_done;
-  assign fp_dirty_ex = (csr_fflags_we && idex_ctrl_q.fp_rd) ||
+  // Compares and conversions to integer change only fflags.
+  assign fp_dirty_ex = (csr_fflags_we &&
+                        (idex_ctrl_q.fp_rd || (fpu_flags != 5'd0))) ||
                        vec_fflags_we;
   assign fp_dirty_mem = exmem_valid_q && exmem_ctrl_q.fp_rd &&
                         exmem_ctrl_q.mem_read && !exmem_exc_q &&
@@ -2708,10 +2710,14 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
                       (idex_ctrl_q.fpu_aux != 2'd1) &&
                       (idex_rd_q != 5'd0) &&
                       (idex_rs1_addr_q == 5'd0)),
+      // Without a destination register (a store, for one) only
+      // vstart can change.
       .vec_dirty_i   ((vec_commit && (idex_ctrl_q.vec_rd ||
                                      (csr_vstart != 64'd0))) ||
-                      (vls_is && exmem_ctrl_q.mem_read && !trap_fire &&
-                       (vls_done || vls_fault))),
+                      (vls_is && !trap_fire &&
+                       (vls_fault ||
+                        (vls_done && (exmem_ctrl_q.mem_read ||
+                                      (csr_vstart != 64'd0)))))),
       // Every vector instruction resets vstart when it
       // completes; a faulting vector load/store sets it to
       // the faulting element index.

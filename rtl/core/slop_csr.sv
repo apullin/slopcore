@@ -70,7 +70,7 @@ module slop_csr #(
     output logic [1:0] fs_o,
     input  wire        fflags_we_i,   // OR flags from the FPU
     input  wire [4:0]  fflags_i,
-    input  wire        fp_dirty_i,    // an FP reg write commits
+    input  wire        fp_dirty_i,    // an FP reg write or a new flag commits
     // An older FP load is in MEM: FS goes Dirty (fp_dirty_i) on the edge
     // it leaves, which is the edge the CSR op in EX commits on. The CSR
     // op reads FS (and SD) as Dirty already, so it neither misses the
@@ -87,7 +87,7 @@ module slop_csr #(
     input  wire [63:0] vset_vtype_i,  // raw requested vtype value
     input  wire        vset_keep_vl_i, // rd==x0 && rs1==x0 form
     input  wire        vset_vlmax_i,  // rs1==x0 && rd!=x0 form
-    input  wire        vec_dirty_i,   // a vector reg write commits
+    input  wire        vec_dirty_i,   // a vector reg or vstart write commits
     input  wire        vstart_we_i,   // faulting vector LS sets vstart
     input  wire [8:0]  vstart_wdata_i,
     input  wire        vl_we_i,       // fault-only-first trims vl
