@@ -352,8 +352,13 @@ module slop_vec
   logic [7:0]  comb_addr_q;
   logic [63:0] comb_q;
 
-  logic is_mul_q, is_div_q, is_fp_q, unmasked_q;
+  logic is_mul_q, is_div_q, is_fp_q, is_int_mc_q, is_ired_mc_q, unmasked_q;
   logic [6:0] mc_last_q;
+  logic [79:0] mul_pp_q;
+  logic [63:0] fx_q_q;
+  logic        fx_inc_q, fx_rod_q;
+  logic [64:0] fx_sum_q;
+  logic [1:0]  est_st_q;
   logic s2_free, s2_done_fast, s1_ready, s1_adv, s1_free, s0_issue, s0_want;
   logic r_adv, r_free, s1_load;
   logic vrf_coll;  // a read this cycle would hit a partial S3 write
@@ -408,34 +413,64 @@ module slop_vec
   logic [63:0] r_int, r_fixp;
   logic [64:0] nclip_sh_q;
   logic        sat_int, sat_fixp;
+  // Pre-split rounding shift stage 1 (shift + rounding bit) for FPGA_TIMING.
+  logic [63:0] fx_sh_in, fx_q_d;
+  logic [5:0]  fx_sh_amt;
+  logic        fx_sh_arith, fx_inc_d, fx_rod_d;
+  logic [64:0] fx_sum_d;
+  always_comb begin
+    logic [63:0] below, below1;
+    logic        disc_nz, rest_nz, bd1;
+    fx_sh_in    = (op_q == VOP_NCLIP) ? a_s :
+                  (op_q == VOP_NCLIPU) ? a :
+                  (op_q == VOP_SSRA) ? a_s : (a & ones_v);
+    fx_sh_amt   = ((op_q == VOP_NCLIP) || (op_q == VOP_NCLIPU)) ? shamt_w[5:0] : shamt[5:0];
+    fx_sh_arith = (op_q == VOP_NCLIP) || (op_q == VOP_SSRA);
+    fx_q_d      = fx_sh_arith ? 64'(signed'(fx_sh_in) >>> fx_sh_amt) : (fx_sh_in >> fx_sh_amt);
+    below       = ~({64{1'b1}} << fx_sh_amt);
+    below1      = below >> 1;
+    disc_nz     = |(fx_sh_in & below);
+    rest_nz     = |(fx_sh_in & below1);
+    bd1         = |(fx_sh_in & below & ~below1);
+    fx_rod_d    = (vxrm_q == 2'b11) && disc_nz;
+    unique case (vxrm_q)
+      2'b00:   fx_inc_d = bd1;
+      2'b01:   fx_inc_d = bd1 && (rest_nz || fx_q_d[0]);
+      default: fx_inc_d = 1'b0;
+    endcase
+    unique case (op_q)
+      VOP_SADD, VOP_AADD:   fx_sum_d = {a_s[63], a_s} + {b_s[63], b_s};
+      VOP_SADDU, VOP_AADDU: fx_sum_d = {1'b0, a & ones_v} + {1'b0, b & ones_v};
+      VOP_SSUB, VOP_ASUB:   fx_sum_d = {a_s[63], a_s} - {b_s[63], b_s};
+      default:              fx_sum_d = {1'b0, a & ones_v} - {1'b0, b & ones_v};
+    endcase
+  end
+
   /* verilator lint_off UNUSEDSIGNAL */
   always_comb begin
-    logic [64:0] w65;
+    logic [64:0] w65, sh_r65;
     r_fixp = 64'd0;
     sat_fixp = 1'b0;
     w65 = '0;
+    sh_r65 = {1'b0, fx_q_q | {63'd0, fx_rod_q}} + {64'd0, fx_inc_q};
     unique case (op_q)
-      VOP_SADD:  r_fixp = sat_s65(signed'({a_s[63], a_s}) +
-                                  signed'({b_s[63], b_s}), sew_q, sat_fixp);
-      VOP_SADDU: r_fixp = sat_u65({1'b0, a & ones_v} + {1'b0, b & ones_v},
-                                  sew_q, sat_fixp);
-      VOP_SSUB:  r_fixp = sat_s65(signed'({a_s[63], a_s}) -
-                                  signed'({b_s[63], b_s}), sew_q, sat_fixp);
+      VOP_SADD:  r_fixp = sat_s65(signed'(slop_cache_pkg::FPGA_TIMING ? fx_sum_q : ({a_s[63], a_s} + {b_s[63], b_s})), sew_q, sat_fixp);
+      VOP_SADDU: r_fixp = sat_u65(slop_cache_pkg::FPGA_TIMING ? fx_sum_q : ({1'b0, a & ones_v} + {1'b0, b & ones_v}), sew_q, sat_fixp);
+      VOP_SSUB:  r_fixp = sat_s65(signed'(slop_cache_pkg::FPGA_TIMING ? fx_sum_q : ({a_s[63], a_s} - {b_s[63], b_s})), sew_q, sat_fixp);
       VOP_SSUBU: begin
-        w65 = {1'b0, a & ones_v} - {1'b0, b & ones_v};
+        w65 = slop_cache_pkg::FPGA_TIMING ? fx_sum_q : ({1'b0, a & ones_v} - {1'b0, b & ones_v});
         sat_fixp = w65[64];
         r_fixp = sat_fixp ? 64'd0 : w65[63:0];
       end
-      VOP_AADD:  r_fixp = rnd_shift1({a_s[63], a_s} + {b_s[63], b_s}, vxrm_q);
-      VOP_AADDU: r_fixp = rnd_shift1({1'b0, a & ones_v} + {1'b0, b & ones_v}, vxrm_q);
-      VOP_ASUB:  r_fixp = rnd_shift1({a_s[63], a_s} - {b_s[63], b_s}, vxrm_q);
-      VOP_ASUBU: r_fixp = rnd_shift1({1'b0, a & ones_v} - {1'b0, b & ones_v}, vxrm_q);
+      VOP_AADD, VOP_AADDU, VOP_ASUB, VOP_ASUBU: begin
+        r_fixp = rnd_shift1(slop_cache_pkg::FPGA_TIMING ? fx_sum_q : fx_sum_d, vxrm_q);
+      end
       VOP_SSRL: begin
-        w65 = rnd_shift64(a & ones_v, shamt[5:0], 1'b0, vxrm_q);
+        w65 = slop_cache_pkg::FPGA_TIMING ? sh_r65 : rnd_shift64(a & ones_v, shamt[5:0], 1'b0, vxrm_q);
         r_fixp = w65[63:0];
       end
       VOP_SSRA: begin
-        w65 = rnd_shift64(a_s, shamt[5:0], 1'b1, vxrm_q);
+        w65 = slop_cache_pkg::FPGA_TIMING ? sh_r65 : rnd_shift64(a_s, shamt[5:0], 1'b1, vxrm_q);
         r_fixp = w65[63:0];
       end
       VOP_NCLIP: begin
@@ -870,25 +905,39 @@ module slop_vec
   end
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
-      fr_v_q <= 1'b0;
-      est_v_q <= 1'b0;
+      fr_v_q   <= 1'b0;
+      est_v_q  <= 1'b0;
+      est_st_q <= 2'd0;
     end else if (kill_i) begin
-      fr_v_q <= 1'b0;
-      est_v_q <= 1'b0;
+      fr_v_q   <= 1'b0;
+      est_v_q  <= 1'b0;
+      est_st_q <= 2'd0;
+    end else if (slop_cache_pkg::FPGA_TIMING) begin
+      fr_v_q <= (fpu_req_o && fpu_done_i) || (est_st_q == 2'd2);
+      if (est_st_q == 2'd2)                 est_st_q <= 2'd0;
+      else if (est_st_q == 2'd1)            est_st_q <= 2'd2;
+      else if (fp_wait && fp_est && !fr_v_q) est_st_q <= 2'd1;
     end else begin
       // A registered result is always consumed the next cycle.
-      fr_v_q <= (fpu_req_o && fpu_done_i) || est_v_q;
+      fr_v_q  <= (fpu_req_o && fpu_done_i) || est_v_q;
       est_v_q <= fp_wait && fp_est && !est_v_q;
     end
   end
   always_ff @(posedge clk_i) begin
     if (fpu_req_o && fpu_done_i) begin
       fr_q.result <= fpu_result_i;
-      fr_q.flags <= fpu_flags_i;
-    end else if (est_v_q) begin
+      fr_q.flags  <= fpu_flags_i;
+    end else if (slop_cache_pkg::FPGA_TIMING ? (est_st_q == 2'd2) : est_v_q) begin
       fr_q <= fp_est_fin(fp_rsqrt, fp_dbl, fp_rm, eu_q);
     end
-    if (fp_wait && fp_est && !est_v_q) eu_q <= unpack(nb_a, (sew_q == 3'd3));
+    if (slop_cache_pkg::FPGA_TIMING) begin
+      if (fp_wait && fp_est && !fr_v_q && (est_st_q == 2'd0))
+        eu_q <= unpack_fast(nb_a, (sew_q == 3'd3));
+      else if (est_st_q == 2'd1)
+        eu_q <= unpack_sub_fix(eu_q, (sew_q == 3'd3));
+    end else begin
+      if (fp_wait && fp_est && !est_v_q) eu_q <= unpack(nb_a, (sew_q == 3'd3));
+    end
   end
 `ifndef SYNTHESIS
   // Simulation cross-check: every FP sub-step result equals the
@@ -908,7 +957,8 @@ module slop_vec
                fp_op, fp_dbl, fp_rm, fp_a, fp_b, fp_c, fp_aux,
                fpu_result_i, fpu_flags_i, chk.result, chk.flags);
     end
-    if (chk_armed && !kill_i && est_v_q) begin
+    if (chk_armed && !kill_i &&
+        (slop_cache_pkg::FPGA_TIMING ? (est_st_q == 2'd2) : est_v_q)) begin
       chk = fp_estimate(fp_rsqrt, fp_dbl, fp_rm, fp_a);
       if (chk != fp_est_fin(fp_rsqrt, fp_dbl, fp_rm, eu_q))
         $error("slop_vec: estimate rsqrt=%0d d=%0d a=%h mismatch",
@@ -935,7 +985,7 @@ module slop_vec
     s2_wdata = 64'd0;
     active = 1'b0;
     wi = s2_i_q;
-    r_el = r_int;
+    r_el = slop_cache_pkg::FPGA_TIMING ? a : r_int;
     bit_wr = 1'b0;
     bit_v = mbit;
     mword = (s2_first_q || (s2_i_q[5:0] == 6'd0)) ? s2_cw_q : acc_q;
@@ -961,9 +1011,13 @@ module slop_vec
             s2_wdata = a;
           end else if (is_scalar_op || is_red) begin
             // Scalar results and reduction folds write nothing
-            // per element (multi-step FP folds hold S2).
-            s2_done = !((op_q == VOP_FRED) || (op_q == VOP_FWRED)) ||
-                      !src_act || fp_ok;
+            // per element (multi-step FP/int folds hold S2).
+            if (is_ired_mc_q && src_act) begin
+              s2_done = (s2_step_q == 7'd1);
+            end else begin
+              s2_done = !((op_q == VOP_FRED) || (op_q == VOP_FWRED)) ||
+                        !src_act || fp_ok;
+            end
           end else if (is_mask_dest) begin
             if (op_q == VOP_FCMP) begin
               bit_v = fp_res.result[0] ^ (imm_q[2:0] == 3'd1);
@@ -992,7 +1046,7 @@ module slop_vec
               wi = cnt_q;
             end
             if (is_mul && active) begin
-              s2_done = (s2_step_q == (mul_nch + 7'd3));
+              s2_done = (s2_step_q == (mul_nch + (slop_cache_pkg::FPGA_TIMING ? 7'd4 : 7'd3)));
               r_el = mres_q;
             end else if (is_fixp_mc_q && active) begin
               s2_done = (s2_step_q == fixp_last_q);
@@ -1003,6 +1057,9 @@ module slop_vec
             end else if (is_fp && active) begin
               s2_done = fp_ok;
               r_el = fp_res.result;
+            end else if (is_int_mc_q && active) begin
+              s2_done = (s2_step_q == 7'd1);
+              r_el = mres_q;
             end else begin
               s2_done = 1'b1;
             end
@@ -1071,13 +1128,15 @@ module slop_vec
 
   // Predecoded S2 readiness: shallow registered op-class flags avoid
   // routing the writeback case tree onto s2_free -> s0_want -> ENARDEN.
-  logic s2_mc_act, s2_fp_wait, s2_step_wait;
+  logic s2_mc_act, s2_fp_wait, s2_step_wait, s2_ired_wait;
   assign s2_mc_act = (unmasked_q || vm_q || s2_m_q) &&
                      !((op_q == VOP_SLIDEUP) && s2_skip_q);
   assign s2_fp_wait   = is_fp_q && s2_mc_act && !fp_ok;
-  assign s2_step_wait = (is_mul_q || is_fixp_mc_q || is_div_q) &&
+  assign s2_ired_wait = is_ired_mc_q && (vm_q || s2_m_q) && (s2_step_q != 7'd1);
+  assign s2_step_wait = (is_mul_q || is_fixp_mc_q || is_div_q || is_int_mc_q) &&
                         s2_mc_act && (s2_step_q != mc_last_q);
-  assign s2_done_fast = (s2_kind_q != K_ELEM) || (!s2_fp_wait && !s2_step_wait);
+  assign s2_done_fast = (s2_kind_q != K_ELEM) ||
+                        (!s2_fp_wait && !s2_ired_wait && !s2_step_wait);
 `ifndef SYNTHESIS
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
@@ -1314,28 +1373,47 @@ module slop_vec
   always_ff @(posedge clk_i) begin
     if (start_i && !run_q) begin
       op_q <= op_i;
-      is_mul_q <= ((op_i >= VOP_MUL) && (op_i <= VOP_NMSUB)) ||
+      begin
+        logic mul_i, div_i, fp_i, fixp_i, mvr_i, sc_i, red_i, mdest_i;
+        logic [6:0] fixp_l;
+        mul_i   = ((op_i >= VOP_MUL) && (op_i <= VOP_NMSUB)) ||
                   (op_i == VOP_SMUL) ||
                   ((op_i >= VOP_WMUL) && (op_i <= VOP_WMACCUS));
-      is_div_q <= (op_i >= VOP_DIV) && (op_i <= VOP_REMU);
-      is_fp_q  <= (op_i >= VOP_FBIN) && (op_i <= VOP_FWRED);
+        div_i   = (op_i >= VOP_DIV) && (op_i <= VOP_REMU);
+        fp_i    = (op_i >= VOP_FBIN) && (op_i <= VOP_FWRED);
+        fixp_i  = slop_cache_pkg::FPGA_TIMING &&
+                  ((((op_i >= VOP_SADD) && (op_i <= VOP_SSRA)) &&
+                    (op_i != VOP_SMUL)) ||
+                   (op_i == VOP_NCLIP) || (op_i == VOP_NCLIPU));
+        mvr_i   = (op_i == VOP_MVR);
+        sc_i    = (op_i == VOP_MVXS) || (op_i == VOP_FMVFS) ||
+                  (op_i == VOP_CPOP) || (op_i == VOP_FIRST);
+        red_i   = f_red(op_i);
+        mdest_i = (op_i == VOP_MADC) || (op_i == VOP_MSBC) ||
+                  ((op_i >= VOP_CMPEQ) && (op_i <= VOP_CMPGT)) ||
+                  (op_i == VOP_MLOG) || (op_i == VOP_MSBIT) || (op_i == VOP_FCMP);
+        fixp_l  = ((op_i == VOP_NCLIP) || (op_i == VOP_NCLIPU)) ? 7'd3 : 7'd2;
+        is_mul_q     <= mul_i;
+        is_div_q     <= div_i;
+        is_fp_q      <= fp_i;
+        is_fixp_mc_q <= fixp_i;
+        fixp_last_q  <= fixp_l;
+        is_ired_mc_q <= slop_cache_pkg::FPGA_TIMING &&
+                        ((op_i == VOP_RED) || (op_i == VOP_WRED));
+        is_int_mc_q  <= slop_cache_pkg::FPGA_TIMING && !mvr_i && !sc_i &&
+                        !red_i && !mdest_i && !mul_i && !fixp_i && !div_i &&
+                        !fp_i && (op_i != VOP_COMPRESS);
+        mc_last_q    <= mul_i
+                        ? (((sew_i <= 3'd1) ? 7'd1 : (sew_i == 3'd2) ? 7'd2 : 7'd4) +
+                           (slop_cache_pkg::FPGA_TIMING ? 7'd4 : 7'd3))
+                        : div_i ? ((7'd8 << sew_i) + 7'd1)
+                        : fixp_i ? fixp_l : 7'd1;
+      end
       unmasked_q <= (op_i == VOP_ADC) || (op_i == VOP_SBC) ||
                     (op_i == VOP_MERGE);
       fp_nst_m1_q <= (op_i == VOP_FMACCW) ? 7'd2 :
                      (op_i == VOP_FBINW)  ? (imm_i[7] ? 7'd1 : 7'd2) :
                      (op_i == VOP_FWRED)  ? 7'd1 : 7'd0;
-      is_fixp_mc_q <= slop_cache_pkg::FPGA_TIMING &&
-                      ((((op_i >= VOP_SADD) && (op_i <= VOP_SSRA)) &&
-                        (op_i != VOP_SMUL)) ||
-                       (op_i == VOP_NCLIP) || (op_i == VOP_NCLIPU));
-      fixp_last_q  <= ((op_i == VOP_NCLIP) || (op_i == VOP_NCLIPU)) ? 7'd2 : 7'd1;
-      mc_last_q    <= (((op_i >= VOP_MUL) && (op_i <= VOP_NMSUB)) ||
-                       (op_i == VOP_SMUL) ||
-                       ((op_i >= VOP_WMUL) && (op_i <= VOP_WMACCUS)))
-                      ? (((sew_i <= 3'd1) ? 7'd1 : (sew_i == 3'd2) ? 7'd2 : 7'd4) + 7'd3)
-                      : ((op_i >= VOP_DIV) && (op_i <= VOP_REMU))
-                      ? ((7'd8 << sew_i) + 7'd1)
-                      : (((op_i == VOP_NCLIP) || (op_i == VOP_NCLIPU)) ? 7'd2 : 7'd1);
       form_q <= form_i;
       sew_q <= sew_i;
       dw_q <= dw_i;
@@ -1436,6 +1514,7 @@ module slop_vec
       end
 
       // ---- S2 multi-cycle datapaths ----
+      mul_pp_q <= mul_pp;
       if (s2_v_q && (s2_kind_q == K_ELEM)) begin
         if (is_mul) begin
           if (s2_step_q == 7'd0) begin
@@ -1446,6 +1525,16 @@ module slop_vec
                     (sew_q == 3'd2) ? {my_abs[31:0], 32'd0} : my_abs;
             mneg_q <= mxn ^ myn;
             macc_q <= '0;
+          end else if (slop_cache_pkg::FPGA_TIMING) begin
+            if (s2_step_q <= mul_nch) my_q <= {my_q[47:0], 16'd0};
+            if ((s2_step_q >= 7'd2) && (s2_step_q <= (mul_nch + 7'd1))) begin
+              macc_q <= {macc_q[111:0] + {48'd0, mul_pp_q[79:16]}, mul_pp_q[15:0]};
+            end else if (s2_step_q == (mul_nch + 7'd2)) begin
+              macc_q <= mneg_q ? (128'd0 - macc_q) : macc_q;
+            end else if (s2_step_q == (mul_nch + 7'd3)) begin
+              mres_q <= r_mul;
+              msat_q <= sat_mul;
+            end
           end else if (s2_step_q <= mul_nch) begin
             my_q <= {my_q[47:0], 16'd0};
             macc_q <= {macc_q[111:0] + {48'd0, mul_pp[79:16]}, mul_pp[15:0]};
@@ -1458,13 +1547,38 @@ module slop_vec
         end
         if (is_fixp_mc_q) begin
           if (s2_step_q == 7'd0) begin
-            nclip_sh_q <= rnd_shift64((op_q == VOP_NCLIP) ? a_s : a,
-                                      shamt_w[5:0], (op_q == VOP_NCLIP), vxrm_q);
-            mres_q <= r_fixp;
-            msat_q <= sat_fixp;
+            fx_q_q   <= fx_q_d;
+            fx_inc_q <= fx_inc_d;
+            fx_rod_q <= fx_rod_d;
+            fx_sum_q <= fx_sum_d;
           end else if (s2_step_q == 7'd1) begin
+            logic sgn_b;
+            sgn_b = fx_sh_arith && fx_q_q[63];
+            nclip_sh_q <= {sgn_b, fx_q_q | {63'd0, fx_rod_q}} + {64'd0, fx_inc_q};
+            mres_q     <= r_fixp;
+            msat_q     <= sat_fixp;
+          end else if (s2_step_q == 7'd2) begin
             mres_q <= r_fixp;
             msat_q <= sat_fixp;
+          end
+        end
+        if (is_int_mc_q && (s2_step_q == 7'd0)) begin
+          mres_q <= r_int;
+        end
+        if (is_ired_mc_q && src_act && (s2_step_q == 7'd0)) begin
+          if (op_q == VOP_WRED) begin
+            mres_q <= acc_q + (imm_q[0] ? a_s : a);
+          end else begin
+            unique case (imm_q[2:0])
+              3'd0: mres_q <= (acc_q + a) & ones_v;
+              3'd1: mres_q <= acc_q & a;
+              3'd2: mres_q <= acc_q | a;
+              3'd3: mres_q <= acc_q ^ a;
+              3'd4: mres_q <= !((acc_q & ones_v) < a) ? a : acc_q;
+              3'd5: mres_q <= !(signed'(sext_el(acc_q, sew_q)) < signed'(sext_el(a, sew_q))) ? a : acc_q;
+              3'd6: mres_q <= !((acc_q & ones_v) > a) ? a : acc_q;
+              default: mres_q <= !(signed'(sext_el(acc_q, sew_q)) > signed'(sext_el(a, sew_q))) ? a : acc_q;
+            endcase
           end
         end
         if (is_div) begin
@@ -1507,7 +1621,9 @@ module slop_vec
             if ((op_q == VOP_FCMP) && src_act) ff_q <= ff_q | fp_res.flags;
           end
           if (is_red && src_act) begin
-            unique case (op_q)
+            if (is_ired_mc_q) begin
+              acc_q <= mres_q;
+            end else unique case (op_q)
               VOP_WRED: acc_q <= acc_q + (imm_q[0] ? a_s : a);
               VOP_FRED, VOP_FWRED: begin
                 acc_q <= fp_res.result;
@@ -1560,7 +1676,7 @@ module slop_vec
   // Unused-by-design bits (lint).
   logic unused;
   assign unused = ^{s2_cw_q[0],
-                    mul_pp[79:76]};
+                    mul_pp[79:76], mul_pp_q[79:76]};
 
 endmodule
 `default_nettype wire

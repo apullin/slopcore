@@ -330,26 +330,107 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   logic [1:0]  bht_q [64];
   logic [63:0] ras_q [RAS];
   logic [1:0]  ras_sp_q, ras_arch_q;    // next free entry: IF's, EX's
+  /* verilator lint_off UNUSEDSIGNAL */
   logic        bp_jal, bp_br, bp_jalr, bp_link_rd, bp_link_rs1;
   logic        bp_call, bp_ret;
   logic [63:0] bp_seq, bp_target, bp_imm;
+  /* verilator lint_on UNUSEDSIGNAL */
   logic [5:0]  bp_idx;
-  assign bp_jal  = (fetch_instr[6:0] == 7'b1101111);
-  assign bp_br   = (fetch_instr[6:0] == 7'b1100011) && (fetch_instr[14:13] != 2'b01);
-  assign bp_jalr = (fetch_instr[6:0] == 7'b1100111) && (fetch_instr[14:12] == 3'b000);
-  assign bp_link_rd  = (fetch_instr[11:7] == 5'd1) || (fetch_instr[11:7] == 5'd5);
-  assign bp_link_rs1 = (fetch_instr[19:15] == 5'd1) || (fetch_instr[19:15] == 5'd5);
-  assign bp_call = (bp_jal || bp_jalr) && bp_link_rd;
-  assign bp_ret  = bp_jalr && bp_link_rs1 && !bp_link_rd;
   assign bp_idx = pc_q[6:1];
-  assign bp_taken = !fetch_fault && (bp_jal || (bp_br && bht_q[bp_idx][1]) || bp_ret);
   assign bp_seq = pc_q + (fetch_rvc ? 64'd2 : 64'd4);
-  assign bp_imm = bp_jal ?
+
+  logic        bp_jal_ref, bp_br_ref, bp_jalr_ref, bp_lrd_ref, bp_lrs1_ref;
+  logic        bp_call_ref, bp_ret_ref, bp_taken_ref;
+  logic [63:0] bp_imm_ref, bp_target_ref;
+  assign bp_jal_ref  = (fetch_instr[6:0] == 7'b1101111);
+  assign bp_br_ref   = (fetch_instr[6:0] == 7'b1100011) && (fetch_instr[14:13] != 2'b01);
+  assign bp_jalr_ref = (fetch_instr[6:0] == 7'b1100111) && (fetch_instr[14:12] == 3'b000);
+  assign bp_lrd_ref  = (fetch_instr[11:7] == 5'd1) || (fetch_instr[11:7] == 5'd5);
+  assign bp_lrs1_ref = (fetch_instr[19:15] == 5'd1) || (fetch_instr[19:15] == 5'd5);
+  assign bp_call_ref = (bp_jal_ref || bp_jalr_ref) && bp_lrd_ref;
+  assign bp_ret_ref  = bp_jalr_ref && bp_lrs1_ref && !bp_lrd_ref;
+  assign bp_taken_ref = !fetch_fault &&
+                        (bp_jal_ref || (bp_br_ref && bht_q[bp_idx][1]) || bp_ret_ref);
+  assign bp_imm_ref = bp_jal_ref ?
       {{43{fetch_instr[31]}}, fetch_instr[31], fetch_instr[19:12], fetch_instr[20],
        fetch_instr[30:21], 1'b0} :
       {{51{fetch_instr[31]}}, fetch_instr[31], fetch_instr[7], fetch_instr[30:25],
        fetch_instr[11:8], 1'b0};
-  assign bp_target = bp_ret ? ras_q[ras_sp_q - 2'd1] : (pc_q + bp_imm);
+  assign bp_target_ref = bp_ret_ref ? ras_q[ras_sp_q - 2'd1] : (pc_q + bp_imm_ref);
+
+  if (FPGA_TIMING) begin : g_bp_fast
+    // Predecode compressed & 32-bit control-flow directly from the raw
+    // parcel / word, bypassing u_rvc decompression on pc_q -> pc_d.
+    logic [31:0] w32;
+    logic        is_rvc, c_j, c_br, c_jr, c_jalr;
+    logic        w_jal, w_br, w_jalr, w_lrd, w_lrs1;
+    logic [63:0] c_j_imm, c_b_imm, w_j_imm, w_b_imm;
+    assign is_rvc  = !straddle_q && !parcel_long;
+    assign w32     = straddle_q ? {fetch_word[15:0], straddle_lo_q}
+                                : (pc_q[1] ? {split_hi, parcel16} : fetch_word);
+    assign c_j     = (parcel16[1:0] == 2'b01) && (parcel16[15:13] == 3'b101);
+    assign c_br    = (parcel16[1:0] == 2'b01) && (parcel16[15:14] == 2'b11);
+    assign c_jr    = (parcel16[1:0] == 2'b10) && (parcel16[15:12] == 4'b1000) &&
+                     (parcel16[6:2] == 5'd0)  && (parcel16[11:7] != 5'd0);
+    assign c_jalr  = (parcel16[1:0] == 2'b10) && (parcel16[15:12] == 4'b1001) &&
+                     (parcel16[6:2] == 5'd0)  && (parcel16[11:7] != 5'd0);
+    assign c_j_imm = {{52{parcel16[12]}}, parcel16[12], parcel16[8], parcel16[10:9],
+                      parcel16[6], parcel16[7], parcel16[2], parcel16[11],
+                      parcel16[5:3], 1'b0};
+    assign c_b_imm = {{55{parcel16[12]}}, parcel16[12], parcel16[6:5], parcel16[2],
+                      parcel16[11:10], parcel16[4:3], 1'b0};
+    assign w_jal   = (w32[6:0] == 7'b1101111);
+    assign w_br    = (w32[6:0] == 7'b1100011) && (w32[14:13] != 2'b01);
+    assign w_jalr  = (w32[6:0] == 7'b1100111) && (w32[14:12] == 3'b000);
+    assign w_lrd   = (w32[11:7] == 5'd1) || (w32[11:7] == 5'd5);
+    assign w_lrs1  = (w32[19:15] == 5'd1) || (w32[19:15] == 5'd5);
+    assign w_j_imm = {{43{w32[31]}}, w32[31], w32[19:12], w32[20], w32[30:21], 1'b0};
+    assign w_b_imm = {{51{w32[31]}}, w32[31], w32[7], w32[30:25], w32[11:8], 1'b0};
+
+    assign bp_jal      = is_rvc ? c_j    : w_jal;
+    assign bp_br       = is_rvc ? c_br   : w_br;
+    assign bp_jalr     = is_rvc ? (c_jr || c_jalr) : w_jalr;
+    assign bp_link_rd  = is_rvc ? c_jalr : w_lrd;
+    assign bp_link_rs1 = is_rvc ? ((parcel16[11:7] == 5'd1) || (parcel16[11:7] == 5'd5))
+                                : w_lrs1;
+    assign bp_call     = (bp_jal || bp_jalr) && bp_link_rd;
+    assign bp_ret      = bp_jalr && bp_link_rs1 && !bp_link_rd;
+    assign bp_taken    = !fetch_fault && (bp_jal || (bp_br && bht_q[bp_idx][1]) || bp_ret);
+    assign bp_imm      = is_rvc ? (c_j ? c_j_imm : c_b_imm)
+                                : (w_jal ? w_j_imm : w_b_imm);
+    assign bp_target   = bp_ret ? ras_q[ras_sp_q - 2'd1] : (pc_q + bp_imm);
+`ifdef SYNTHESIS
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire unused_bp_ref = bp_taken_ref ^ bp_call_ref ^ bp_ret_ref ^ (^bp_target_ref);
+    /* verilator lint_on UNUSEDSIGNAL */
+`else
+    logic bp_chk_live_q;
+    always_ff @(posedge clk_i or negedge rst_ni) begin
+      if (!rst_ni) begin
+        bp_chk_live_q <= 1'b0;
+      end else begin
+        bp_chk_live_q <= 1'b1;
+        if (bp_chk_live_q && if_consume && !straddle_enter && !fetch_fault &&
+            (!is_rvc || !rvc_illegal)) begin
+          if ((bp_taken != bp_taken_ref) || (bp_call != bp_call_ref) ||
+              (bp_ret != bp_ret_ref) || (bp_taken && (bp_target != bp_target_ref)))
+            $error("slop_core: g_bp_fast disagrees with u_rvc prediction at pc=%h", pc_q);
+        end
+      end
+    end
+`endif
+  end else begin : g_bp_orig
+    assign bp_jal      = bp_jal_ref;
+    assign bp_br       = bp_br_ref;
+    assign bp_jalr     = bp_jalr_ref;
+    assign bp_link_rd  = bp_lrd_ref;
+    assign bp_link_rs1 = bp_lrs1_ref;
+    assign bp_call     = bp_call_ref;
+    assign bp_ret      = bp_ret_ref;
+    assign bp_taken    = bp_taken_ref;
+    assign bp_imm      = bp_imm_ref;
+    assign bp_target   = bp_target_ref;
+  end
 
   // IF/ID register
   logic        ifid_valid_q;
@@ -459,8 +540,16 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   logic        idex_ffwd_m1_q, idex_ffwd_w1_q;
   logic        idex_ffwd_m2_q, idex_ffwd_w2_q;
   logic        idex_ffwd_m3_q, idex_ffwd_w3_q;
+  logic        idex_csr_wr_intent_q, idex_csr_fctx_q, idex_fencei_q;
+  logic        id_csr_wr_intent, id_csr_fctx, id_fencei;
   logic [63:0] ifid_link;
-  assign ifid_link = ifid_pc_q + (ifid_rvc_q ? 64'd2 : 64'd4);
+  assign ifid_link        = ifid_pc_q + (ifid_rvc_q ? 64'd2 : 64'd4);
+  assign id_csr_wr_intent = (id_ctrl.funct3[1:0] == 2'b01) || (id_rs1 != 5'd0);
+  assign id_csr_fctx      = (id_imm[11:0] == 12'h180) || (id_imm[11:0] == 12'h280) ||
+                            (id_imm[11:0] == 12'h680) || (id_imm[11:7] == 5'b00111);
+  assign id_fencei        = !ifid_exc_q && !ifid_rvc_q &&
+                            (ifid_instr_q[6:0] == 7'b0001111) &&
+                            (ifid_instr_q[14:12] == 3'b001);
 
   // FP sources of the ID instruction (from the decoder ctrl).
   logic [4:0] id_rs3;
@@ -728,11 +817,20 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
                       ((idex_imm_q[11:0] == 12'hB02) || (idex_imm_q[11:0] == 12'hC02) ||
                        (idex_imm_q[11:0] == 12'h320)) &&
                       (exmem_valid_q || memwb_valid_q);
-  logic ex_fence_wait;
+  logic ex_fence_wait, ex_csr_wait, ex_needs_res, ex_res_done_q, ex_res_hold;
   assign ex_fence_wait = FPGA_TIMING && idex_valid_q &&
                          (idex_ctrl_q.sfence || idex_ctrl_q.hfence) &&
                          !idex_exc_q && (exmem_valid_q || memwb_valid_q);
-  assign ex_hold = vec_ex_stall || ex_mc_busy || ex_ir_wait || ex_fence_wait;
+  assign ex_csr_wait   = FPGA_TIMING && idex_valid_q && idex_ctrl_q.csr &&
+                         idex_csr_wr_intent_q && !idex_exc_q && exmem_valid_q;
+  assign ex_needs_res  = FPGA_TIMING && idex_valid_q && !idex_exc_q &&
+                         (idex_ctrl_q.branch || idex_ctrl_q.jal || idex_ctrl_q.jalr ||
+                          idex_ctrl_q.mret   || idex_ctrl_q.sret || idex_ctrl_q.sfence ||
+                          idex_ctrl_q.hfence || idex_fencei_q ||
+                          (idex_ctrl_q.csr && idex_csr_wr_intent_q && idex_csr_fctx_q));
+  assign ex_res_hold   = ex_needs_res && !ex_res_done_q;
+  assign ex_hold       = vec_ex_stall || ex_mc_busy || ex_ir_wait ||
+                         ex_fence_wait || ex_csr_wait || ex_res_hold;
   // EX contents move to EX/MEM this cycle.
   assign ex_advance = !trap_take && !freeze && !mem_stall && !ex_hold;
 
@@ -1377,24 +1475,25 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
     logic [63:0] bext_a_q, bext_b_q, bext_res_q;
     always_ff @(posedge clk_i or negedge rst_ni) begin
       if (!rst_ni) begin
-        bext_st_q  <= 2'd0;
-        bext_a_q   <= 64'd0;
-        bext_b_q   <= 64'd0;
-        bext_res_q <= 64'd0;
-      end else if (trap_take || !bext_req || ((bext_st_q == 2'd2) && ex_advance)) begin
         bext_st_q <= 2'd0;
-      end else if (bext_st_q == 2'd0) begin
-        bext_st_q <= 2'd1;
-        bext_a_q  <= ex_rs1;
-        bext_b_q  <= idex_ctrl_q.alu_src_imm ? idex_imm_q : ex_rs2;
-      end else if (bext_st_q == 2'd1) begin
-        bext_st_q  <= 2'd2;
+      end else if (trap_take || !bext_req || ((bext_st_q == 2'd3) && ex_advance)) begin
+        bext_st_q <= 2'd0;
+      end else if (bext_st_q != 2'd3) begin
+        bext_st_q <= bext_st_q + 2'd1;
+      end
+    end
+    always_ff @(posedge clk_i) begin
+      if (bext_st_q == 2'd0) begin
+        bext_a_q <= ex_rs1;
+        bext_b_q <= idex_ctrl_q.alu_src_imm ? idex_imm_q : ex_rs2;
+      end
+      if (bext_st_q == 2'd2) begin
         bext_res_q <= bext_raw;
       end
     end
     assign bext_a_in   = bext_a_q;
     assign bext_b_in   = bext_b_q;
-    assign bext_done_q = (bext_st_q == 2'd2);
+    assign bext_done_q = (bext_st_q == 2'd3);
     assign bext_result = bext_res_q;
   end else begin : g_bext_comb
     assign bext_a_in   = ex_rs1;
@@ -1402,7 +1501,8 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
     assign bext_done_q = 1'b0;
     assign bext_result = bext_raw;
   end
-  slop_bext u_bext (
+  slop_bext #(.PIPELINED(FPGA_TIMING)) u_bext (
+      .clk_i     (clk_i),
       .op_i      (idex_ctrl_q.bext_op[5:0]),
       .a_i       (bext_a_in),
       .b_i       (bext_b_in),
@@ -1437,16 +1537,19 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   end
   // !mem_stall: a CSR write must not commit while an older
   // instruction is parked in MEM (it could still page-fault).
-  assign csr_wr_intent = (idex_ctrl_q.funct3[1:0] == 2'b01) ||
-                         (idex_rs1_addr_q != 5'd0);
+  assign csr_wr_intent = FPGA_TIMING ? idex_csr_wr_intent_q
+                                     : ((idex_ctrl_q.funct3[1:0] == 2'b01) ||
+                                        (idex_rs1_addr_q != 5'd0));
+  // Under FPGA_TIMING, ex_csr_wait drains exmem_valid_q before csr_we,
+  // so mem_stall and mem_exc are guaranteed 0 when csr_we asserts.
   assign csr_we = idex_valid_q && idex_ctrl_q.csr && !idex_exc_q &&
-                  !trap_fire && !mem_exc && !mem_stall && !vec_ex_stall &&
-                  !ex_ir_wait && csr_wr_intent;
+                  !trap_fire && !ex_hold && csr_wr_intent &&
+                  (FPGA_TIMING ? !exmem_valid_q : (!mem_exc && !mem_stall));
   assign ex_csr_write = idex_valid_q && idex_ctrl_q.csr && !idex_exc_q &&
                         csr_wr_intent;
   assign sfence_fire = idex_valid_q &&
                        (idex_ctrl_q.sfence || idex_ctrl_q.hfence) &&
-                       !idex_exc_q && !sys_illegal &&
+                       !idex_exc_q && !sys_illegal && !ex_res_hold &&
                        (FPGA_TIMING ? !(exmem_valid_q || memwb_valid_q) : !mem_stall);
   assign sys_op = idex_ctrl_q.mret   ? 3'd1 :
                   idex_ctrl_q.sret   ? 3'd2 :
@@ -1456,17 +1559,17 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
                   idex_ctrl_q.hlv    ? 3'd7 : 3'd0;
   assign ex_ret = idex_valid_q && (idex_ctrl_q.mret || idex_ctrl_q.sret) &&
                   !idex_exc_q && !sys_illegal;
-  // FENCE.I (MISC-MEM funct3=001; decodes as a NOP) serializes
-  // like SFENCE: younger instructions are refetched after it
-  // has cleaned the D$ and invalidated the I$ in MEM.
   logic ex_fencei;
-  assign ex_fencei = idex_valid_q && !idex_exc_q && !idex_rvc_q &&
-                     (idex_instr_q[6:0] == 7'b0001111) &&
-                     (idex_instr_q[14:12] == 3'b001);
-  assign csr_fetch_ctx = (idex_imm_q[11:0] == 12'h180) ||       // satp
-                         (idex_imm_q[11:0] == 12'h280) ||       // vsatp
-                         (idex_imm_q[11:0] == 12'h680) ||       // hgatp
-                         (idex_imm_q[11:7] == 5'b00111);        // 380-3FF: PMP
+  assign ex_fencei = idex_valid_q && !idex_exc_q &&
+                     (FPGA_TIMING ? idex_fencei_q
+                                  : (!idex_rvc_q &&
+                                     (idex_instr_q[6:0] == 7'b0001111) &&
+                                     (idex_instr_q[14:12] == 3'b001)));
+  assign csr_fetch_ctx = FPGA_TIMING ? idex_csr_fctx_q
+                                     : ((idex_imm_q[11:0] == 12'h180) ||
+                                        (idex_imm_q[11:0] == 12'h280) ||
+                                        (idex_imm_q[11:0] == 12'h680) ||
+                                        (idex_imm_q[11:7] == 5'b00111));
   // SFENCE/HFENCE, FENCE.I, xRET, and translation/PMP CSR writes
   // serialize: redirect to the next instruction and flush IF/ID.
   assign ex_serialize = ex_ret || ex_fencei ||
@@ -1491,46 +1594,69 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
     else                                     ex_result = alu_result;
   end
 
+  logic branch_taken_raw;
   always_comb begin
     unique case (idex_ctrl_q.funct3)
-      3'b000:  branch_taken = (ex_rs1 == ex_rs2);
-      3'b001:  branch_taken = (ex_rs1 != ex_rs2);
-      3'b100:  branch_taken = ($signed(ex_rs1) < $signed(ex_rs2));
-      3'b101:  branch_taken = ($signed(ex_rs1) >= $signed(ex_rs2));
-      3'b110:  branch_taken = (ex_rs1 < ex_rs2);
-      3'b111:  branch_taken = (ex_rs1 >= ex_rs2);
-      default: branch_taken = 1'b0;
+      3'b000:  branch_taken_raw = (ex_rs1 == ex_rs2);
+      3'b001:  branch_taken_raw = (ex_rs1 != ex_rs2);
+      3'b100:  branch_taken_raw = ($signed(ex_rs1) < $signed(ex_rs2));
+      3'b101:  branch_taken_raw = ($signed(ex_rs1) >= $signed(ex_rs2));
+      3'b110:  branch_taken_raw = (ex_rs1 < ex_rs2);
+      3'b111:  branch_taken_raw = (ex_rs1 >= ex_rs2);
+      default: branch_taken_raw = 1'b0;
     endcase
   end
 
-  // With IALIGN=16 a control target is misaligned only if
-  // bit 0 is set, which no encodable target can be (branch
-  // and JAL immediates are even, JALR clears bit 0); the
-  // check is retained in that form for completeness.
-  logic jump_misalign;
-  logic [63:0] jalr_target;
-  assign jump_misalign = idex_valid_q && !idex_exc_q && !ex_illegal &&
-      (idex_ctrl_q.jal || idex_ctrl_q.jalr ||
-       (idex_ctrl_q.branch && branch_taken)) && redirect_pc[0];
-
-  // IF went on at idex_ptgt_q (idex_pred_q) or at the next
-  // instruction. A direct target cannot differ; a return's can.
-  logic ex_taken, ex_mispredict;
-  assign ex_taken = idex_ctrl_q.jal || idex_ctrl_q.jalr ||
-                    (idex_ctrl_q.branch && branch_taken);
+  logic        jump_misalign, ex_taken, ex_mispredict;
+  logic [63:0] jalr_target, redirect_pc_raw;
+  assign jalr_target   = (ex_rs1 + idex_imm_q) & ~64'd1;
+  assign ex_taken      = idex_ctrl_q.jal || idex_ctrl_q.jalr ||
+                         (idex_ctrl_q.branch && branch_taken_raw);
   assign ex_mispredict = (ex_taken != idex_pred_q) ||
                          (idex_ctrl_q.jalr && (jalr_target != idex_ptgt_q));
-  assign jalr_target = (ex_rs1 + idex_imm_q) & ~64'd1;
-  assign flush = idex_valid_q && !idex_exc_q && !ex_illegal && !ex_hold &&
-                 !jump_misalign && (ex_mispredict || ex_serialize);
   always_comb begin
-    if (ex_ret)                  redirect_pc = xret_pc;
+    if (ex_ret)                  redirect_pc_raw = xret_pc;
     else if (idex_ctrl_q.sfence || idex_ctrl_q.hfence || ex_fencei || idex_ctrl_q.csr)
-                                 redirect_pc = idex_link_q;
-    else if (idex_ctrl_q.jalr)   redirect_pc = jalr_target;
-    else if (idex_ctrl_q.branch && !branch_taken)   // predicted taken
-                                 redirect_pc = idex_link_q;
-    else                         redirect_pc = idex_pc_q + idex_imm_q;
+                                 redirect_pc_raw = idex_link_q;
+    else if (idex_ctrl_q.jalr)   redirect_pc_raw = jalr_target;
+    else if (idex_ctrl_q.branch && !branch_taken_raw)
+                                 redirect_pc_raw = idex_link_q;
+    else                         redirect_pc_raw = idex_pc_q + idex_imm_q;
+  end
+
+  if (FPGA_TIMING) begin : g_ex_res_mc
+    logic        ex_br_taken_q, ex_flush_q;
+    logic [63:0] ex_redir_pc_q;
+    always_ff @(posedge clk_i or negedge rst_ni) begin
+      if (!rst_ni) begin
+        ex_res_done_q <= 1'b0;
+      end else if (trap_take || !ex_needs_res || (ex_res_done_q && ex_advance)) begin
+        ex_res_done_q <= 1'b0;
+      end else if (!freeze && !mem_stall && !ex_ir_wait && !ex_fence_wait && !ex_csr_wait) begin
+        ex_res_done_q <= 1'b1;
+      end
+    end
+    always_ff @(posedge clk_i) begin
+      if (!ex_res_done_q && !freeze && !mem_stall && !ex_ir_wait && !ex_fence_wait && !ex_csr_wait) begin
+        ex_br_taken_q <= branch_taken_raw;
+        ex_redir_pc_q <= redirect_pc_raw;
+        ex_flush_q    <= !ex_illegal && (ex_mispredict || ex_serialize);
+      end
+    end
+    // With IALIGN=16, branch/JAL immediates are even and JALR clears bit 0.
+    assign jump_misalign = 1'b0;
+    assign branch_taken  = ex_br_taken_q;
+    assign redirect_pc   = ex_redir_pc_q;
+    assign flush         = ex_res_done_q && ex_flush_q && !ex_hold;
+  end else begin : g_ex_res_comb
+    assign ex_res_done_q = 1'b0;
+    assign branch_taken  = branch_taken_raw;
+    assign redirect_pc   = redirect_pc_raw;
+    assign jump_misalign = idex_valid_q && !idex_exc_q && !ex_illegal &&
+        (idex_ctrl_q.jal || idex_ctrl_q.jalr ||
+         (idex_ctrl_q.branch && branch_taken)) && redirect_pc[0];
+    assign flush         = idex_valid_q && !idex_exc_q && !ex_illegal && !ex_hold &&
+                           !jump_misalign && (ex_mispredict || ex_serialize);
   end
 
   logic [2:0] ex_agu_low3;
@@ -1628,7 +1754,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   // VLS_RW (VRF_OREG only): the cycle between an element's VRF
   // read in VLS_RD and its use in VLS_ACC (two-cycle VRF reads).
   localparam logic [2:0] VLS_RD = 3'd0, VLS_ACC = 3'd1, VLS_WO = 3'd2,
-                         VLS_RW = 3'd3, VLS_IDX = 3'd4;
+                         VLS_RW = 3'd3, VLS_IDX = 3'd4, VLS_END = 3'd5;
   logic        vls_done, vls_elem_done;
   logic        vls_whole, vls_strided, vls_indexed, vls_ff, vls_maskls;
   logic        vls_started_q;
@@ -1681,7 +1807,9 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   assign ex_vls_eew_code = (idex_ctrl_q.bext_op == VLS_WHOLE) ? 3'd0 :
                            (idex_ctrl_q.bext_op == VLS_INDEXED) ? csr_vtype[5:3] :
                            ex_vls_idx_eew;
-  assign ex_vl_next = (vls_ff_trim && !trap_fire) ? vls_cur : csr_vl;
+  // Under FPGA_TIMING, g_vec_leg holds younger vector ops behind vls_is,
+  // so vls_ff_trim is always 0 when a VLS op advances to EX/MEM.
+  assign ex_vl_next = (!FPGA_TIMING && vls_ff_trim && !trap_fire) ? vls_cur : csr_vl;
   assign ex_vls_vl_eff = (idex_ctrl_q.bext_op == VLS_WHOLE)
       ? {54'd0, ({1'b0, idex_instr_q[31:29]} + 4'd1), 6'd0}
       : (idex_ctrl_q.bext_op == VLS_MASK) ? ((ex_vl_next + 64'd7) >> 3) : ex_vl_next;
@@ -1788,17 +1916,24 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
                          !(|mmu_d_pa[63:56]) && mem_port_done;
   // Fault-only-first: a fault after at least one completed
   // element trims vl to the faulting index, no trap.
-  logic vls_fault_raw;
-  assign vls_fault_raw = vls_is &&
-      (mem_trans_fault || mem_pmp_fault || vls_misalign);
-  // RVV 1.0 7.7: only a fault on element 0 traps; a fault on
-  // any later element (even if element 0 was masked off or
-  // below vstart) trims vl to that index.
-  assign vls_ff_trim = vls_ff && vls_fault_raw && (vls_cur != 64'd0);
-  assign vls_done = vls_is &&
-                    (vls_ff_trim || ((vls_ph == VLS_RD) && !vls_in_range));
-  logic vls_fault;
-  assign vls_fault = vls_fault_raw && !vls_ff_trim;
+  logic        vls_fault_raw, vls_ff_trim_raw, vls_done_raw, vls_fault_comb;
+  logic        vls_fault;
+  /* verilator lint_off UNUSEDSIGNAL */
+  logic        vls_done_q, vls_fault_q, vls_trim_q;
+  logic [63:0] vls_fcause_q, vls_ftval_q, vls_fgpa_q;
+  /* verilator lint_on UNUSEDSIGNAL */
+  assign vls_fault_raw   = vls_is && (vls_ph != VLS_END) &&
+                           (mem_trans_fault || mem_pmp_fault || vls_misalign);
+  assign vls_ff_trim_raw = vls_ff && vls_fault_raw && (vls_cur != 64'd0);
+  assign vls_done_raw    = vls_is && (vls_ph != VLS_END) &&
+                           (vls_ff_trim_raw || ((vls_ph == VLS_RD) && !vls_in_range));
+  assign vls_fault_comb  = vls_fault_raw && !vls_ff_trim_raw;
+  assign vls_ff_trim     = FPGA_TIMING ? (vls_is && (vls_ph == VLS_END) && vls_trim_q)
+                                       : vls_ff_trim_raw;
+  assign vls_done        = FPGA_TIMING ? (vls_is && (vls_ph == VLS_END) && vls_done_q)
+                                       : vls_done_raw;
+  assign vls_fault       = FPGA_TIMING ? (vls_is && (vls_ph == VLS_END) && vls_fault_q)
+                                       : vls_fault_comb;
   // Load data write-back: one element per completed access,
   // or the buffered fields of a segment in the write-out
   // phase. Never while an older instruction traps.
@@ -1832,10 +1967,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   // Off: main's condition as written (same netlist as main).
   logic vls_clear;
   if (FPGA_TIMING) begin : g_vls_end
-    logic vls_end;
-    assign vls_end = (vls_done || vls_fault) &&
-                     !(data_xlate && !mmu_d_ok && !mmu_d_fault);
-    assign vls_clear = !vls_is || vls_end || trap_fire;
+    assign vls_clear = !vls_is || ((vls_ph == VLS_END) && !freeze && !mem_stall) || trap_fire;
   end else begin : g_vls_end_off
     assign vls_clear = !vls_is || vls_done || vls_fault || trap_fire;
   end
@@ -1848,10 +1980,26 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
       vls_ea_q <= 64'd0;
       vls_fva_q <= 64'd0;
       vls_idx_va_q <= 64'd0;
+      vls_done_q <= 1'b0;
+      vls_fault_q <= 1'b0;
+      vls_trim_q <= 1'b0;
     end else if (vls_clear) begin
       vls_started_q <= 1'b0;
       vls_ph_q <= VLS_RD;
       vls_f_q <= 3'd0;
+      vls_done_q <= 1'b0;
+      vls_fault_q <= 1'b0;
+      vls_trim_q <= 1'b0;
+    end else if (FPGA_TIMING && (vls_ph != VLS_END) && (vls_done_raw || vls_fault_comb)) begin
+      vls_started_q <= 1'b1;
+      vls_ph_q      <= VLS_END;
+      vls_f_q       <= vls_f;
+      vls_i_q       <= vls_i;
+      vls_ea_q      <= vls_ea;
+      vls_fva_q     <= vls_fva;
+      vls_done_q    <= vls_done_raw;
+      vls_fault_q   <= vls_fault_comb;
+      vls_trim_q    <= vls_ff_trim_raw;
     end else begin
       vls_started_q <= 1'b1;
       vls_ph_q <= vls_ph;
@@ -1896,6 +2044,9 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
           vls_ph_q <= VLS_ACC;
           vls_idx_va_q <= exmem_addr_q + vls_index + ({61'd0, vls_f} << vls_eew_code);
         end
+        VLS_END: begin
+          vls_ph_q <= VLS_END;
+        end
         default: begin  // VLS_WO
           if (!vls_last_field) begin
             vls_f_q <= vls_f + 3'd1;
@@ -1914,6 +2065,19 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   always_ff @(posedge clk_i) begin
     if (vls_elem_done && (FPGA_TIMING || vls_seg) && exmem_ctrl_q.mem_read) begin
       vls_seg_q[vls_f] <= vls_ld_el;
+    end
+    if (FPGA_TIMING && vls_is && (vls_ph != VLS_END) && vls_fault_comb) begin
+      vls_ftval_q <= mem_va;
+      vls_fgpa_q  <= (!vls_misalign && mem_trans_fault) ? mmu_d_fault_gpa : 64'd0;
+      if (vls_misalign) begin
+        vls_fcause_q <= exmem_ctrl_q.mem_write ? 64'd6 : 64'd4;
+      end else if (mem_trans_fault) begin
+        vls_fcause_q <= exmem_ctrl_q.mem_write
+            ? (mmu_d_fault_guest ? 64'd23 : mmu_d_fault_page ? 64'd15 : 64'd7)
+            : (mmu_d_fault_guest ? 64'd21 : mmu_d_fault_page ? 64'd13 : 64'd5);
+      end else begin
+        vls_fcause_q <= exmem_ctrl_q.mem_write ? 64'd7 : 64'd5;
+      end
     end
   end
 
@@ -2117,7 +2281,9 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   // AMO read-modify-write in MEM: the write phase combines the
   // value saved from the read phase with rs2.
   logic [63:0] eff_store_data, amo_old;
-  assign amo_old = amo_rdata_q >> {mem_va[2:0], 3'b000};
+  // AMO never executes on VLS: use exmem_addr_q[2:0] directly under
+  // FPGA_TIMING so vls_idx_va_q never feeds the AMO read-modify-write ALU.
+  assign amo_old = amo_rdata_q >> {(FPGA_TIMING ? exmem_addr_q[2:0] : mem_va[2:0]), 3'b000};
   always_comb begin
     logic [31:0] a32, b32, r32;
     logic [63:0] r64;
@@ -2302,14 +2468,21 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   logic vls_can_trim;
   assign vls_can_trim = vls_is && vls_ff && (vls_i != 10'd0);
   assign mem_exc = (exmem_valid_q && exmem_exc_q) ||
-                   (!exmem_exc_q && !vls_can_trim &&
-                    (vls_misalign || mem_trans_fault || mem_pmp_fault));
+                   (FPGA_TIMING
+                    ? (vls_is ? vls_fault : (!exmem_exc_q && (mem_trans_fault || mem_pmp_fault)))
+                    : (!exmem_exc_q && !vls_can_trim &&
+                       (vls_misalign || mem_trans_fault || mem_pmp_fault)));
   always_comb begin
     if (exmem_exc_q) begin
       mem_gva = exmem_gva_q;
       mem_cause = exmem_cause_q;
       mem_tval = exmem_tval_q;
       mem_gpa = exmem_gpa_q;
+    end else if (FPGA_TIMING && vls_is) begin
+      mem_gva   = 1'b0;
+      mem_cause = vls_fault ? vls_fcause_q : 64'd0;
+      mem_tval  = vls_fault ? vls_ftval_q  : 64'd0;
+      mem_gpa   = vls_fault ? vls_fgpa_q   : 64'd0;
     end else if (vls_misalign && !vls_can_trim) begin
       mem_gva = 1'b0;
       mem_cause = exmem_ctrl_q.mem_write ? 64'd6 : 64'd4;
@@ -2340,7 +2513,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   // ------------------------------------------------------------
   // CSR / privileged unit
   // ------------------------------------------------------------
-  logic        csr_adue_dis, csr_vs_adue_dis;
+  logic        csr_adue_dis, csr_vs_adue_dis, csr_if_ctx_chg;
   logic [63:0] pmp_sh_addr;
   logic [1:0]  pmp_sh_acc, pmp_sh_priv;
   logic        pmp_sh_wide, pmp_sh_allow, pmp_sh_unif;
@@ -2402,7 +2575,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
       .wdata_i       (csr_wdata),
       .sys_illegal_o (sys_illegal),
       .sys_op_i      (sys_op),
-      .ret_en_i      (ex_ret && !trap_fire && !mem_exc && !mem_stall),
+      .ret_en_i      (ex_ret && !ex_hold && !trap_fire && !mem_exc && !mem_stall),
       .trap_take_i   (trap_take),
       .trap_cause_i  (memwb_cause_q),
       .trap_pc_i     (memwb_pc_q),
@@ -2435,6 +2608,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
       .hgatp_o       (csr_hgatp),
       .adue_dis_o    (csr_adue_dis),
       .vs_adue_dis_o (csr_vs_adue_dis),
+      .if_ctx_chg_o  (csr_if_ctx_chg),
       .mstatus_o     (csr_mstatus),
       .xret_pc_o     (xret_pc),
       .retire_i      (memwb_valid_q && !memwb_exc_q && !mem_stall),
@@ -2493,10 +2667,11 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
     logic [55:0] wpmp_res_pa_q;
     logic [1:0]  wpmp_res_acc_q;
 
-    // Single registered PMP miss engine: arbitrates among cache misses
-    // (0=data, 1=walk, 2=fetch, 3=prefetch), latches the winning request,
-    // and evaluates ONE 16-entry PMP + page-uniformity check in u_csr.
-    logic        pmp_req_v_q, pmp_req_wide_q;
+    // Two-cycle PMP miss engine matching u_csr's two-stage g_sh_pmp_s1:
+    // st=0 latches winning request, st=1 registers Stage-1 vectors in u_csr,
+    // st=2 commits Stage-2 priority/uniformity verdict.
+    logic [1:0]  pmp_req_st_q;
+    logic        pmp_req_wide_q;
     logic [1:0]  pmp_req_port_q, pmp_req_acc_q, pmp_req_priv_q;
     logic [63:0] pmp_req_addr_q;
 
@@ -2539,28 +2714,30 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
     assign walk_pmp_wait  = walk_req && !wpmp_hit && !wpmp_res_hit;
 
     logic ipmp_commit, fpa_commit, dpmp_commit, wpmp_commit;
-    assign dpmp_commit = !csr_pmp_wr && pmp_req_v_q && (pmp_req_port_q == 2'd0);
-    assign wpmp_commit = !csr_pmp_wr && pmp_req_v_q && (pmp_req_port_q == 2'd1);
-    assign ipmp_commit = !csr_pmp_wr && pmp_req_v_q && (pmp_req_port_q == 2'd2);
-    assign fpa_commit  = !csr_pmp_wr && pmp_req_v_q && (pmp_req_port_q == 2'd3);
+    assign dpmp_commit = !csr_pmp_wr && (pmp_req_st_q == 2'd2) && (pmp_req_port_q == 2'd0);
+    assign wpmp_commit = !csr_pmp_wr && (pmp_req_st_q == 2'd2) && (pmp_req_port_q == 2'd1);
+    assign ipmp_commit = !csr_pmp_wr && (pmp_req_st_q == 2'd2) && (pmp_req_port_q == 2'd2);
+    assign fpa_commit  = !csr_pmp_wr && (pmp_req_st_q == 2'd2) && (pmp_req_port_q == 2'd3);
 
     always_ff @(posedge clk_i or negedge rst_ni) begin
       if (!rst_ni) begin
-        pmp_req_v_q <= 1'b0;
+        pmp_req_st_q <= 2'd0;
         ipmp_v_q <= 1'b0; ipmp_res_v_q <= 1'b0; ipmp_res_ok_q <= 1'b0;
         fpa_res_v_q <= 1'b0; fpa_res_ok_q <= 1'b0;
         dpmp_v_q <= 1'b0; dpmp_res_v_q <= 1'b0; dpmp_res_ok_q <= 1'b0;
         wpmp_v_q <= 1'b0; wpmp_res_v_q <= 1'b0; wpmp_res_ok_q <= 1'b0;
       end else if (csr_pmp_wr) begin
-        pmp_req_v_q <= 1'b0;
+        pmp_req_st_q <= 2'd0;
         ipmp_v_q <= 1'b0; ipmp_res_v_q <= 1'b0; fpa_res_v_q <= 1'b0;
         dpmp_v_q <= 1'b0; dpmp_res_v_q <= 1'b0;
         wpmp_v_q <= 1'b0; wpmp_res_v_q <= 1'b0;
       end else begin
-        if (pmp_req_v_q) begin
-          pmp_req_v_q <= 1'b0;
+        if (pmp_req_st_q == 2'd2) begin
+          pmp_req_st_q <= 2'd0;
+        end else if (pmp_req_st_q == 2'd1) begin
+          pmp_req_st_q <= 2'd2;
         end else if (mem_pmp_wait || walk_pmp_wait || if_pmp_wait || fpa_pmp_wait) begin
-          pmp_req_v_q <= 1'b1;
+          pmp_req_st_q <= 2'd1;
         end
 
         if (ipmp_commit) begin
@@ -2600,7 +2777,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
     // load directly from pmp_req_*_q (the exact inputs evaluated by
     // pmp_sh_*), making tag/verdict updates 100% atomic.
     always_ff @(posedge clk_i) begin
-      if (!pmp_req_v_q) begin
+      if (pmp_req_st_q == 2'd0) begin
         if (mem_pmp_wait) begin
           pmp_req_port_q <= 2'd0;
           pmp_req_addr_q <= mmu_d_pa;
@@ -2709,6 +2886,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   //   SFENCE flush younger instructions, and traps flush everything.
   // A port that served MEM always holds MEM (mem_stall), so the EX
   // capture is never lost.
+  logic [63:0] ex_agu_addr;
   if (FPGA_TIMING) begin : g_dl
     logic        dl_hlv;
 `ifdef SYNTHESIS
@@ -2717,9 +2895,10 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
     logic [63:0] ex_rs1_agu;
 `endif
     logic [63:0] agu;
-    assign ex_rs1_agu = (idex_fwd_m1_q && !exmem_exc_q) ? exmem_result_q :
-                        (idex_fwd_w1_q && !memwb_exc_q) ? memwb_result_q : idex_rs1_q;
-    assign agu = ex_rs1_agu + idex_imm_q;
+    assign ex_rs1_agu  = (idex_fwd_m1_q && !exmem_exc_q) ? exmem_result_q :
+                         (idex_fwd_w1_q && !memwb_exc_q) ? memwb_result_q : idex_rs1_q;
+    assign agu         = ex_rs1_agu + idex_imm_q;
+    assign ex_agu_addr = agu;
     assign dl_mem = (data_xlate && !mmu_d_ok && !mmu_d_fault) ||
                     (vls_is && (((vls_ph == VLS_RD) && vls_in_range) ||
                                 (vls_ph == VLS_RW) || (vls_ph == VLS_IDX)));
@@ -2745,6 +2924,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
     end
 `endif
   end else begin : g_dl_off
+    assign ex_agu_addr = alu_result;
     assign dl_va = 64'd0;
     assign dl_write = 1'b0;
     assign dl_exec = 1'b0;
@@ -2758,7 +2938,10 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
     assign dl_vld = 1'b0;
   end
 
-  slop_mmu #(.FPGA_TIMING(FPGA_TIMING)) u_mmu (
+  slop_mmu #(
+      .FPGA_TIMING   (FPGA_TIMING),
+      .EXT_IF_CTX_CHG(FPGA_TIMING)
+  ) u_mmu (
       .clk_i            (clk_i),
       .rst_ni           (rst_ni),
       .satp_i           (csr_fsatp),
@@ -2813,7 +2996,8 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
       .walk_rdata_i     (FPGA_TIMING ? walk_rdata_q : drsp_rdata_i),
       .walk_pmp_allow_i (pmp_allow_walk),
       .adue_dis_i       (csr_adue_dis),
-      .vs_adue_dis_i    (csr_vs_adue_dis)
+      .vs_adue_dis_i    (csr_vs_adue_dis),
+      .if_ctx_chg_i     (csr_if_ctx_chg)
   );
 
   // ------------------------------------------------------------
@@ -3001,6 +3185,9 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
       idex_ffwd_w2_q <= 1'b0;
       idex_ffwd_m3_q <= 1'b0;
       idex_ffwd_w3_q <= 1'b0;
+      idex_csr_wr_intent_q <= 1'b0;
+      idex_csr_fctx_q <= 1'b0;
+      idex_fencei_q <= 1'b0;
       idex_ctrl_q <= '0;
       idex_imm_q <= 64'd0;
       idex_instr_q <= 32'd0;
@@ -3075,7 +3262,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
       exmem_pc_q <= idex_pc_q;
       exmem_ctrl_q <= idex_ctrl_q;
       exmem_result_q <= ex_result;
-      exmem_addr_q <= alu_result;
+      exmem_addr_q <= ex_agu_addr;
       exmem_store_data_q <= idex_ctrl_q.fp_rs2 ? ex_frs2 : ex_rs2;
       exmem_vm_q <= idex_instr_q[25];
       exmem_vs2_q <= idex_instr_q[24:20];
@@ -3160,6 +3347,9 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
         idex_rs1_addr_q <= 5'd0;
         idex_rs2_addr_q <= 5'd0;
         idex_rd_q <= 5'd0;
+        idex_csr_wr_intent_q <= 1'b0;
+        idex_csr_fctx_q <= 1'b0;
+        idex_fencei_q <= 1'b0;
         idex_exc_q <= 1'b1;
         idex_cause_q <= irq_cause;
         idex_tval_q <= 64'd0;
@@ -3184,6 +3374,9 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
         idex_rs1_addr_q <= id_rs1;
         idex_rs2_addr_q <= id_rs2;
         idex_rd_q <= id_rd;
+        idex_csr_wr_intent_q <= !ifid_exc_q && id_csr_wr_intent;
+        idex_csr_fctx_q <= !ifid_exc_q && id_csr_fctx;
+        idex_fencei_q <= id_fencei;
         idex_exc_q <= id_exc;
         idex_cause_q <= id_cause;
         idex_tval_q <= id_tval;

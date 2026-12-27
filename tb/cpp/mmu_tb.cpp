@@ -214,7 +214,8 @@ int main(int argc, char** argv) {
   d->d_valid_i = 1;
   d->eval();
   CHECK(!d->d_fault_o && !d->d_ok_o);
-  tick();  // MEM's replay
+  tick();  // MEM's replay (CAM1, or single-stage)
+  if (!d->d_fault_o) tick();  // CAM2 under two-stage FPGA_TIMING
   CHECK(d->d_fault_o && d->d_fault_page_o);
   d->d_valid_i = 0;
   d->eval();
@@ -356,9 +357,16 @@ int main(int argc, char** argv) {
   d->d_va_i = 0x409000ull;
   d->d_write_i = 0;
   d->d_priv_i = 1;
-  tick();  // walker latches the fetch request, holds in W_READ
+  for (int i = 0; i < 6 && !d->walk_req_o; ++i) tick();  // walker latches fetch request
+  CHECK(d->walk_req_o);
   d->d_valid_i = 1;
-  tick();  // data preempts the fetch walk
+  bool seen_abandon = false;
+  for (int i = 0; i < 6; ++i) {
+    d->eval();
+    if (d->walk_abandon_o) { seen_abandon = true; tick(); break; }
+    tick();  // data lookup + preempts fetch walk
+  }
+  CHECK(seen_abandon);
   d->walk_grant_i = 1;
   pa = 0;
   for (int i = 0; i < 40 && !d->d_ok_o; ++i) tick();

@@ -94,18 +94,33 @@ module slop_soc_top #(
   // Separate first/second flops so the released reset (used as an
   // async reset downstream) is never also a flop data input
   // (Verilator SYNCASYNCNET).
-  logic rst_meta_q, rst_sync_q;
-  logic rst_n;
+  // Per-subsystem second-stage reset replicas (async assert, lockstep
+  // synchronous release) keep recovery routing local (< 1.5 ns) instead
+  // of dragging one reset tree across CPU, crypto, and peripherals.
+  logic rst_meta_q;
+`ifdef SYNTHESIS
+  (* keep = "true", equivalent_register_removal = "no", max_fanout = 48 *)
+  logic rst_cpu_q, rst_crypto_q, rst_periph_q;
+`else
+  logic rst_cpu_q, rst_crypto_q, rst_periph_q;
+`endif
+  logic rst_n, rst_crypto_n, rst_periph_n;
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
-      rst_meta_q <= 1'b0;
-      rst_sync_q <= 1'b0;
+      rst_meta_q   <= 1'b0;
+      rst_cpu_q    <= 1'b0;
+      rst_crypto_q <= 1'b0;
+      rst_periph_q <= 1'b0;
     end else begin
-      rst_meta_q <= 1'b1;
-      rst_sync_q <= rst_meta_q;
+      rst_meta_q   <= 1'b1;
+      rst_cpu_q    <= rst_meta_q;
+      rst_crypto_q <= rst_meta_q;
+      rst_periph_q <= rst_meta_q;
     end
   end
-  assign rst_n = rst_sync_q;
+  assign rst_n        = rst_cpu_q;
+  assign rst_crypto_n = rst_crypto_q;
+  assign rst_periph_n = rst_periph_q;
 
   localparam logic [63:0] ROM_BASE    = 64'h0000_1000;
   localparam logic [63:0] FIN_BASE    = 64'h0010_0000;
@@ -178,7 +193,7 @@ module slop_soc_top #(
 
   slop_soc_fabric #(.RAM_BASE(RAM_BASE)) u_fabric (
       .clk_i         (clk_i),
-      .rst_ni        (rst_n),
+      .rst_ni        (rst_periph_n),
       .m_req_valid_i (c_req_valid),
       .m_req_ready_o (c_req_ready),
       .m_req_addr_i  (c_req_addr),
@@ -212,16 +227,41 @@ module slop_soc_top #(
       .dev_stall_i   (crypto_stall)
   );
 
-  // Device decode (the fabric presents one access at a time).
+  // Device decode (the fabric presents one access at a time; under
+  // SLOP_FPGA_TIMING, D_DEC gives one cycle with !dev_sel to register
+  // the 64-bit range decode before D_ACC presents dev_sel/dev_re/dev_be).
+  logic sel_rom_c, sel_clint_c, sel_plic_c, sel_uart_c, sel_crypto_c;
+  logic sel_fin_c, sel_rtc_c;
   logic sel_rom, sel_clint, sel_plic, sel_uart, sel_crypto;
   logic sel_fin, sel_rtc;
-  assign sel_rom = in_range(dev_addr, ROM_BASE, 64'h1000);
-  assign sel_fin = in_range(dev_addr, FIN_BASE, 64'h1000);
-  assign sel_rtc = in_range(dev_addr, RTC_BASE, 64'h1000);
-  assign sel_clint = in_range(dev_addr, CLINT_BASE, 64'h1_0000);
-  assign sel_plic = in_range(dev_addr, PLIC_BASE, 64'h400_0000);
-  assign sel_uart = in_range(dev_addr, UART_BASE, 64'h100);
-  assign sel_crypto = in_range(dev_addr, CRYPTO_BASE, 64'h100);
+  assign sel_rom_c    = in_range(dev_addr, ROM_BASE, 64'h1000);
+  assign sel_fin_c    = in_range(dev_addr, FIN_BASE, 64'h1000);
+  assign sel_rtc_c    = in_range(dev_addr, RTC_BASE, 64'h1000);
+  assign sel_clint_c  = in_range(dev_addr, CLINT_BASE, 64'h1_0000);
+  assign sel_plic_c   = in_range(dev_addr, PLIC_BASE, 64'h400_0000);
+  assign sel_uart_c   = in_range(dev_addr, UART_BASE, 64'h100);
+  assign sel_crypto_c = in_range(dev_addr, CRYPTO_BASE, 64'h100);
+`ifdef SLOP_FPGA_TIMING
+  always_ff @(posedge clk_i) begin
+    if (!dev_sel) begin
+      sel_rom    <= sel_rom_c;
+      sel_fin    <= sel_fin_c;
+      sel_rtc    <= sel_rtc_c;
+      sel_clint  <= sel_clint_c;
+      sel_plic   <= sel_plic_c;
+      sel_uart   <= sel_uart_c;
+      sel_crypto <= sel_crypto_c;
+    end
+  end
+`else
+  assign sel_rom    = sel_rom_c;
+  assign sel_fin    = sel_fin_c;
+  assign sel_rtc    = sel_rtc_c;
+  assign sel_clint  = sel_clint_c;
+  assign sel_plic   = sel_plic_c;
+  assign sel_uart   = sel_uart_c;
+  assign sel_crypto = sel_crypto_c;
+`endif
 
   logic [63:0] rom_data, clint_rdata, plic_rdata, uart_rdata;
   logic [63:0] crypto_rdata, fin_rdata, rtc_rdata;
@@ -251,20 +291,20 @@ module slop_soc_top #(
   assign irq_s_ext = plic_eip[1];
 
   slop_clint u_clint (
-      .clk_i(clk_i), .rst_ni(rst_n),
+      .clk_i(clk_i), .rst_ni(rst_periph_n),
       .addr_i(dev_addr[15:0]),
       .be_i(sel_clint ? dev_be : 8'd0),
       .wdata_i(dev_wdata), .rdata_o(clint_rdata),
       .irq_m_timer_o(irq_m_timer), .irq_m_soft_o(irq_m_soft));
   slop_plic u_plic (
-      .clk_i(clk_i), .rst_ni(rst_n),
+      .clk_i(clk_i), .rst_ni(rst_periph_n),
       .addr_i(dev_addr[25:0]),
       .re_i(sel_plic && dev_re),
       .be_i(sel_plic ? dev_be : 8'd0),
       .wdata_i(dev_wdata), .rdata_o(plic_rdata),
       .irq_sources_i(plic_sources), .eip_o(plic_eip));
   slop_uart16550 u_uart (
-      .clk_i(clk_i), .rst_ni(rst_n),
+      .clk_i(clk_i), .rst_ni(rst_periph_n),
       .addr_i(dev_addr[2:0]),
       .re_i(sel_uart && dev_re),
       .be_i(sel_uart ? dev_be : 8'd0),
@@ -275,17 +315,17 @@ module slop_soc_top #(
       .rx_data_i(uart_rx_data_i), .rx_valid_i(uart_rx_valid_i),
       .rx_ready_o(uart_rx_ready_o));
   slop_test_finisher u_fin (
-      .clk_i(clk_i), .rst_ni(rst_n),
+      .clk_i(clk_i), .rst_ni(rst_periph_n),
       .sel_i(sel_fin && dev_sel), .addr_i(dev_addr[11:0]),
       .be_i(dev_be), .wdata_i(dev_wdata), .rdata_o(fin_rdata),
       .fin_valid_o(fin_valid_o), .fin_data_o(fin_data_o));
   slop_rtc_goldfish u_rtc (
-      .clk_i(clk_i), .rst_ni(rst_n),
+      .clk_i(clk_i), .rst_ni(rst_periph_n),
       .sel_i(sel_rtc && dev_sel), .re_i(dev_re), .addr_i(dev_addr[11:0]),
       .be_i(dev_be), .wdata_i(dev_wdata), .rdata_o(rtc_rdata),
       .rtc_ns_i(rtc_ns_i), .irq_o(rtc_irq));
   slop_crypto_bridge u_crypto_bridge (
-      .clk_i(clk_i), .rst_ni(rst_n),
+      .clk_i(clk_i), .rst_ni(rst_crypto_n),
       .sel_i(sel_crypto && dev_sel), .re_i(dev_re),
       .be_i(dev_be), .addr_i(dev_addr[7:0]),
       .wdata_i(dev_wdata), .rdata_o(crypto_rdata),

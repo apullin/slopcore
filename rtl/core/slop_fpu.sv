@@ -78,9 +78,10 @@ module slop_fpu import slop_fpu_pkg::*; #(
   `include "slop_fpu_ops.svh"
   /* verilator lint_on UNUSEDSIGNAL */
 
-  typedef enum logic [3:0] {
-    S_IDLE, S_UNP, S_EX1, S_MUL2, S_ALIGN, S_ADD, S_NORM, S_NORM2,
-    S_ITER, S_DSFIN, S_F2I2, S_ROUND, S_ROUND2, S_DONE, S_HOLD
+  typedef enum logic [4:0] {
+    S_IDLE, S_UNP, S_UNP_SUB, S_EX1, S_MUL2, S_ALIGN, S_ALIGN2, S_ADD,
+    S_NORM, S_NORM2, S_ITER, S_DSFIN, S_F2I2, S_ROUND, S_ROUND2,
+    S_DONE, S_HOLD
   } state_e;
 
   state_e      state_q, state_d;
@@ -97,8 +98,11 @@ module slop_fpu import slop_fpu_pkg::*; #(
   unpacked_t ua_q, ub_q;
 `endif
   unpacked_t   uc_q;
-  logic        mag_lt_q, mag_eq_q;
+  logic        mag_lt_q, mag_eq_q, sub_pend_q;
   fp_pp_t      pp_q;
+  /* verilator lint_off UNUSEDSIGNAL */
+  fp_align1_t  al1_q;
+  /* verilator lint_on UNUSEDSIGNAL */
   fp_align_t   al_q;
   fp_sum_t     sum_q;
   fp_nrm1_t    nrm1_q;
@@ -183,12 +187,14 @@ module slop_fpu import slop_fpu_pkg::*; #(
         S_IDLE: if (req_i) begin
           state_d = FPGA_TIMING ? S_UNP : ((op_i == FPU_I2F) ? S_NORM : S_EX1);
         end
-        S_UNP: state_d = (op_q == FPU_I2F) ? S_NORM : S_EX1;
+        S_UNP: state_d = (op_q == FPU_I2F) ? S_NORM :
+                         (sub_pend_q ? S_UNP_SUB : S_EX1);
+        S_UNP_SUB: state_d = S_EX1;
         S_EX1: begin
           if (FPGA_TIMING && sp.hit) begin
             state_d = S_DONE;
           end else unique case (op_q)
-            FPU_ADD, FPU_SUB:   state_d = S_ADD;
+            FPU_ADD, FPU_SUB:   state_d = FPGA_TIMING ? S_ALIGN2 : S_ADD;
             FPU_DIV, FPU_SQRT:  state_d = S_ITER;
             FPU_F2I:            state_d = S_F2I2;
             FPU_F2F:            state_d = S_ROUND;
@@ -196,7 +202,8 @@ module slop_fpu import slop_fpu_pkg::*; #(
           endcase
         end
         S_MUL2:   state_d = (op_q == FPU_MUL) ? S_NORM : S_ALIGN;
-        S_ALIGN:  state_d = S_ADD;
+        S_ALIGN:  state_d = FPGA_TIMING ? S_ALIGN2 : S_ADD;
+        S_ALIGN2: state_d = S_ADD;
         S_ADD:    state_d = S_NORM;
         S_NORM:   state_d = FPGA_TIMING ? S_NORM2 : S_ROUND;
         S_NORM2:  state_d = S_ROUND;
@@ -227,9 +234,29 @@ module slop_fpu import slop_fpu_pkg::*; #(
         rm_q  <= rm_i;
         aux_q <= aux_i;
         if (FPGA_TIMING) begin
-          raw_a_q <= a_i;
-          raw_b_q <= b_i;
-          raw_c_q <= c_i;
+          logic a_d, a_sub, b_sub, c_sub, uses_b, uses_c;
+          /* verilator lint_off UNUSEDSIGNAL */
+          logic [63:0] ea, eb, ec;
+          /* verilator lint_on UNUSEDSIGNAL */
+          a_d = (op_i == FPU_F2F) ? !fmt_d_i : fmt_d_i;
+          ea = fp_box_check(a_i, a_d);
+          eb = fp_box_check(b_i, fmt_d_i);
+          ec = fp_box_check(c_i, fmt_d_i);
+          a_sub = a_d     ? ((ea[62:52] == 11'd0) && (ea[51:0] != 52'd0))
+                          : ((ea[30:23] == 8'd0)  && (ea[22:0] != 23'd0));
+          b_sub = fmt_d_i ? ((eb[62:52] == 11'd0) && (eb[51:0] != 52'd0))
+                          : ((eb[30:23] == 8'd0)  && (eb[22:0] != 23'd0));
+          c_sub = fmt_d_i ? ((ec[62:52] == 11'd0) && (ec[51:0] != 52'd0))
+                          : ((ec[30:23] == 8'd0)  && (ec[22:0] != 23'd0));
+          uses_b = (op_i != FPU_SQRT) && (op_i != FPU_CLASS) &&
+                   (op_i != FPU_F2I)  && (op_i != FPU_I2F) && (op_i != FPU_F2F);
+          uses_c = (op_i == FPU_FMA)  || (op_i == FPU_FMS) ||
+                   (op_i == FPU_FNMS) || (op_i == FPU_FNMA);
+          raw_a_q    <= a_i;
+          raw_b_q    <= b_i;
+          raw_c_q    <= c_i;
+          sub_pend_q <= ((op_i != FPU_I2F) && a_sub) ||
+                        (uses_b && b_sub) || (uses_c && c_sub);
         end else begin
           unpacked_t ua_n, ub_n;
           logic [62:0] ma_n, mb_n;
@@ -248,19 +275,25 @@ module slop_fpu import slop_fpu_pkg::*; #(
       S_UNP: if (FPGA_TIMING) begin
         unpacked_t ua_n, ub_n;
         logic [62:0] ma_n, mb_n;
-        ua_n  = unpack(raw_a_q, (op_q == FPU_F2F) ? !d_q : d_q);
-        ub_n  = unpack(raw_b_q, d_q);
+        ua_n  = unpack_fast(raw_a_q, (op_q == FPU_F2F) ? !d_q : d_q);
+        ub_n  = unpack_fast(raw_b_q, d_q);
         ma_n  = d_q ? ua_n.raw[62:0] : {32'd0, ua_n.raw[30:0]};
         mb_n  = d_q ? ub_n.raw[62:0] : {32'd0, ub_n.raw[30:0]};
         ua_q  <= ua_n;
         ub_q  <= ub_n;
-        uc_q  <= unpack(raw_c_q, d_q);
+        uc_q  <= unpack_fast(raw_c_q, d_q);
         mag_lt_q <= (ma_n < mb_n);
         mag_eq_q <= (ma_n == mb_n);
         sum_q <= i2f_sum(raw_a_q, aux_q);
       end
+      S_UNP_SUB: if (FPGA_TIMING) begin
+        ua_q <= unpack_sub_fix(ua_q, (op_q == FPU_F2F) ? !d_q : d_q);
+        ub_q <= unpack_sub_fix(ub_q, d_q);
+        uc_q <= unpack_sub_fix(uc_q, d_q);
+      end
       S_EX1: begin
-        al_q  <= fp_align(fop_unp(ua_q, 1'b0), fop_unp(ub_q, op_q == FPU_SUB));
+        if (FPGA_TIMING) al1_q <= fp_align_s1(fop_unp(ua_q, 1'b0), fop_unp(ub_q, op_q == FPU_SUB));
+        else             al_q  <= fp_align(fop_unp(ua_q, 1'b0), fop_unp(ub_q, op_q == FPU_SUB));
         pp_q  <= fp_mul_pp(ua_q.sig, ub_q.sig);
         ds_q  <= ds_init(op_q == FPU_SQRT, ua_q, ub_q);
         cnt_q <= '0;
@@ -271,8 +304,12 @@ module slop_fpu import slop_fpu_pkg::*; #(
           flg_q <= sp.flags;
         end
       end
-      S_MUL2:  sum_q <= fop_sum(fop_prod(op_q, ua_q, ub_q, fp_mul_sum(pp_q)));
-      S_ALIGN: al_q <= fp_align(prod_op, fop_unp(uc_q, fma_neg_c(op_q)));
+      S_MUL2:   sum_q <= fop_sum(fop_prod(op_q, ua_q, ub_q, fp_mul_sum(pp_q)));
+      S_ALIGN: begin
+        if (FPGA_TIMING) al1_q <= fp_align_s1(prod_op, fop_unp(uc_q, fma_neg_c(op_q)));
+        else             al_q  <= fp_align(prod_op, fop_unp(uc_q, fma_neg_c(op_q)));
+      end
+      S_ALIGN2: if (FPGA_TIMING) al_q <= fp_align_s2(al1_q);
       S_ADD:   sum_q <= fp_addsub(al_q, rm_q);
       S_NORM: begin
         if (FPGA_TIMING) nrm1_q <= fp_norm_s1(sum_q);

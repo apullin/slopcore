@@ -90,9 +90,54 @@
     return u;
   endfunction
 
-  // ---------------------------------------------------------
-  // Constants
-  // ---------------------------------------------------------
+  // Fast normal-number unpack without norm64 CLZ+barrel shift;
+  // subnormals keep raw frac in sig[51:0] for unpack_sub_fix in S_UNP_SUB.
+  function automatic unpacked_t unpack_fast(input logic [63:0] v,
+                                            input logic d);
+    unpacked_t u;
+    logic [63:0] eff;
+    logic [10:0] efield;
+    logic [51:0] frac;
+    logic        emax_f;
+    eff = fp_box_check(v, d);
+    u.raw = eff;
+    if (d) begin
+      u.sign = eff[63]; efield = eff[62:52]; frac = eff[51:0];
+    end else begin
+      u.sign = eff[31]; efield = {3'b0, eff[30:23]};
+      frac = {eff[22:0], 29'b0};
+    end
+    emax_f = (efield == (d ? 11'h7FF : 11'h0FF));
+    u.is_zero = (efield == 11'd0) && (frac == 52'd0);
+    u.is_sub  = (efield == 11'd0) && (frac != 52'd0);
+    u.is_inf  = emax_f && (frac == 52'd0);
+    u.is_nan  = emax_f && (frac != 52'd0);
+    u.is_snan = u.is_nan && !frac[51];
+    if (efield != 11'd0) begin
+      u.sig = {1'b1, frac};
+      u.exp = $signed({5'b0, efield}) - (d ? 16'sd1023 : 16'sd127);
+    end else if (u.is_zero) begin
+      u.sig = 53'd0;
+      u.exp = FPU_ZERO_EXP;
+    end else begin
+      u.sig = {1'b0, frac};
+      u.exp = d ? -16'sd1022 : -16'sd126;
+    end
+    return u;
+  endfunction
+
+  function automatic unpacked_t unpack_sub_fix(input unpacked_t u_in,
+                                               input logic d);
+    unpacked_t  u;
+    fp_norm64_t n;
+    u = u_in;
+    n = norm64({1'b0, u_in.sig[51:0], 11'b0});
+    if (u_in.is_sub) begin
+      u.sig = n.v[63:11];
+      u.exp = (d ? -16'sd1022 : -16'sd126) - $signed({10'b0, n.lz});
+    end
+    return u;
+  endfunction
   function automatic logic [63:0] fp_canon(input logic d);
     return d ? 64'h7FF8_0000_0000_0000 : 64'hFFFF_FFFF_7FC0_0000;
   endfunction
@@ -354,10 +399,67 @@
     if (dsh >= 16'd128) begin
       r.sml = {127'd0, (sm != 128'd0)};
     end else begin
-      lost = sm & ((128'd1 << dsh[6:0]) - 128'd1);
+      lost = sm & ~({128{1'b1}} << dsh[6:0]);
       r.sml = sm >> dsh[6:0];
       r.sml[0] = r.sml[0] | (lost != 128'd0);
     end
+    return r;
+  endfunction
+
+  // Two-stage fp_align for FPGA_TIMING: Stage 1 performs exponent
+  // compare/swap and coarse 16-bit shift; Stage 2 performs fine 0..15
+  // shift and combines sticky bits.
+  typedef struct packed {
+    logic               sign_big;
+    logic               sign_small;
+    logic               eff_sub;
+    logic signed [15:0] exp;
+    logic [127:0]       big;
+    logic [127:0]       sm_c;
+    logic [3:0]         fine;
+    logic               sticky_c;
+  } fp_align1_t;
+
+  function automatic fp_align1_t fp_align_s1(input fp_op_t x, input fp_op_t y);
+    fp_align1_t o;
+    logic x_big;
+    logic [15:0] dsh;
+    logic [6:0]  csh;
+    logic [127:0] wx, wy, sm;
+    wx = {2'b0, x.sig, 20'd0};
+    wy = {2'b0, y.sig, 20'd0};
+    x_big = (x.exp >= y.exp);
+    dsh = x_big ? 16'(x.exp - y.exp) : 16'(y.exp - x.exp);
+    o.big = x_big ? wx : wy;
+    sm = x_big ? wy : wx;
+    o.exp = x_big ? x.exp : y.exp;
+    o.sign_big = x_big ? x.sign : y.sign;
+    o.sign_small = x_big ? y.sign : x.sign;
+    o.eff_sub = x.sign ^ y.sign;
+    csh = {dsh[6:4], 4'b0000};
+    if (dsh >= 16'd128) begin
+      o.sm_c     = 128'd0;
+      o.fine     = 4'd0;
+      o.sticky_c = (sm != 128'd0);
+    end else begin
+      o.sm_c     = sm >> csh;
+      o.fine     = dsh[3:0];
+      o.sticky_c = |(sm & ~({128{1'b1}} << csh));
+    end
+    return o;
+  endfunction
+
+  function automatic fp_align_t fp_align_s2(input fp_align1_t i);
+    fp_align_t r;
+    logic [15:0] flost;
+    r.sign_big   = i.sign_big;
+    r.sign_small = i.sign_small;
+    r.eff_sub    = i.eff_sub;
+    r.exp        = i.exp;
+    r.big        = i.big;
+    flost        = i.sm_c[15:0] & ~(16'hFFFF << i.fine);
+    r.sml        = i.sm_c >> i.fine;
+    r.sml[0]     = r.sml[0] | i.sticky_c | (|flost);
     return r;
   endfunction
 

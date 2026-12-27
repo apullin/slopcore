@@ -56,7 +56,7 @@ module slop_soc_fabric #(
     input  wire [63:0] dev_rdata_i,
     input  wire        dev_stall_i
 );
-  typedef enum logic [1:0] {D_IDLE, D_ACC, D_RSP} dstate_e;
+  typedef enum logic [1:0] {D_IDLE, D_DEC, D_ACC, D_RSP} dstate_e;
   dstate_e     dstate_q;
   logic [63:0] a_q, wdata_q, rdata_q;
   logic [7:0]  be_q;
@@ -103,9 +103,14 @@ module slop_soc_fabric #(
             be_q <= m_req_be_i;
             write_q <= m_req_write_i;
             inst_q <= m_req_inst_i;
+`ifdef SLOP_FPGA_TIMING
+            dstate_q <= D_DEC;
+`else
             dstate_q <= D_ACC;
+`endif
           end
         end
+        D_DEC: dstate_q <= D_ACC;
         D_ACC: begin
           if (!dev_stall_i) begin
             rdata_q <= dev_rdata_i;

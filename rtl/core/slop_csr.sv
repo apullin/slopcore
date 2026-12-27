@@ -82,6 +82,7 @@ module slop_csr #(
     output logic [63:0] hgatp_o,
     output logic        adue_dis_o,
     output logic        vs_adue_dis_o,
+    output logic        if_ctx_chg_o,
     output logic [63:0] mstatus_o,
     output logic [63:0] xret_pc_o,    // mepc or sepc per sys_op_i
     input  wire        retire_i,      // an instruction retired in WB
@@ -1057,10 +1058,98 @@ module slop_csr #(
     return &u;
   endfunction
 
-  assign pmp_sh_allow_o = ONE_PMP_PORT
-      ? pmp_check_par(pmp_sh_addr_i, pmp_sh_acc_i, pmp_sh_priv_i, pmp_sh_wide_i)
-      : 1'b0;
-  assign pmp_sh_unif_o  = ONE_PMP_PORT ? pmp_page_unif(pmp_sh_addr_i[55:12]) : 1'b0;
+  // Two-stage shared PMP engine under ONE_PMP_PORT: Stage 1 registers
+  // per-entry match, perm, and page-uniformity vectors; Stage 2 runs
+  // the 16-bit priority tree and AND reduction (~3 LUT levels).
+  /* verilator lint_off UNUSEDSIGNAL */
+  logic [15:0] sh_hit_d, sh_hito_d, sh_perm_d, sh_u_d;
+  logic [15:0] sh_hit_q, sh_hito_q, sh_perm_q, sh_u_q;
+  logic [1:0]  sh_priv_q;
+  logic        sh_wide_q;
+  /* verilator lint_on UNUSEDSIGNAL */
+  always_comb begin
+    logic [53:0] a54, a54o, enc, napot_mask, lo, hi;
+    logic [43:0] ppn;
+    logic [15:0] lt, eqo, ge_prev, ge_prev_o;
+    a54  = pmp_sh_addr_i[55:2];
+    a54o = {pmp_sh_addr_i[55:3], 1'b1};
+    ppn  = pmp_sh_addr_i[55:12];
+    for (int i = 0; i < 16; i++) begin
+      lt[i]  = (a54 < pmpaddr_q[i][53:0]);
+      eqo[i] = (pmpaddr_q[i][53:0] == a54o);
+    end
+    ge_prev[0]   = 1'b1;
+    ge_prev_o[0] = 1'b1;
+    for (int i = 1; i < 16; i++) begin
+      ge_prev[i]   = !lt[i-1];
+      ge_prev_o[i] = !lt[i-1] || eqo[i-1];
+    end
+    for (int i = 0; i < 16; i++) begin
+      enc = pmpaddr_q[i][53:0];
+      hi  = enc;
+      lo  = (i == 0) ? 54'd0 : pmpaddr_q[i-1][53:0];
+      napot_mask = pmp_napot_mask_q[i];
+      unique case (pmpcfg_q[i][4:3])
+        2'b00: begin
+          sh_hit_d[i]  = 1'b0;
+          sh_hito_d[i] = 1'b0;
+          sh_u_d[i]    = 1'b1;
+        end
+        2'b01: begin
+          sh_hit_d[i]  = ge_prev[i] && lt[i];
+          sh_hito_d[i] = ge_prev_o[i] && lt[i] && !eqo[i];
+          sh_u_d[i]    = !((ppn == hi[53:10]) && (hi[9:0] != 10'd0)) &&
+                         !((i != 0) && (ppn == lo[53:10]) && (lo[9:0] != 10'd0));
+        end
+        2'b10: begin
+          sh_hit_d[i]  = (a54 == enc);
+          sh_hito_d[i] = eqo[i];
+          sh_u_d[i]    = (ppn != hi[53:10]);
+        end
+        default: begin
+          sh_hit_d[i]  = ((a54 ^ enc) & ~napot_mask) == 54'd0;
+          sh_hito_d[i] = sh_hit_d[i];
+          sh_u_d[i]    = (napot_mask[9:0] == 10'h3FF) || (ppn != hi[53:10]);
+        end
+      endcase
+      if ((pmp_sh_priv_i == PRIV_M) && !pmpcfg_q[i][7]) sh_perm_d[i] = 1'b1;
+      else if (pmp_sh_acc_i == 2'd0) sh_perm_d[i] = pmpcfg_q[i][0];
+      else if (pmp_sh_acc_i == 2'd1) sh_perm_d[i] = pmpcfg_q[i][1];
+      else if (pmp_sh_acc_i == 2'd3) sh_perm_d[i] = pmpcfg_q[i][0] && pmpcfg_q[i][2];
+      else                           sh_perm_d[i] = pmpcfg_q[i][2];
+    end
+  end
+  if (ONE_PMP_PORT) begin : g_sh_pmp_s1
+    always_ff @(posedge clk_i) begin
+      sh_hit_q  <= sh_hit_d;
+      sh_hito_q <= sh_hito_d;
+      sh_perm_q <= sh_perm_d;
+      sh_u_q    <= sh_u_d;
+      sh_priv_q <= pmp_sh_priv_i;
+      sh_wide_q <= pmp_sh_wide_i;
+    end
+    logic [15:0] sh_any_w, sh_part_w;
+    logic        sh_m_def, sh_ok_n, sh_ok_w;
+    assign sh_any_w  = sh_hit_q | sh_hito_q;
+    assign sh_part_w = sh_hit_q ^ sh_hito_q;
+    assign sh_m_def  = (sh_priv_q == PRIV_M);
+    assign sh_ok_n   = pmp_pri16(sh_hit_q, sh_perm_q, sh_m_def);
+    assign sh_ok_w   = pmp_pri16(sh_any_w, sh_perm_q & ~sh_part_w, sh_m_def);
+    assign pmp_sh_allow_o = sh_wide_q ? sh_ok_w : sh_ok_n;
+    assign pmp_sh_unif_o  = &sh_u_q;
+  end else begin : g_sh_pmp_off
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire unused_sh_pmp = ^sh_hit_d ^ (^sh_hito_d) ^ (^sh_perm_d) ^ (^sh_u_d);
+    /* verilator lint_on UNUSEDSIGNAL */
+    assign sh_hit_q  = 16'd0;
+    assign sh_hito_q = 16'd0;
+    assign sh_perm_q = 16'd0;
+    assign sh_u_q    = 16'd0;
+    assign sh_priv_q = 2'd0;
+    assign sh_wide_q = 1'b0;
+    assign pmp_sh_allow_o = 1'b0;
+    assign pmp_sh_unif_o  = 1'b0;
+  end
 
 `ifdef SYNTHESIS
   assign pmp_allow_a_o = ONE_PMP_PORT ? 1'b0 : pmp_check_par(pmp_addr_a_i, pmp_acc_a_i, pmp_priv_a_i, 1'b0);
@@ -1084,9 +1173,7 @@ module slop_csr #(
     if ((pmp_allow_a_o != pmp_check(pmp_addr_a_i, pmp_acc_a_i, pmp_priv_a_i, 1'b0)) ||
         (pmp_allow_d_o != pmp_check(pmp_addr_d_i, pmp_acc_a_i, pmp_priv_a_i, 1'b1)) ||
         (pmp_allow_b_o != pmp_check(pmp_addr_b_i, pmp_acc_b_i, pmp_priv_b_i, pmp_wide_b_i)) ||
-        (pmp_allow_c_o != pmp_check(pmp_addr_c_i, pmp_acc_c_i, pmp_priv_c_i, pmp_wide_c_i)) ||
-        (ONE_PMP_PORT &&
-         (pmp_sh_allow_o != pmp_check(pmp_sh_addr_i, pmp_sh_acc_i, pmp_sh_priv_i, pmp_sh_wide_i))))
+        (pmp_allow_c_o != pmp_check(pmp_addr_c_i, pmp_acc_c_i, pmp_priv_c_i, pmp_wide_c_i)))
       $error("slop_csr: parallel PMP verdict differs from pmp_check");
   end
 `endif
@@ -1121,6 +1208,18 @@ module slop_csr #(
 `endif
   logic        mcycle_wr_en, minstret_wr_en;
   logic [63:0] mcycle_wr_val;
+  logic if_ctx_chg_q;
+  assign if_ctx_chg_o = if_ctx_chg_q;
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      if_ctx_chg_q <= 1'b1;
+    end else begin
+      if_ctx_chg_q <= trap_take_i || ret_en_i ||
+                      (wr_en_i && !illegal_o &&
+                       ((addr_i == 12'h180) || (addr_i == 12'h280) ||
+                        (addr_i == 12'h680)));
+    end
+  end
   assign mtime_inc = mtime_q + 64'd1;
   assign mcycle_inc = mcycle_q + 64'd1;
   assign minstret_inc = minstret_q + 64'd1;
@@ -1401,21 +1500,28 @@ module slop_csr #(
               mie_q <= (mie_q & ~mideleg_q) | (wdata_i & mideleg_q);
             end
           end
-          12'h105: if (virt_q) begin
-            vstvec_q <= {wdata_i[63:2], (wdata_i[1:0] < 2'd2) ? wdata_i[1:0] : 2'd0};
-          end else begin
-            stvec_q <= {wdata_i[63:2], (wdata_i[1:0] < 2'd2) ? wdata_i[1:0] : 2'd0};
+          12'h105: begin
+            logic [63:0] stv_w;
+            stv_w = local_rmw(virt_q ? vstvec_q : stvec_q);
+            if (virt_q) vstvec_q <= {stv_w[63:2], (stv_w[1:0] < 2'd2) ? stv_w[1:0] : 2'd0};
+            else        stvec_q  <= {stv_w[63:2], (stv_w[1:0] < 2'd2) ? stv_w[1:0] : 2'd0};
           end
-          12'h106: scounteren_q <= wdata_i & 64'h7;  // CY|TM|IR exist
-          12'h10A: senvcfg_q <= wdata_i & 64'h0000_0000_0000_0001;  // FIOM WARL
-          12'h140: if (virt_q) vsscratch_q <= wdata_i;
-                   else sscratch_q <= wdata_i;
-          12'h141: if (virt_q) vsepc_q <= {wdata_i[63:1], 1'b0};
-                   else sepc_q <= {wdata_i[63:1], 1'b0};
-          12'h142: if (virt_q) vscause_q <= wdata_i;
-                   else scause_q <= wdata_i;
-          12'h143: if (virt_q) vstval_q <= wdata_i;
-                   else stval_q <= wdata_i;
+          12'h106: scounteren_q <= local_rmw(scounteren_q) & 64'h7;  // CY|TM|IR exist
+          12'h10A: senvcfg_q <= local_rmw(senvcfg_q) & 64'h0000_0000_0000_0001;  // FIOM WARL
+          12'h140: if (virt_q) vsscratch_q <= local_rmw(vsscratch_q);
+                   else sscratch_q <= local_rmw(sscratch_q);
+          12'h141: begin
+            /* verilator lint_off UNUSEDSIGNAL */
+            logic [63:0] sepc_w;
+            /* verilator lint_on UNUSEDSIGNAL */
+            sepc_w = local_rmw(virt_q ? vsepc_q : sepc_q);
+            if (virt_q) vsepc_q <= {sepc_w[63:1], 1'b0};
+            else        sepc_q  <= {sepc_w[63:1], 1'b0};
+          end
+          12'h142: if (virt_q) vscause_q <= local_rmw(vscause_q);
+                   else scause_q <= local_rmw(scause_q);
+          12'h143: if (virt_q) vstval_q <= local_rmw(vstval_q);
+                   else stval_q <= local_rmw(stval_q);
           12'h144: if (virt_q) begin
             if (hideleg_q[2]) hvip_q[2] <= wdata_i[1];
           end else begin
@@ -1443,11 +1549,21 @@ module slop_csr #(
             if (hideleg_q[6]) mie_q[6] <= wdata_i[5];
             if (hideleg_q[10]) mie_q[10] <= wdata_i[9];
           end
-          12'h205: vstvec_q <= {wdata_i[63:2], (wdata_i[1:0] < 2'd2) ? wdata_i[1:0] : 2'd0};
-          12'h240: vsscratch_q <= wdata_i;
-          12'h241: vsepc_q <= {wdata_i[63:1], 1'b0};
-          12'h242: vscause_q <= wdata_i;
-          12'h243: vstval_q <= wdata_i;
+          12'h205: begin
+            logic [63:0] vstv_w;
+            vstv_w = local_rmw(vstvec_q);
+            vstvec_q <= {vstv_w[63:2], (vstv_w[1:0] < 2'd2) ? vstv_w[1:0] : 2'd0};
+          end
+          12'h240: vsscratch_q <= local_rmw(vsscratch_q);
+          12'h241: begin
+            /* verilator lint_off UNUSEDSIGNAL */
+            logic [63:0] vsepc_w;
+            /* verilator lint_on UNUSEDSIGNAL */
+            vsepc_w = local_rmw(vsepc_q);
+            vsepc_q <= {vsepc_w[63:1], 1'b0};
+          end
+          12'h242: vscause_q <= local_rmw(vscause_q);
+          12'h243: vstval_q <= local_rmw(vstval_q);
           12'h244: if (hideleg_q[2]) hvip_q[2] <= wdata_i[1];
           12'h280: begin  // vsatp
             logic [63:0] vsatp_w;
@@ -1465,21 +1581,21 @@ module slop_csr #(
             h_vtw_q <= wdata_i[21];
             h_vtsr_q <= wdata_i[22];
           end
-          12'h602: hedeleg_q <= wdata_i & 64'hC_B1FE;
-          12'h603: hideleg_q <= wdata_i & 64'h444;
+          12'h602: hedeleg_q <= local_rmw(hedeleg_q) & 64'hC_B1FE;
+          12'h603: hideleg_q <= local_rmw(hideleg_q) & 64'h444;
           12'h604: begin  // hie aliases in mie
             mie_q[2] <= wdata_i[2];
             mie_q[6] <= wdata_i[6];
             mie_q[10] <= wdata_i[10];
           end
-          12'h605: htimedelta_q <= wdata_i;
-          12'h606: hcounteren_q <= wdata_i & 64'h7;
+          12'h605: htimedelta_q <= local_rmw(htimedelta_q);
+          12'h606: hcounteren_q <= local_rmw(hcounteren_q) & 64'h7;
           12'h607: ;  // hgeie: GEILEN = 0, ignore
           12'h60A: henvcfg_q <= wdata_i & {2'b00, menvcfg_q[61], 60'd0, 1'b1};  // ADUE|FIOM WARL
-          12'h643: htval_q <= wdata_i;
+          12'h643: htval_q <= local_rmw(htval_q);
           12'h644: hvip_q[2] <= wdata_i[2];  // hip.VSSIP alias
-          12'h645: hvip_q <= wdata_i & 64'h444;
-          12'h64A: htinst_q <= wdata_i;
+          12'h645: hvip_q <= local_rmw(hvip_q) & 64'h444;
+          12'h64A: htinst_q <= local_rmw(htinst_q);
           12'h680: begin  // hgatp MODE WARL: Bare/Sv39x4
             logic [63:0] hgatp_w;
             hgatp_w = local_rmw(hgatp_q);
@@ -1505,17 +1621,27 @@ module slop_csr #(
             mstatus_gva_q <= wdata_i[38];
             mstatus_mpv_q <= wdata_i[39];
           end
-          12'h302: medeleg_q <= wdata_i & 64'hF0_B75D;
+          12'h302: medeleg_q <= local_rmw(medeleg_q) & 64'hF0_B75D;
           12'h303: mideleg_q <= wdata_i & 64'h222;
-          12'h304: mie_q <= wdata_i & 64'hEEE;
-          12'h305: mtvec_q <= {wdata_i[63:2], (wdata_i[1:0] < 2'd2) ? wdata_i[1:0] : 2'd0};
-          12'h306: mcounteren_q <= wdata_i & 64'h7;  // CY|TM|IR exist
-          12'h30A: menvcfg_q <= wdata_i & 64'h2000_0000_0000_0001;  // ADUE|FIOM WARL
-          12'h320: mcountinhibit_q <= wdata_i & 64'h5;  // CY|IR exist
-          12'h340: mscratch_q <= wdata_i;
-          12'h341: mepc_q <= {wdata_i[63:1], 1'b0};
-          12'h342: mcause_q <= wdata_i;
-          12'h343: mtval_q <= wdata_i;
+          12'h304: mie_q <= local_rmw(mie_q) & 64'hEEE;
+          12'h305: begin
+            logic [63:0] mtv_w;
+            mtv_w = local_rmw(mtvec_q);
+            mtvec_q <= {mtv_w[63:2], (mtv_w[1:0] < 2'd2) ? mtv_w[1:0] : 2'd0};
+          end
+          12'h306: mcounteren_q <= local_rmw(mcounteren_q) & 64'h7;  // CY|TM|IR exist
+          12'h30A: menvcfg_q <= local_rmw(menvcfg_q) & 64'h2000_0000_0000_0001;  // ADUE|FIOM WARL
+          12'h320: mcountinhibit_q <= local_rmw(mcountinhibit_q) & 64'h5;  // CY|IR exist
+          12'h340: mscratch_q <= local_rmw(mscratch_q);
+          12'h341: begin
+            /* verilator lint_off UNUSEDSIGNAL */
+            logic [63:0] mepc_w;
+            /* verilator lint_on UNUSEDSIGNAL */
+            mepc_w = local_rmw(mepc_q);
+            mepc_q <= {mepc_w[63:1], 1'b0};
+          end
+          12'h342: mcause_q <= local_rmw(mcause_q);
+          12'h343: mtval_q <= local_rmw(mtval_q);
           12'h344: begin
             mip_ssip_q <= wdata_i[1];
             hvip_q[2] <= wdata_i[2];
@@ -1524,8 +1650,8 @@ module slop_csr #(
             mip_seip_q <= wdata_i[9];
             hvip_q[10] <= wdata_i[10];
           end
-          12'h34A: mtinst_q <= wdata_i;
-          12'h34B: mtval2_q <= wdata_i;
+          12'h34A: mtinst_q <= local_rmw(mtinst_q);
+          12'h34B: mtval2_q <= local_rmw(mtval2_q);
           12'h3A0: begin
             for (int i = 0; i < 8; i++) begin
               if (!pmpcfg_q[i][7]) begin

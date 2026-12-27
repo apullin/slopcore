@@ -40,7 +40,8 @@ module slop_mmu #(
     // FPGA timing structures (#53, slop_cache_pkg::FPGA_TIMING):
     // one-hot port lookups; registered data translation (the dl_*
     // lookup port below); fetch page register (g_ireg).
-    parameter bit FPGA_TIMING = 1'b0
+    parameter bit FPGA_TIMING    = 1'b0,
+    parameter bit EXT_IF_CTX_CHG = 1'b0
 ) (
     input  wire        clk_i,
     input  wire        rst_ni,
@@ -113,7 +114,10 @@ module slop_mmu #(
     // Svadu ADUE disable flags (active-high so standalone mmu_tb defaults
     // to 0 = hardware A/D updates enabled).
     input  wire        adue_dis_i,     // !menvcfg.ADUE (HS stage-1 + G-stage)
-    input  wire        vs_adue_dis_i   // !(menvcfg.ADUE && henvcfg.ADUE) (VS)
+    input  wire        vs_adue_dis_i,  // !(menvcfg.ADUE && henvcfg.ADUE) (VS)
+    /* verilator lint_off UNUSEDSIGNAL */
+    input  wire        if_ctx_chg_i    // 1-cycle pulse after IF VM context change
+    /* verilator lint_on UNUSEDSIGNAL */
 );
   // ------------------------------------------------------------
   // TLB (32 entries, fully associative, round-robin fill)
@@ -271,14 +275,20 @@ module slop_mmu #(
     end
   endfunction
 
-  function automatic lookup_t lookup_1h_i(
+  typedef struct packed {
+    logic        hit;
+    logic [31:0] perm_v;
+    logic [31:0] gok_v;
+    logic [31:0] sel;
+  } lk_s1_t;
+
+  function automatic lk_s1_t lookup_s1_i(
       input logic [63:0] va, input logic [15:0] asid,
       input logic guest, input logic [15:0] vmid, input logic g_on,
       input logic vs_on, input logic [1:0] priv, input logic [1:0] acc,
       input logic write, input logic sum, input logic mxr);
-    logic [31:0] m, sel, perm_v, gok_v, col;
-    logic [$bits(tlb_entry_t)-1:0] e;
-    lookup_t     r;
+    logic [31:0] m, sel, perm_v, gok_v;
+    lk_s1_t      s;
     for (int i = 0; i < 32; i++) begin
       m[i] = entry_match(itlb_q[i], itlb_v_q[i], va, asid, guest, vmid, g_on, vs_on);
       perm_v[i] = perm_ok(itlb_q[i], priv, acc, sum, mxr);
@@ -286,32 +296,35 @@ module slop_mmu #(
                  (!write || itlb_q[i].d);
     end
     for (int i = 0; i < 32; i++) sel[i] = m[i] && ((m >> (i + 1)) == 32'd0);
+    s.hit    = |m;
+    s.perm_v = perm_v;
+    s.gok_v  = gok_v;
+    s.sel    = sel;
+    return s;
+  endfunction
+
+  function automatic lookup_t lookup_s2_i(input lk_s1_t s);
+    logic [31:0] col;
+    logic [$bits(tlb_entry_t)-1:0] e;
+    lookup_t     r;
     for (int b = 0; b < $bits(tlb_entry_t); b++) begin
       for (int i = 0; i < 32; i++) col[i] = itlb_q[i][b];
-      e[b] = |(sel & col);
+      e[b] = |(s.sel & col);
     end
-    r.hit = |m;
-    r.perm = |(sel & perm_v);
-    r.gok = |(sel & gok_v);
-    r.e = e;
+    r.hit  = s.hit;
+    r.perm = |(s.sel & s.perm_v);
+    r.gok  = |(s.sel & s.gok_v);
+    r.e    = e;
     return r;
   endfunction
 
-  // One-hot form of lookup_idx (FPGA_TIMING, #53), same result on a
-  // hit: the match bits, the highest matching index kept by a mask
-  // (no match above it: find_entry's rule), and an AND-OR select of
-  // the entry and of per-entry verdicts computed beside the match,
-  // instead of a priority encoder feeding a 32:1 entry mux and the
-  // verdicts. Written as vector reductions: an accumulating loop
-  // synthesizes back into a chain.
-  function automatic lookup_t lookup_1h(
+  function automatic lk_s1_t lookup_s1(
       input logic [63:0] va, input logic [15:0] asid,
       input logic guest, input logic [15:0] vmid, input logic g_on,
       input logic vs_on, input logic [1:0] priv, input logic [1:0] acc,
       input logic write, input logic sum, input logic mxr);
-    logic [31:0] m, sel, perm_v, gok_v, col;
-    logic [$bits(tlb_entry_t)-1:0] e;
-    lookup_t     r;
+    logic [31:0] m, sel, perm_v, gok_v;
+    lk_s1_t      s;
     for (int i = 0; i < 32; i++) begin
       m[i] = entry_match(tlb_q[i], tlb_v_q[i], va, asid, guest, vmid, g_on, vs_on);
       perm_v[i] = perm_ok(tlb_q[i], priv, acc, sum, mxr);
@@ -319,15 +332,44 @@ module slop_mmu #(
                  (!write || tlb_q[i].d);
     end
     for (int i = 0; i < 32; i++) sel[i] = m[i] && ((m >> (i + 1)) == 32'd0);
+    s.hit    = |m;
+    s.perm_v = perm_v;
+    s.gok_v  = gok_v;
+    s.sel    = sel;
+    return s;
+  endfunction
+
+  function automatic lookup_t lookup_s2(input lk_s1_t s);
+    logic [31:0] col;
+    logic [$bits(tlb_entry_t)-1:0] e;
+    lookup_t     r;
     for (int b = 0; b < $bits(tlb_entry_t); b++) begin
       for (int i = 0; i < 32; i++) col[i] = tlb_q[i][b];
-      e[b] = |(sel & col);
+      e[b] = |(s.sel & col);
     end
-    r.hit = |m;
-    r.perm = |(sel & perm_v);
-    r.gok = |(sel & gok_v);
-    r.e = e;
+    r.hit  = s.hit;
+    r.perm = |(s.sel & s.perm_v);
+    r.gok  = |(s.sel & s.gok_v);
+    r.e    = e;
     return r;
+  endfunction
+
+  function automatic lookup_t lookup_1h_i(
+      input logic [63:0] va, input logic [15:0] asid,
+      input logic guest, input logic [15:0] vmid, input logic g_on,
+      input logic vs_on, input logic [1:0] priv, input logic [1:0] acc,
+      input logic write, input logic sum, input logic mxr);
+    return lookup_s2_i(lookup_s1_i(va, asid, guest, vmid, g_on, vs_on,
+                                   priv, acc, write, sum, mxr));
+  endfunction
+
+  function automatic lookup_t lookup_1h(
+      input logic [63:0] va, input logic [15:0] asid,
+      input logic guest, input logic [15:0] vmid, input logic g_on,
+      input logic vs_on, input logic [1:0] priv, input logic [1:0] acc,
+      input logic write, input logic sum, input logic mxr);
+    return lookup_s2(lookup_s1(va, asid, guest, vmid, g_on, vs_on,
+                               priv, acc, write, sum, mxr));
   endfunction
 
   /* verilator lint_on UNUSEDSIGNAL */
@@ -601,78 +643,102 @@ module slop_mmu #(
   // walk; it_q is dropped by SFENCE and traps. A TLB fill keeps it_q:
   // a cached OK translation stays usable until SFENCE.
   if (FPGA_TIMING) begin : g_ireg
-    logic         ichg_d, ichg_q, it_valid_q, it_hit, ir_live;
-    logic [42:0]  ctx, it_ctx_q, ir_ctx_q;
+    logic         ichg_d, ichg_q, it_valid_q, it_hit, ir_live, ir_v_q;
+    logic         if_trans_reg_q, if_trans_fast, is1_inv_q, s2_i_match;
+    logic [2:0]   is1_tr_q;
+    logic [42:0]  ctx, it_ctx_q, ir_ctx_q, is1_ctx_q;
     logic [63:12] it_va_q, it_pa_q;
-    logic [63:0]  ir_va_q;
+    logic [63:0]  ir_va_q, is1_va_q;
+    lk_s1_t       is1_d, is1_q;
     dres_t        if_res, ir_q;
     /* verilator lint_off UNUSEDSIGNAL */  // only the PA fields of .e are read
     lookup_t      if_lk;
     /* verilator lint_on UNUSEDSIGNAL */
-    assign if_lk = lookup_1h_i(if_va_i, satp_asid, if_virt_i, hgatp_vmid,
+    assign ctx   = {if_priv_i, if_virt_i, satp_i[63:60], satp_asid,
+                    hgatp_i[63:60], hgatp_vmid};
+    assign is1_d = lookup_s1_i(if_va_i, satp_asid, if_virt_i, hgatp_vmid,
                                if_g_trans, if_vs_trans, if_priv_i, 2'd2, 1'b0,
                                sum_i, mxr_i);
-    assign ctx = {if_priv_i, if_virt_i, satp_i[63:60], satp_asid,
-                  hgatp_i[63:60], hgatp_vmid};
-    assign if_res = port_result(if_va_i, 1'b1, 1'b0, if_trans, if_vs_trans,
-                                if_g_trans, if_lk);
-    assign ichg_d = flush_i || abort_i || (state_q == W_FILL) ||
+    assign if_lk  = lookup_s2_i(is1_q);
+    assign if_res = port_result(is1_va_q, 1'b1, 1'b0, is1_tr_q[2], is1_tr_q[1],
+                                is1_tr_q[0], if_lk);
+    assign ichg_d = flush_i || abort_i || (EXT_IF_CTX_CHG && if_ctx_chg_i) ||
+                    (state_q == W_FILL) ||
                     ((state_q != W_IDLE) && (state_q != W_FILL) && walk_grant_i) ||
                     ((state_q == W_G_READ) && g_width_fault);
+    assign s2_i_match = !is1_inv_q && !ichg_d &&
+                        (is1_va_q == if_va_i) && (is1_ctx_q == ctx);
     always_ff @(posedge clk_i or negedge rst_ni) begin
       if (!rst_ni) begin
-        ichg_q <= 1'b0;
-        it_valid_q <= 1'b0;
+        ichg_q         <= 1'b0;
+        it_valid_q     <= 1'b0;
+        if_trans_reg_q <= 1'b0;
+        is1_inv_q      <= 1'b1;
+        ir_v_q         <= 1'b0;
       end else begin
-        ichg_q <= ichg_d;
-        if (flush_i || abort_i) begin
+        ichg_q         <= ichg_d;
+        if_trans_reg_q <= if_trans;
+        is1_inv_q      <= ichg_d;
+        ir_v_q         <= s2_i_match;
+        if (flush_i || abort_i || (EXT_IF_CTX_CHG && if_ctx_chg_i)) begin
           it_valid_q <= 1'b0;
-        end else if (if_trans && !it_hit) begin
+        end else if (if_trans && !it_hit && s2_i_match) begin
           it_valid_q <= if_res.ok;
         end
       end
     end
     always_ff @(posedge clk_i) begin
-      ir_q <= if_res;
-      ir_va_q <= if_va_i;
-      ir_ctx_q <= ctx;
-      if (if_trans && !it_hit) begin
-        it_va_q <= if_va_i[63:12];
-        it_pa_q <= if_res.pa[63:12];
-        it_ctx_q <= ctx;
+      is1_q     <= is1_d;
+      is1_va_q  <= if_va_i;
+      is1_ctx_q <= ctx;
+      is1_tr_q  <= {if_trans, if_vs_trans, if_g_trans};
+      ir_q      <= if_res;
+      ir_va_q   <= is1_va_q;
+      ir_ctx_q  <= is1_ctx_q;
+      if (if_trans && !it_hit && s2_i_match) begin
+        it_va_q  <= is1_va_q[63:12];
+        it_pa_q  <= if_res.pa[63:12];
+        it_ctx_q <= is1_ctx_q;
       end
     end
-    assign it_hit = it_valid_q && (it_va_q == if_va_i[63:12]) &&
-                    (it_ctx_q == ctx);
-    assign ir_live = !ichg_q && (ir_va_q == if_va_i) && (ir_ctx_q == ctx);
-    assign if_pa_o = if_trans ? {it_pa_q, if_va_i[11:0]} : if_va_i;
-    assign if_ok_o = !if_trans || it_hit;
+    assign if_trans_fast = EXT_IF_CTX_CHG ? if_trans_reg_q : if_trans;
+    assign it_hit = EXT_IF_CTX_CHG
+        ? (!if_ctx_chg_i && it_valid_q && (it_va_q == if_va_i[63:12]))
+        : (it_valid_q && (it_va_q == if_va_i[63:12]) && (it_ctx_q == ctx));
+    assign ir_live = !(EXT_IF_CTX_CHG && if_ctx_chg_i) && ir_v_q && !ichg_q &&
+                     (ir_va_q == if_va_i) && (ir_ctx_q == ctx);
+    assign if_pa_o = if_trans_fast ? {it_pa_q, if_va_i[11:0]} : if_va_i;
+    assign if_ok_o = !(EXT_IF_CTX_CHG && if_ctx_chg_i) && (!if_trans_fast || it_hit);
     assign if_fault_o = if_trans && !it_hit && ir_live && ir_q.fault;
     assign if_fault_page_o = ir_q.page;
-    // The guest flag only with the fault, as main: the core takes the
-    // GPA (mtval2/htval) for any fetch fault that has it set.
     assign if_fault_guest_o = if_fault_o && ir_q.guest;
     assign if_fault_gpa_o = ir_q.gpa;
     assign miss_f = if_trans && !it_hit && ir_live && !ir_q.ok && !ir_q.fault;
 `ifndef SYNTHESIS
-    // Every cycle: a one-hot hit is an index hit with the same entry
-    // and verdicts (the D port's check is in g_dreg). Every cycle IF
-    // uses it_q, the full lookup of the fetch VA is a miss or the same
-    // page (no SFENCE since), unless it_q was loaded before the last
-    // TLB write: a re-walk may have re-read a PTE changed without
-    // SFENCE, and either translation is then legal.
-    lookup_t if_ref;
+    /* verilator lint_off UNUSEDSIGNAL */
+    lookup_t if_ref, if_1h_now;
+    dres_t   if_res_now;
+    /* verilator lint_on UNUSEDSIGNAL */
     logic    it_old_q;
     assign if_ref = lookup_idx(if_va_i, satp_asid, if_virt_i, hgatp_vmid,
                                if_g_trans, if_vs_trans, if_priv_i, 2'd2, 1'b0,
                                sum_i, mxr_i);
+    assign if_1h_now  = lookup_1h_i(if_va_i, satp_asid, if_virt_i, hgatp_vmid,
+                                    if_g_trans, if_vs_trans, if_priv_i, 2'd2, 1'b0,
+                                    sum_i, mxr_i);
+    assign if_res_now = port_result(if_va_i, 1'b1, 1'b0, if_trans, if_vs_trans,
+                                    if_g_trans, if_1h_now);
     always_ff @(posedge clk_i) begin
       if (ichg_d) it_old_q <= 1'b1;
-      else if (if_trans && !it_hit && if_res.ok) it_old_q <= 1'b0;
-      if (chk_live_q && ((if_lk.hit != if_ref.hit) || (if_lk.hit && (if_lk != if_ref))))
+      else if (if_trans && !it_hit && s2_i_match && if_res.ok) it_old_q <= 1'b0;
+      if (chk_live_q && EXT_IF_CTX_CHG && !if_ctx_chg_i &&
+          ((if_trans_reg_q != if_trans) || (it_valid_q && (it_ctx_q != ctx))))
+        $error("slop_mmu: EXT_IF_CTX_CHG missed an IF translation context change");
+      if (chk_live_q && ((if_1h_now.hit != if_ref.hit) ||
+                         (if_1h_now.hit && (if_1h_now != if_ref))))
         $error("slop_mmu: one-hot TLB lookup differs from find_entry");
       if (chk_live_q && if_trans && it_hit && !it_old_q &&
-          (if_res.fault || (if_res.ok && (if_res.pa[63:12] != it_pa_q))))
+          (if_res_now.fault || (if_res_now.ok && (if_res_now.pa[63:12] != it_pa_q))))
         $error("slop_mmu: fetch page register differs from the I-port lookup");
     end
 `endif
@@ -708,14 +774,19 @@ module slop_mmu #(
   // main applies the record to MEM's access only while MEM presents
   // its VA, so MEM replays its own lookup then (+1 cycle).
   if (FPGA_TIMING) begin : g_dreg
-    logic         dl_vs_trans, dl_g_trans, dl_trans, dl_wf, chg_d, chg_q, mt_valid_q, mt_live;
-    logic [47:0]  dl_ctx, d_ctx;
+    logic         dl_vs_trans, dl_g_trans, dl_trans, dl_wf, d_wf_now;
+    logic         chg_d, chg_q, mt_valid_q, mt_live, ds1_v_q, ds1_match;
+    logic [47:0]  dl_ctx, d_ctx, ds1_ctx_q;
+    logic [63:0]  ds1_va_q;
+    logic [2:0]   ds1_tr_q;
+    logic [1:0]   ds1_l0_idx_q;
     logic [3:0]   l0_v_q;
     logic [63:12] l0_va_q  [4];
     logic [63:12] l0_pa_q  [4];
     logic [47:0]  l0_ctx_q [4];
     logic [1:0]   l0_idx_ex, l0_idx_mem;
-    logic         l0_hit;
+    logic         l0_hit, l0_hit_mem;
+    lk_s1_t       ds1_d, ds1_q;
     dres_t        dl_res, mt_q;
     /* verilator lint_off UNUSEDSIGNAL */  // only the PA fields of .e are read
     lookup_t      d_lk;
@@ -734,52 +805,88 @@ module slop_mmu #(
     assign l0_hit      = l0_v_q[l0_idx_ex] &&
                          (l0_va_q[l0_idx_ex] == dl_va_i[63:12]) &&
                          (l0_ctx_q[l0_idx_ex] == dl_ctx);
-    // Full 32-entry CAM runs ONLY from registered MEM signals (d_*), never from dl_mem/AGU!
-    assign d_lk   = lookup_1h(d_va_i, d_satp_asid, d_virt_i, hgatp_vmid,
+    assign d_wf_now    = wf_valid_q && wf_is_data_q && (wf_va_q == d_va_i);
+    assign l0_hit_mem  = l0_v_q[l0_idx_mem] &&
+                         (l0_va_q[l0_idx_mem] == d_va_i[63:12]) &&
+                         (l0_ctx_q[l0_idx_mem] == d_ctx) && !d_wf_now;
+    // Two-stage 32-entry slow-path CAM (MEM L0 misses only).
+    assign ds1_d  = lookup_s1(d_va_i, d_satp_asid, d_virt_i, hgatp_vmid,
                               d_g_trans, d_vs_trans, d_priv_i,
                               d_acc, d_write_i, sum_i, mxr_i);
-    assign dl_res = port_result(d_va_i, 1'b1, 1'b1, d_trans,
-                                d_vs_trans, d_g_trans, d_lk);
+    assign d_lk   = lookup_s2(ds1_q);
+    assign dl_res = port_result(ds1_va_q, 1'b1, 1'b1, ds1_tr_q[2],
+                                ds1_tr_q[1], ds1_tr_q[0], d_lk);
     assign dl_wf  = wf_valid_q && wf_is_data_q && (wf_va_q == dl_va_i);
     assign chg_d  = flush_i || abort_i || (state_q == W_FILL) ||
                     ((state_q != W_IDLE) && (state_q != W_FILL) && walk_grant_i) ||
                     ((state_q == W_G_READ) && req_is_data_q && g_width_fault);
+    assign ds1_match = ds1_v_q && !chg_d && !chg_q &&
+                       (ds1_va_q == d_va_i) && (ds1_ctx_q == d_ctx);
     always_ff @(posedge clk_i or negedge rst_ni) begin
       if (!rst_ni) begin
         mt_valid_q <= 1'b0;
-        chg_q <= 1'b0;
-        l0_v_q <= 4'b0;
+        chg_q      <= 1'b0;
+        l0_v_q     <= 4'b0;
+        ds1_v_q    <= 1'b0;
       end else begin
         chg_q <= chg_d;
         if (chg_d) begin
-          l0_v_q <= 4'b0;
-        end else if (dl_ld_i && dl_mem_i && dl_vld_i && d_trans) begin
-          l0_v_q[l0_idx_mem] <= dl_res.ok;
+          l0_v_q  <= 4'b0;
+          ds1_v_q <= 1'b0;
+        end else if (dl_ld_i && dl_mem_i && dl_vld_i && d_trans &&
+                     !l0_hit_mem && ds1_match) begin
+          l0_v_q[ds1_l0_idx_q] <= dl_res.ok;
+          ds1_v_q <= 1'b0;
+        end else if (dl_ld_i && dl_mem_i && d_trans && !l0_hit_mem) begin
+          ds1_v_q <= !ds1_match;
+        end else begin
+          ds1_v_q <= 1'b0;
         end
+
         if (dl_ld_i) begin
-          if (dl_mem_i || !dl_trans || (l0_hit && !dl_wf)) begin
-            mt_valid_q <= dl_vld_i;
+          if (dl_mem_i) begin
+            if (!d_trans || l0_hit_mem || ds1_match) begin
+              mt_valid_q <= dl_vld_i;
+            end else begin
+              mt_valid_q <= 1'b0;
+            end
           end else begin
-            mt_valid_q <= 1'b0;
+            mt_valid_q <= dl_vld_i && (!dl_trans || (l0_hit && !dl_wf));
           end
         end
       end
     end
     always_ff @(posedge clk_i) begin
-      if (dl_ld_i && dl_mem_i && dl_vld_i && d_trans) begin
-        l0_va_q[l0_idx_mem]  <= d_va_i[63:12];
-        l0_pa_q[l0_idx_mem]  <= dl_res.pa[63:12];
-        l0_ctx_q[l0_idx_mem] <= d_ctx;
+      if (dl_ld_i && dl_mem_i && d_trans && !l0_hit_mem && !ds1_match) begin
+        ds1_q        <= ds1_d;
+        ds1_va_q     <= d_va_i;
+        ds1_ctx_q    <= d_ctx;
+        ds1_tr_q     <= {d_trans, d_vs_trans, d_g_trans};
+        ds1_l0_idx_q <= l0_idx_mem;
       end
+      if (dl_ld_i && dl_mem_i && dl_vld_i && d_trans && !l0_hit_mem && ds1_match) begin
+        l0_va_q[ds1_l0_idx_q]  <= ds1_va_q[63:12];
+        l0_pa_q[ds1_l0_idx_q]  <= dl_res.pa[63:12];
+        l0_ctx_q[ds1_l0_idx_q] <= ds1_ctx_q;
+      end
+      // Early payload capture on !dl_mem_i keeps l0_hit off mt_q CE.
       if (dl_ld_i) begin
         if (dl_mem_i) begin
-          mt_q <= dl_res;
-        end else if (!dl_trans) begin
-          mt_q <= '{pa: dl_va_i, ok: 1'b1, fault: 1'b0,
-                    page: 1'b1, guest: 1'b0, gpa: 64'd0};
-        end else if (l0_hit && !dl_wf) begin
-          mt_q <= '{pa: {l0_pa_q[l0_idx_ex], dl_va_i[11:0]}, ok: 1'b1,
-                    fault: 1'b0, page: 1'b1, guest: 1'b0, gpa: 64'd0};
+          if (!d_trans) begin
+            mt_q <= '{pa: d_va_i, ok: 1'b1, fault: 1'b0,
+                      page: 1'b1, guest: 1'b0, gpa: 64'd0};
+          end else if (l0_hit_mem) begin
+            mt_q <= '{pa: {l0_pa_q[l0_idx_mem], d_va_i[11:0]}, ok: 1'b1,
+                      fault: 1'b0, page: 1'b1, guest: 1'b0, gpa: 64'd0};
+          end else begin
+            mt_q <= dl_res;
+          end
+        end else begin
+          mt_q <= !dl_trans
+              ? '{pa: dl_va_i, ok: 1'b1, fault: 1'b0,
+                  page: 1'b1, guest: 1'b0, gpa: 64'd0}
+              : '{pa: {l0_pa_q[l0_idx_ex], dl_va_i[11:0]}, ok: 1'b1,
+                  fault: 1'b0, page: 1'b1, guest: 1'b0, gpa: 64'd0};
         end
       end
     end
@@ -792,24 +899,26 @@ module slop_mmu #(
     assign d_fault_gpa_o = mt_q.gpa;
     assign miss_d = d_valid_i && mt_live && !mt_q.ok && !mt_q.fault;
 `ifndef SYNTHESIS
-    lookup_t dl_ref, s_lk;
+    lookup_t dl_ref, d_1h_now, s_lk;
     dres_t   s_res;
     logic    mt_wf_q, mt_mem_q, wf_mem;
-    assign dl_ref = lookup_idx(d_va_i, d_satp_asid, d_virt_i,
-                               hgatp_vmid, d_g_trans, d_vs_trans, d_priv_i,
-                               d_acc, d_write_i, sum_i, mxr_i);
-    assign s_lk = lookup_idx(d_va_i, d_satp_asid, d_virt_i, hgatp_vmid,
-                             d_g_trans, d_vs_trans, d_priv_i, d_acc,
-                             d_write_i, sum_i, mxr_i);
+    assign dl_ref   = lookup_idx(d_va_i, d_satp_asid, d_virt_i,
+                                 hgatp_vmid, d_g_trans, d_vs_trans, d_priv_i,
+                                 d_acc, d_write_i, sum_i, mxr_i);
+    assign d_1h_now = lookup_1h(d_va_i, d_satp_asid, d_virt_i,
+                                hgatp_vmid, d_g_trans, d_vs_trans, d_priv_i,
+                                d_acc, d_write_i, sum_i, mxr_i);
+    assign s_lk  = dl_ref;
     assign s_res = port_result(d_va_i, 1'b1, 1'b1, d_trans, d_vs_trans,
                                d_g_trans, s_lk);
     assign wf_mem = wf_valid_q && wf_is_data_q && (wf_va_q == d_va_i);
     always_ff @(posedge clk_i) begin
-      if (dl_ld_i) begin
+      if (dl_ld_i && (!dl_mem_i || !d_trans || l0_hit_mem || ds1_match)) begin
         mt_wf_q  <= wf_valid_q && wf_is_data_q && (wf_va_q == d_va_i);
         mt_mem_q <= dl_mem_i;
       end
-      if (chk_live_q && ((d_lk.hit != dl_ref.hit) || (d_lk.hit && (d_lk != dl_ref))))
+      if (chk_live_q && ((d_1h_now.hit != dl_ref.hit) ||
+                         (d_1h_now.hit && (d_1h_now != dl_ref))))
         $error("slop_mmu: one-hot TLB lookup differs from find_entry");
       if (chk_live_q && d_valid_i && mt_live &&
           !(mt_wf_q && mt_mem_q && !wf_mem) &&
@@ -842,11 +951,16 @@ module slop_mmu #(
 
   // Fill target: reuse an existing (A/D-stale) entry for this VA
   // so a re-walk never leaves a duplicate for lookups to find.
-  logic [5:0] exist_f;
-  logic [4:0] fill_idx;
-  assign exist_f = find_exist(req_va_q, req_asid_q, req_virt_q,
-                              req_vmid_q, req_g_q, req_vs_q);
-  assign fill_idx = exist_f[5] ? exist_f[4:0] : fill_ptr_q;
+  // Under FPGA_TIMING, exist_q is registered in the cycle entering
+  // W_FILL and resolved inside W_FILL, severing tlb_q.vpn -> fill_ptr_q/CE.
+  /* verilator lint_off UNUSEDSIGNAL */
+  logic [5:0] exist_f, exist_q;
+  logic [4:0] fill_idx, fill_idx_w;
+  /* verilator lint_on UNUSEDSIGNAL */
+  assign exist_f    = find_exist(req_va_q, req_asid_q, req_virt_q,
+                                 req_vmid_q, req_g_q, req_vs_q);
+  assign fill_idx   = exist_f[5] ? exist_f[4:0] : fill_ptr_q;
+  assign fill_idx_w = exist_q[5] ? exist_q[4:0] : fill_ptr_q;
 
   /* verilator lint_off UNUSEDSIGNAL */  // only the VPN slice is read
   function automatic logic [63:0] pte_addr(
@@ -1121,8 +1235,8 @@ module slop_mmu #(
                 end else begin
                   state_q <= W_IDLE;
                   tlb_v_q[fill_idx] <= 1'b1;
+                  if (!exist_f[5]) fill_ptr_q <= fill_ptr_q + 5'd1;
                 end
-                if (!exist_f[5]) fill_ptr_q <= fill_ptr_q + 5'd1;
               end
             end
           end
@@ -1149,8 +1263,8 @@ module slop_mmu #(
               end else begin
                 state_q <= W_IDLE;
                 tlb_v_q[fill_idx] <= 1'b1;
+                if (!exist_f[5]) fill_ptr_q <= fill_ptr_q + 5'd1;
               end
-              if (!exist_f[5]) fill_ptr_q <= fill_ptr_q + 5'd1;
             end
           end
         end
@@ -1258,8 +1372,8 @@ module slop_mmu #(
                 end else begin
                   state_q <= W_IDLE;
                   tlb_v_q[fill_idx] <= 1'b1;
+                  if (!exist_f[5]) fill_ptr_q <= fill_ptr_q + 5'd1;
                 end
-                if (!exist_f[5]) fill_ptr_q <= fill_ptr_q + 5'd1;
               end
             end
           end
@@ -1288,15 +1402,16 @@ module slop_mmu #(
               end else begin
                 state_q <= W_IDLE;
                 tlb_v_q[fill_idx] <= 1'b1;
+                if (!exist_f[5]) fill_ptr_q <= fill_ptr_q + 5'd1;
               end
-              if (!exist_f[5]) fill_ptr_q <= fill_ptr_q + 5'd1;
             end
           end
         end
         W_FILL: begin
           state_q <= W_IDLE;
-          tlb_v_q[fill_idx_q]  <= 1'b1;
-          itlb_v_q[fill_idx_q] <= 1'b1;
+          tlb_v_q[fill_idx_w]  <= 1'b1;
+          itlb_v_q[fill_idx_w] <= 1'b1;
+          if (!exist_q[5]) fill_ptr_q <= fill_ptr_q + 5'd1;
         end
         default: state_q <= W_IDLE;  // unused encodings recover
       endcase
@@ -1348,12 +1463,13 @@ module slop_mmu #(
           ((state_q == W_VS_READ) && !walk_preempt && !pte_fault &&
            pte_leaf && !pte_needs_upd && !req_g_q) ||
           ((state_q == W_VS_UPD) && !req_g_q))));
-  assign tlb_wr_idx = FPGA_TIMING ? fill_idx_q : fill_idx;
+  assign tlb_wr_idx = FPGA_TIMING ? fill_idx_w : fill_idx;
   assign tlb_wr_e   = FPGA_TIMING ? fill_entry_q : cand_entry;
 
   always_ff @(posedge clk_i) begin
     if (FPGA_TIMING && (state_q != W_FILL)) begin
-      fill_idx_q   <= fill_idx;
+      exist_q      <= exist_f;
+      fill_idx_q   <= 5'd0;
       fill_entry_q <= cand_entry;
     end
     if (tlb_wr_en) begin

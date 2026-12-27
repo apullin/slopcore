@@ -141,12 +141,45 @@ module slop_hash_stream (
     end
   end
 
+  // bufw is zeroed synchronously on every init and go before S_ABSORB
+  // accepts words; keeping it free of async reset removes 1,088 FDCEs.
+  always_ff @(posedge clk) begin
+    if (init || go) begin
+      for (int i = 0; i < 34; i++) bufw[i] <= '0;
+    end else begin
+      unique case (state)
+        S_ABSORB: begin
+          if (in_ready && data_we)      bufw[wcount] <= wdata;
+          else if (in_ready && fin_we)  bufw[wcount] <= fin_word;
+        end
+        S_FIN: begin
+          if (!is_sha) begin
+            bufw[33] <= bufw[33] ^ 32'h8000_0000;
+          end else if (wpad <= 6'd27) begin
+            bufw[28] <= bswap(bitlen[127:96]);
+            bufw[29] <= bswap(bitlen[95:64]);
+            bufw[30] <= bswap(bitlen[63:32]);
+            bufw[31] <= bswap(bitlen[31:0]);
+          end
+        end
+        S_FIN_LEN: begin
+          if (wcount == 6'd0) begin
+            bufw[28] <= bswap(bitlen[127:96]);
+            bufw[29] <= bswap(bitlen[95:64]);
+            bufw[30] <= bswap(bitlen[63:32]);
+            bufw[31] <= bswap(bitlen[31:0]);
+          end
+        end
+        default: ;
+      endcase
+    end
+  end
+
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
       state <= S_IDLE; mode <= M_SHA512; err <= 1'b0;
       wcount <= '0; wpad <= '0; nbytes <= '0;
       first <= 1'b1; inflight <= 1'b0;
-      for (int i = 0; i < 34; i++) bufw[i] <= '0;
     end else begin
       if (sha_done || kec_done) inflight <= 1'b0;
       if (go || sqz_go) inflight <= 1'b1;
@@ -154,11 +187,9 @@ module slop_hash_stream (
       if (init) begin
         state <= S_ABSORB; mode <= init_mode; err <= 1'b0;
         wcount <= '0; nbytes <= '0; first <= 1'b1;
-        for (int i = 0; i < 34; i++) bufw[i] <= '0;
       end else begin
         if (go) begin
           // The core latched the block: free the buffer.
-          for (int i = 0; i < 34; i++) bufw[i] <= '0;
           wcount <= '0; first <= 1'b0;
         end
         if (squeeze && !sqz_go) err <= 1'b1;
@@ -166,11 +197,9 @@ module slop_hash_stream (
         unique case (state)
           S_ABSORB: begin
             if (in_ready && data_we) begin
-              bufw[wcount] <= wdata;
               wcount <= wcount + 6'd1;
               nbytes <= nbytes + 64'd4;
             end else if (in_ready && fin_we) begin
-              bufw[wcount] <= fin_word;
               wpad <= wcount;
               wcount <= wcount + 6'd1;
               nbytes <= nbytes + {62'b0, fin_cnt};
@@ -179,14 +208,9 @@ module slop_hash_stream (
           end
           S_FIN: begin
             if (!is_sha) begin
-              bufw[33] <= bufw[33] ^ 32'h8000_0000;  // pad10*1 last bit
               wcount <= 6'd34;
               state <= S_WAIT;
             end else if (wpad <= 6'd27) begin
-              bufw[28] <= bswap(bitlen[127:96]);
-              bufw[29] <= bswap(bitlen[95:64]);
-              bufw[30] <= bswap(bitlen[63:32]);
-              bufw[31] <= bswap(bitlen[31:0]);
               wcount <= 6'd32;
               state <= S_WAIT;
             end else begin
@@ -196,10 +220,6 @@ module slop_hash_stream (
           end
           S_FIN_LEN: begin
             if (wcount == 6'd0) begin
-              bufw[28] <= bswap(bitlen[127:96]);
-              bufw[29] <= bswap(bitlen[95:64]);
-              bufw[30] <= bswap(bitlen[63:32]);
-              bufw[31] <= bswap(bitlen[31:0]);
               wcount <= 6'd32;
               state <= S_WAIT;
             end

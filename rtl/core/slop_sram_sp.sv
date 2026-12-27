@@ -34,6 +34,7 @@ module slop_sram_sp import slop_cache_pkg::SRAM_OREG; #(
     parameter int unsigned WIDTH = 64,
     parameter int unsigned DEPTH = 64,
     parameter int unsigned LANES = 8,   // write-mask lanes (WIDTH % LANES == 0)
+    parameter bit          OREG_EN = SRAM_OREG,
     localparam int unsigned AW = (DEPTH > 1) ? $clog2(DEPTH) : 1
 ) (
     input  wire              clk_i,
@@ -67,7 +68,7 @@ module slop_sram_sp import slop_cache_pkg::SRAM_OREG; #(
     // SRAM_OREG: hold_q is the output register (valid the cycle
     // after the capture); otherwise the macro output is forwarded in
     // the capture cycle.
-    assign rdata_o = (rd_q && !SRAM_OREG) ? mac_rd : hold_q;
+    assign rdata_o = (rd_q && !OREG_EN) ? mac_rd : hold_q;
 `ifdef SLOP_SRAM_FAKERAM45
     // fakeram45 takes a per-bit write mask.
     logic [WIDTH-1:0] wmask;
@@ -155,7 +156,7 @@ module slop_sram_sp import slop_cache_pkg::SRAM_OREG; #(
         end
       end
     end
-    if (SRAM_OREG) begin : g_oreg
+    if (OREG_EN) begin : g_oreg
       logic rv_q;
       always_ff @(posedge clk_i) begin
         rv_q <= en_i && !(|we_i);

@@ -6,7 +6,12 @@
 // eight S-box lanes, each shared between SubBytes and
 // InvSubBytes, serve aes64es/esm/ds/dsm and aes64ks1i.
 
-module slop_bext import slop_bext_pkg::*; (
+module slop_bext import slop_bext_pkg::*; #(
+    parameter bit PIPELINED = 1'b0
+) (
+    /* verilator lint_off UNUSEDSIGNAL */
+    input  logic        clk_i,
+    /* verilator lint_on UNUSEDSIGNAL */
     input  logic [5:0]  op_i,
     input  logic [63:0] a_i,       // rs1 (forwarded)
     input  logic [63:0] b_i,       // rs2 or shamt-bearing imm
@@ -15,14 +20,39 @@ module slop_bext import slop_bext_pkg::*; (
 
   // Op encodings + bit-manip/AES helpers: slop_bext_pkg.
 
-  logic [127:0] clp;
+  // 8-group partial CLMUL XOR reductions (8 rows per group -> 3 LUT levels
+  // in Stage 1, followed by an 8-input XOR sum in Stage 2).
+  logic [127:0] clp_g [8];
+  always_comb begin
+    for (int g = 0; g < 8; g++) begin
+      logic [127:0] acc;
+      acc = 128'd0;
+      for (int k = 0; k < 8; k++) begin
+        if (b_i[g*8 + k]) acc ^= (128'(a_i) << (g*8 + k));
+      end
+      clp_g[g] = acc;
+    end
+  end
+
+  // Balanced byte popcount tree (replaces 63-deep sequential += chain).
+  logic [3:0] cpop_b [8];
+  logic [5:0] cpop_lo32, cpop_hi32;
+  logic [6:0] cpop_all64;
+  always_comb begin
+    for (int b = 0; b < 8; b++) begin
+      cpop_b[b] = {3'd0, a_i[b*8+0]} + {3'd0, a_i[b*8+1]} +
+                  {3'd0, a_i[b*8+2]} + {3'd0, a_i[b*8+3]} +
+                  {3'd0, a_i[b*8+4]} + {3'd0, a_i[b*8+5]} +
+                  {3'd0, a_i[b*8+6]} + {3'd0, a_i[b*8+7]};
+    end
+    cpop_lo32  = ({2'd0, cpop_b[0]} + {2'd0, cpop_b[1]}) +
+                 ({2'd0, cpop_b[2]} + {2'd0, cpop_b[3]});
+    cpop_hi32  = ({2'd0, cpop_b[4]} + {2'd0, cpop_b[5]}) +
+                 ({2'd0, cpop_b[6]} + {2'd0, cpop_b[7]});
+    cpop_all64 = {1'b0, cpop_lo32} + {1'b0, cpop_hi32};
+  end
 
   // ---- AES S-box lanes ------------------------------------------
-  // aes64es/esm/ds/dsm substitute the eight (Inv)ShiftRows-
-  // selected bytes; aes64ks1i substitutes the four bytes of
-  // RotWord(rs1[63:32]) (no rotation for rcon index 0xA, the
-  // AES-256 schedule) on lanes 0-3. Lanes 4-7 then see the
-  // ShiftRows bytes but their outputs are unused.
   logic        sb_inv;
   logic [31:0] ks_w;
   logic [63:0] sb_in, sb_out;
@@ -38,17 +68,15 @@ module slop_bext import slop_bext_pkg::*; (
     end
   end
 
+  // Stage-1 non-CLMUL / non-Sbox-MixCol result.
+  logic [63:0] base_r;
   always_comb begin
     logic [63:0] r;
     logic [31:0] w32;
-    logic [6:0]  cnt;
-    logic [63:0] a32z;   // zero-extended rs1[31:0] (local: the
-                         // upper half is a constant tie-off)
+    logic [63:0] a32z;
     a32z = {32'b0, a_i[31:0]};
-    clp = clmul128(a_i, b_i);
     r = 64'b0;
     w32 = 32'b0;
-    cnt = 7'b0;
 
     unique case (op_i)
       BOP_ADD_UW:   r = a32z + b_i;
@@ -67,16 +95,8 @@ module slop_bext import slop_bext_pkg::*; (
       BOP_CTZ:      r = {57'b0, ctz64(a_i)};
       BOP_CTZW:     r = a_i[31:0] == 32'b0 ? 64'd32
                         : {57'b0, ctz64({32'b0, a_i[31:0]})};
-      BOP_CPOP: begin
-        cnt = 7'b0;
-        for (int i = 0; i < 64; i++) cnt += {6'b0, a_i[i]};
-        r = {57'b0, cnt};
-      end
-      BOP_CPOPW: begin
-        cnt = 7'b0;
-        for (int i = 0; i < 32; i++) cnt += {6'b0, a_i[i]};
-        r = {57'b0, cnt};
-      end
+      BOP_CPOP:     r = {57'b0, cpop_all64};
+      BOP_CPOPW:    r = {58'b0, cpop_lo32};
       BOP_MAX:  r = ($signed(a_i) >= $signed(b_i)) ? a_i : b_i;
       BOP_MAXU: r = (a_i >= b_i) ? a_i : b_i;
       BOP_MIN:  r = ($signed(a_i) <= $signed(b_i)) ? a_i : b_i;
@@ -104,9 +124,6 @@ module slop_bext import slop_bext_pkg::*; (
           r[i*8 +: 8] = a_i[(7-i)*8 +: 8];
         end
       end
-      BOP_CLMUL:  r = clp[63:0];
-      BOP_CLMULH: r = clp[127:64];
-      BOP_CLMULR: r = clp[126:63];
       BOP_BCLR: r = a_i & ~(64'b1 << b_i[5:0]);
       BOP_BEXT: r = {63'b0, a_i[b_i[5:0]]};
       BOP_BINV: r = a_i ^ (64'b1 << b_i[5:0]);
@@ -137,18 +154,7 @@ module slop_bext import slop_bext_pkg::*; (
               a_i[b_i[i*8 +: 8]*8 +: 8] : 8'b0;
         end
       end
-      BOP_AES_ES, BOP_AES_DS: r = sb_out;
-      BOP_AES_ESM: r = {mixcol(sb_out[63:32]), mixcol(sb_out[31:0])};
-      BOP_AES_DSM: r = {imixcol(sb_out[63:32]), imixcol(sb_out[31:0])};
-      BOP_AES_IM: begin
-        r = {imixcol(a_i[63:32]), imixcol(a_i[31:0])};
-      end
-      BOP_AES_KS1I: begin
-        // SubWord(RotWord(w1)) ^ Rcon (byte 0), duplicated;
-        // indices above 0xA are illegal at decode.
-        w32 = sb_out[31:0] ^ {24'b0, aes_rcon(b_i[3:0])};
-        r = {w32, w32};
-      end
+      BOP_AES_IM: r = {imixcol(a_i[63:32]), imixcol(a_i[31:0])};
       BOP_AES_KS2: begin
         w32 = a_i[63:32] ^ b_i[31:0];
         r = {w32 ^ b_i[63:32], w32};
@@ -157,7 +163,6 @@ module slop_bext import slop_bext_pkg::*; (
         w32 = a_i[31:0];
         r = {{32{1'b0}}, ror32(w32, 5'd7) ^ ror32(w32, 5'd18) ^
              (w32 >> 3)} & 64'hFFFF_FFFF;
-        // (sign-extension fixed below)
         r = {{32{r[31]}}, r[31:0]};
       end
       BOP_SHA256SIG1: begin
@@ -188,7 +193,48 @@ module slop_bext import slop_bext_pkg::*; (
         r = ror64(a_i, 6'd14) ^ ror64(a_i, 6'd18) ^ ror64(a_i, 6'd41);
       default: r = 64'b0;
     endcase
-    result_o = r;
+    base_r = r;
+  end
+
+  logic [5:0]   s2_op;
+  logic [3:0]   s2_rcon;
+  logic [63:0]  s2_sb, s2_base;
+  logic [127:0] s2_clp_g [8];
+  if (PIPELINED) begin : g_pipe
+    always_ff @(posedge clk_i) begin
+      s2_op   <= op_i;
+      s2_rcon <= b_i[3:0];
+      s2_sb   <= sb_out;
+      s2_base <= base_r;
+      for (int g = 0; g < 8; g++) s2_clp_g[g] <= clp_g[g];
+    end
+  end else begin : g_comb
+    assign s2_op   = op_i;
+    assign s2_rcon = b_i[3:0];
+    assign s2_sb   = sb_out;
+    assign s2_base = base_r;
+    for (genvar g = 0; g < 8; g++) begin : g_cg
+      assign s2_clp_g[g] = clp_g[g];
+    end
+  end
+
+  always_comb begin
+    logic [127:0] clp;
+    logic [31:0]  ks1_w;
+    clp = (s2_clp_g[0] ^ s2_clp_g[1]) ^ (s2_clp_g[2] ^ s2_clp_g[3]) ^
+          (s2_clp_g[4] ^ s2_clp_g[5]) ^ (s2_clp_g[6] ^ s2_clp_g[7]);
+    ks1_w = s2_sb[31:0] ^ {24'b0, aes_rcon(s2_rcon)};
+    unique case (s2_op)
+      BOP_CLMUL:    result_o = clp[63:0];
+      BOP_CLMULH:   result_o = clp[127:64];
+      BOP_CLMULR:   result_o = clp[126:63];
+      BOP_AES_ES,
+      BOP_AES_DS:   result_o = s2_sb;
+      BOP_AES_ESM:  result_o = {mixcol(s2_sb[63:32]), mixcol(s2_sb[31:0])};
+      BOP_AES_DSM:  result_o = {imixcol(s2_sb[63:32]), imixcol(s2_sb[31:0])};
+      BOP_AES_KS1I: result_o = {ks1_w, ks1_w};
+      default:      result_o = s2_base;
+    endcase
   end
 
 endmodule

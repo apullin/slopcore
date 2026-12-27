@@ -53,8 +53,8 @@ write_checkpoint -force $out/post_synth.dcp
 
 if {$strategy eq "closure"} {
   opt_design -directive ExploreWithRemap
-  set_clock_uncertainty -setup 0.15 [get_clocks core_clock]
-  place_design -directive AltSpreadLogic_high
+  set_clock_uncertainty -setup 0.10 [get_clocks core_clock]
+  place_design -directive Explore
   phys_opt_design -fanout_opt -placement_opt -restruct_opt -critical_cell_opt -dsp_register_opt -bram_register_opt
   phys_opt_design -directive AggressiveExplore
   set_clock_uncertainty -setup 0.0 [get_clocks core_clock]

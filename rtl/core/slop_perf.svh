@@ -158,7 +158,9 @@
     else                                             perf_rtag = 5'(PE_STK_SERIAL);
     if (u_core.vec_ex_stall)                         perf_xtag = 5'(PE_STK_VEC);
     else if (u_core.muldiv_req && !u_core.muldiv_done) perf_xtag = 5'(PE_STK_MULDIV);
-    else if (u_core.ex_ir_wait)                      perf_xtag = 5'(PE_STK_SERIAL);
+    else if (u_core.bext_req && !u_core.bext_done_q) perf_xtag = 5'(PE_STK_OTHER);
+    else if (u_core.ex_ir_wait || u_core.ex_fence_wait || u_core.ex_csr_wait) perf_xtag = 5'(PE_STK_SERIAL);
+    else if (u_core.ex_res_hold)                     perf_xtag = perf_rtag;
     else                                             perf_xtag = 5'(PE_STK_FPU);
   end
 
@@ -259,8 +261,9 @@
       perf_inc[int'(PE_RET_ALU) + int'(perf_c_memwb_q)] = 1'b1;
       perf_inc[PE_RET_RVC] = perf_r_memwb_q;
     end
-    perf_inc[PE_BR_TAKEN] = perf_upd && u_core.idex_valid_q && !u_core.idex_exc_q &&
-        !u_core.ex_illegal && u_core.idex_ctrl_q.branch && u_core.branch_taken;
+    perf_inc[PE_BR_TAKEN] = perf_upd && !u_core.ex_hold && u_core.idex_valid_q &&
+        !u_core.idex_exc_q && !u_core.ex_illegal && u_core.idex_ctrl_q.branch &&
+        u_core.branch_taken;
     perf_inc[PE_BR_MISS] = perf_flush_upd && u_core.idex_ctrl_q.branch;
     perf_inc[PE_JAL_REDIR] = perf_flush_upd && u_core.idex_ctrl_q.jal;
     perf_inc[PE_JALR_REDIR] = perf_flush_upd && u_core.idex_ctrl_q.jalr;

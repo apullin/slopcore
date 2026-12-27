@@ -84,7 +84,7 @@ module slop_muldiv_mc #(
     typedef enum logic [2:0] {
       // S_IDLE must stay 0: slop_core's sim-only in-flight
       // check tests the state for nonzero.
-      S_IDLE = 3'd0, S_MUL1, S_MUL1B, S_MUL2, S_PREP, S_ITER, S_FIX
+      S_IDLE = 3'd0, S_MUL1, S_MUL1B, S_MUL2, S_PREP, S_PREP2, S_ITER, S_FIX
     } state_e;
 
     // Leading-zero count, log-depth tree: 4-bit leaves, then four
@@ -207,15 +207,26 @@ module slop_muldiv_mc #(
     // quotient shift register = |a| << (64 - 2n).
     logic [6:0]   clz_a, clz_b;
     logic [7:0]   dq;
-    logic [5:0]   n_steps;
-    logic [5:0]   sh2;                                      // shift / 2
+    /* verilator lint_off UNUSEDSIGNAL */
+    logic [5:0]   n_steps, n_steps_q, n_steps_eff;
+    logic [5:0]   sh2, sh2_q, sh2_eff;                      // shift / 2
+    /* verilator lint_on UNUSEDSIGNAL */
     logic [127:0] norm;
     assign clz_a   = clz64(x_q[63:0]);
     assign clz_b   = clz64(y_q[63:0]);
     assign dq      = {1'b0, clz_b} - {1'b0, clz_a} + 8'd2;   // d + 1
     assign n_steps = dq[7] ? 6'd0 : dq[6:1];                 // ceil(d/2), d<=0 -> 0
     assign sh2     = 6'd32 - n_steps;
-    assign norm    = {64'd0, x_q[63:0]} << {sh2, 1'b0};
+`ifndef SLOP_FPGA_TIMING
+    assign n_steps_q   = 6'd0;
+    assign sh2_q       = 6'd0;
+    assign n_steps_eff = n_steps;
+    assign sh2_eff     = sh2;
+`else
+    assign n_steps_eff = n_steps_q;
+    assign sh2_eff     = sh2_q;
+`endif
+    assign norm    = {64'd0, x_q[63:0]} << {sh2_eff, 1'b0};
 
     // ---------------- ITER: radix-4 step ------------------------
     logic [65:0] r4;
@@ -265,10 +276,12 @@ module slop_muldiv_mc #(
 `ifdef SLOP_FPGA_TIMING
           S_MUL1:  state_d = S_MUL1B;
           S_MUL1B: state_d = S_MUL2;
+          S_PREP:  state_d = S_PREP2;
+          S_PREP2: state_d = (n_steps_q == 6'd0) ? S_FIX : S_ITER;
 `else
           S_MUL1:  state_d = S_MUL2;
-`endif
           S_PREP:  state_d = (n_steps == 6'd0) ? S_FIX : S_ITER;
+`endif
           S_ITER:  if (cnt_q == 5'd0) state_d = S_FIX;
           // S_MUL2/S_FIX always complete (done_o above).
           /* verilator coverage_off */
@@ -288,18 +301,25 @@ module slop_muldiv_mc #(
         mul_a_q <= {a_sx, a_i};
         mul_b_q <= {b_sx, b_i};
       end
-      if (state_q == S_MUL1) begin
-        p_ll_m <= p_ll;
-        p_lh_m <= p_lh;
-        p_hl_m <= p_hl;
-        p_hh_m <= p_hh;
-      end
 `ifdef SLOP_FPGA_TIMING
+      // Un-gated MREG capture (CEM=1) + state-gated PREG capture (CEP)
+      // allows Vivado to pack AREG=1, BREG=1, MREG=1, PREG=1 into DSP48E2.
+      p_ll_m <= p_ll;
+      p_lh_m <= p_lh;
+      p_hl_m <= p_hl;
+      p_hh_m <= p_hh;
       if (state_q == S_MUL1B) begin
         p_ll_p <= p_ll_m;
         p_lh_p <= p_lh_m;
         p_hl_p <= p_hl_m;
         p_hh_p <= p_hh_m;
+      end
+`else
+      if (state_q == S_MUL1) begin
+        p_ll_m <= p_ll;
+        p_lh_m <= p_lh;
+        p_hl_m <= p_hl;
+        p_hh_m <= p_hh;
       end
 `endif
     end
@@ -328,10 +348,21 @@ module slop_muldiv_mc #(
           end
         end
         S_PREP: if (!special_q) begin
+`ifdef SLOP_FPGA_TIMING
+          n_steps_q <= n_steps;
+          sh2_q     <= sh2;
+          w1_q      <= {2'b00, y_q[63:0]} + {1'b0, y_q[63:0], 1'b0};
+`else
           w0_q  <= norm[127:64];
           x_q   <= {2'b00, norm[63:0]};
           w1_q  <= {2'b00, y_q[63:0]} + {1'b0, y_q[63:0], 1'b0};
           cnt_q <= 5'(n_steps - 6'd1);
+`endif
+        end
+        S_PREP2: begin
+          w0_q  <= norm[127:64];
+          x_q   <= {2'b00, norm[63:0]};
+          cnt_q <= 5'(n_steps_q - 6'd1);
         end
         S_ITER: begin
           w0_q  <= rem_nx;
