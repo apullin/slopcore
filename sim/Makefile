@@ -102,6 +102,8 @@ TESTS    := rv64i_directed rv64m_directed md_directed md_irq_directed md_kill_di
             irq_mie_io_sweep_directed fs_dirty_load_directed spec_fetch_io_directed \
             store_buffer_directed shift_directed
 
+# A new test gets its own `.PHONY: name` and `all: name` lines next to its rule:
+# additions to these two lists collide in every merge.
 .PHONY: core-single all alu muldiv muldiv_mc decoder regfile csr csr-desc plic mmu fpu fpu-ds1 bext crypto_pipe bpred rvc vec vec-xinit icache dcache core core-par core-quick core-quick-fpga core-par-fpga core-par-fpga-nocache core-ds1 core-xinit sw coverage clean riscv-tests riscv-dv \
         core-mdcomb srammacro directed-bins \
         axibridge fpgatop-quick fpgatop-aes-reset fpgatop-f2-quick fpgatop fpgatop-rvtests fpgatop-hello \
@@ -864,10 +866,11 @@ core-mdcomb: $(BUILD)/core_tb_mdcomb $(addprefix $(BUILD)/,$(addsuffix .bin,$(TE
 # caches on, random bus latency) with +verilator+rand+reset+2 at two
 # seeds. Every simulation check must stay quiet until reset, and the
 # core and the test programs must not depend on initial register
-# contents (e.g. a test using sp without setting it).
+# contents (e.g. a test using sp without setting it). The direction
+# predictor's tables start with random entries too.
 $(BUILD)/core_tb_xinit: $(ROOT)/tb/cpp/core_tb.cpp $(ROOT)/tb/cpp/mbus_model.h $(CPU_RTL) $(CPU_INC) | $(BUILD) $(OBJ)
 	$(VERILATOR) $(VFLAGS) $(OBJ)/core_xinit --top-module slop_cpu \
-	  --x-initial unique \
+	  --x-initial unique +define+SLOP_RANDOM_TABLES \
 	  "-GC1_BASE=64'h0" "-GC1_SIZE=64'h10000000" \
 	  -CFLAGS -I$(abspath $(ROOT)/tb/cpp) \
 	  -o $(abspath $(BUILD)/core_tb_xinit) $(CPU_RTL) \
