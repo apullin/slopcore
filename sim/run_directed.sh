@@ -215,6 +215,9 @@ run target_buffer target_buffer_directed.bin
 run pair pair_directed.bin
 run block_timer block_timer_directed.bin
 run hpm hpm_directed.bin
+# Branch history across traps, interrupts and restarts of fetch. The small
+# tables of the ASIC builds (slop_cache_pkg, BPRED_IW) cannot learn it.
+case $TAG in fakeram45|sky130|vendor) ;; *) run bpred bpred_directed.bin 3000000 ;; esac
 # Machine timer interrupt across a short csrsi/csrci MIE window (every
 # offset).
 for o in $(seq 300 380); do

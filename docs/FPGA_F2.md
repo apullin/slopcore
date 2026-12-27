@@ -212,7 +212,8 @@ Shell PCIS (host loads DDR) ─> PCIS_SLC (register slice) ─> SmartConnect "XD
   The SoC's caches, register files and FIFOs start empty or undefined
   after a reset anyway, but the AES tables are only filled when the FPGA is
   loaded. So `slop_fpga_top` disables them one clock cycle before every SoC
-  reset; any other table that Vivado puts in block RAM needs the same. While the core clock stands still the reset waits:
+  reset; any other table that Vivado puts in block RAM needs the same, unless
+  wrong contents do no harm (the direction predictor's are only hints). While the core clock stands still the reset waits:
   assert it before changing the clock, as the AWS SDK does.
   `make -C sim fpgatop-aes-reset` tests the order, not the electrical
   effect.

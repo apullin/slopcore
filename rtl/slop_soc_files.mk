@@ -26,6 +26,7 @@ SLOP_SOC_RTL = \
   core/slop_pmp.sv \
   core/slop_csr.sv \
   core/slop_mmu.sv \
+  core/slop_bpred.sv \
   core/slop_core.sv \
   core/slop_sram_sp.sv \
   core/slop_icache.sv \

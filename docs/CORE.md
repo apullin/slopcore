@@ -221,9 +221,9 @@ Pipeline behaviour:
   come with the same ASID (`vm_fetch_directed.S`, tests 11 to 15).
 - **Branch prediction** (#57). When IF hands an instruction to ID, it
   also picks the next `pc_q`:
-  - a conditional branch follows its two-bit counter (64 counters,
-    indexed by `pc[6:1]`), a `jal` is always taken; the target comes
-    from the instruction itself;
+  - a conditional branch follows the [direction predictor](#direction-predictor)
+    (`slop_bpred`), a `jal` is always taken; the target comes from the
+    instruction itself;
   - a return (`jalr` from `x1`/`x5` that does not link) goes to the top
     of a 4-entry return stack, which calls push. The stack pointer is
     restored from its EX copy on a flush;
@@ -242,7 +242,8 @@ Pipeline behaviour:
 
   EX compares the guess with the outcome (`ex_mispredict`) and flushes
   IF/ID and ID/EX if it was wrong, the same two slots as before. The
-  counters and the stack are hints only and need no invalidation.
+  direction predictor and the stack are hints only and need no
+  invalidation.
 - **Second lane** (#58). Up to two instructions issue per cycle. IF hands
   over a second instruction when its bytes are buffered, it lies in the
   same, wholly allowed page, and the first one is neither a jump nor
@@ -513,6 +514,89 @@ and `trap_halt_i` freezes on the first trap for the
 `--expect-trap` tests. Directed tests run from PA 0 and end
 with a store to `0x1000_0000` (0 = pass, nonzero = failing
 test number).
+
+## Direction predictor
+
+`slop_bpred.sv` (#180) guesses whether a branch is taken from the directions
+of the branches before it. An example:
+
+```c
+if (a) x = 1;
+if (b) y = 1;
+if (a && b) ...    // the first two directions say it all
+```
+
+A counter per address only learns how often each branch is taken. The
+predictor learns which branch follows which directions.
+
+**Tables.** Two tables of 2,048 entries in block RAM. The last 11 directions
+pick the entry in table 0, the last 64 the one in table 1, always mixed with
+the address. An entry has 8 tag bits (is it for this branch and this
+history?), a 3-bit counter for the direction, the direction of the branch
+before (`after`) and a bit that says whether its last guess was right
+(`useful`). The table with the longer history wins. If no entry knows the
+branch, one of 64 two-bit counters picked by `pc[6:1]` guesses, as before
+#180. Tagged tables with several history lengths are the idea of TAGE
+(Seznec and Michaud, "A case for (partially) tagged geometric history length
+branch prediction", 2006).
+
+**Looked up early.** IF needs the guess in the cycle in which it has the
+branch, but a block RAM answers one cycle later and the tag compare takes
+another one. Correcting a fast guess one cycle later is no way out: a wrong
+guess costs only about three cycles here, and in the core model 0.7% instead
+of 4.4% was left on CoreMark. So the lookup starts two branches ahead (ahead
+pipelining: Seznec and Fraboulet, "Effective ahead pipelining of instruction
+block address generation", 2003). Say branches A, B and C follow each other:
+
+| When | What happens for C |
+|---|---|
+| A has left IF; the code from A to B starts | its address and the history up to A pick C's entries, the block RAM reads |
+| B has left IF; the code from B to C starts | its address and the history up to B must match the entries' tags. The result is stored for both directions B can have |
+| IF has C | the direction of B picks the result |
+
+So the next `pc_q` waits for a small LUT RAM and two LUTs, not for a table. If
+branches follow so closely that the lookup is not done, the 64 counters guess.
+
+**Learning.** When a branch leaves MEM, nothing can throw it away any more.
+Then the entry that knew it moves its counter. If the guess was wrong, a
+table with a longer history gets a new entry, in place of one that was not
+useful.
+
+**History after a flush.** Branches are numbered modulo 8, and everything
+that was looked up is stored by number. A wrong guess, a trap, xRET, FENCE.I
+or any other restart of fetch takes the numbers back to the instructions that
+stay. In the next cycle the history comes back from a copy that holds only
+the branches that have left MEM (a wrongly guessed one is then added with its
+real direction), and the block RAM reads again what the wrong path had pushed
+out. So no branch carries a snapshot of the history. The 64 directions are
+kept folded into 11 and 8 bits, one step per branch (`fi`, `ft`).
+
+A wrong history would show in no result, only in more wrong guesses. So
+every simulation compares it with the directions themselves in every cycle,
+and checks that no branch stays behind when the pipeline is empty.
+
+**What it brings** (`soc` memory, before and after):
+
+| | Cycles before | Cycles after | Wrong guesses before | after | Model |
+|---|---:|---:|---:|---:|---:|
+| CoreMark, 20 iterations | 5,312,743 | 5,095,855 | 83,222 | 9,115 | 9,106 |
+| Dhrystone, 2,000 runs | 978,220 | 954,253 | 6,009 | 17 | 17 |
+| `sort` | 632,051 | 621,519 | 42,519 | 37,545 | 37,497 |
+| `tree` | 854,267 | 855,193 | 8,031 | 8,494 | 8,495 |
+| `interp` | 1,643,747 | 1,639,201 | 4,424 | 2,150 | 2,150 |
+| `lz` | 342,677 | 340,287 | 5,903 | 4,596 | 4,634 |
+| `hash` | 95,314 | 94,113 | 1,946 | 1,469 | 1,465 |
+
+`tree` gets 0.1% slower: its branches depend on random data, and the counters
+guess those a little better. The model
+([`tools/core-model/bpred.h`](../tools/core-model/bpred.h)) is the same
+predictor in C++. `make -C sim bpred` compares it with the RTL in every cycle.
+
+**Size.** The ASIC builds have no memory macro for the tables and get 32
+entries, made of flip-flops (`BPRED_IW` in `slop_cache_pkg.sv`).
+
+Tests: `bpred_tb.cpp`, `bpred_directed.S` (branches with traps, interrupts,
+FENCE.I and faults between them; it counts the wrong guesses).
 
 ## Shifter in `slop_alu`
 
