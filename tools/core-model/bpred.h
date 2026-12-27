@@ -4,6 +4,10 @@
 // It is written to be easy to check, not like the hardware: branches are
 // numbered from 0 for ever, all their directions are kept, and history is
 // what comes out of looking back at them.
+//
+// Clock() is one cycle of today's core. The out-of-order core (ANY_ORDER = 1 in
+// the RTL) finds out about branches in any order, so its testbenches call the
+// parts of Clock() themselves: LookUpAndTrain(), Retire(), GoBack().
 #ifndef SLOP_CORE_MODEL_BPRED_H_
 #define SLOP_CORE_MODEL_BPRED_H_
 
@@ -39,6 +43,7 @@ struct Bpred {
     uint32_t index[kTables] = {};  // read for branch n + 2
     Entry read[kTables];           // read for branch n + 1, by block n - 1
     uint8_t tag[kTables] = {};     // the tag it should have
+    bool match[kTables] = {};      // and whether it has it: not before the first lookup
   };
 
   std::vector<Entry> table[kTables];
@@ -48,14 +53,16 @@ struct Bpred {
 
   int64_t next = 0;                // the branch IF hands over next
   int64_t ex = 0, mem = 0;         // the branches that leave EX and MEM next
-  int64_t block = 1;               // the block to look up next
+  int64_t block;                   // the block to look up next
   unsigned __int128 path = 0;      // directions before `next`, newest lowest
   uint64_t start = 0;              // address fetch went on at after the last branch
-  bool moved = false;              // a branch or a redirect in the last cycle
+  bool moved;                      // a branch or a redirect in the last cycle
   bool replay = false;             // a redirect in the last cycle
   struct { bool valid = false, taken = false, wrong = false; } in_mem, train;
 
-  explicit Bpred(size_t entries = 2048) {
+  // any_order: it starts one block earlier.
+  explicit Bpred(size_t entries = 2048, bool any_order = false)
+      : block(any_order ? 0 : 1), moved(any_order) {
     for (auto& t : table) t.resize(entries);
     for (uint8_t& c : fast) c = 1;
   }
@@ -76,7 +83,7 @@ struct Bpred {
     const Block& b = At(n - 1);
     for (int i = kTables - 1; i >= 0; i--) {
       const Entry& e = b.read[i];
-      if (e.tag != b.tag[i] || e.after != after || e.counter == 0 || e.counter == -1) continue;
+      if (!b.match[i] || e.after != after || e.counter == 0 || e.counter == -1) continue;
       *taken = e.counter >= 0;
       return true;
     }
@@ -110,6 +117,7 @@ struct Bpred {
     for (int i = 0; i < kTables; i++) {
       b.read[i] = row[i];
       b.tag[i] = uint8_t(pc ^ (start >> 12 & 15) << 4 ^ Fold(h, kTagHistory[i], 8));
+      b.match[i] = b.read[i].tag == b.tag[i];
       b.index[i] = (pc ^ Fold(h, kIndexHistory[i], width)) & mask;
       row[i] = table[i][b.index[i]];
     }
@@ -124,7 +132,7 @@ struct Bpred {
     int from = 0;
     for (int i = kTables - 1; i >= 0; i--) {
       Entry e = b.read[i];
-      if (e.tag != b.tag[i] || e.after != after) continue;
+      if (!b.match[i] || e.after != after) continue;
       e.useful = (e.counter >= 0) == taken;
       if (taken && e.counter < 3) e.counter++;
       if (!taken && e.counter > -4) e.counter--;
@@ -156,9 +164,10 @@ struct Bpred {
     if (!taken && c > 0) c--;
   }
 
-  // One clock edge.
-  void Clock(const BpredIn& in) {
-    if (moved) start = in.pc;
+  // The part of a clock edge that does not depend on what comes back from EX.
+  // pc: the next instruction IF hands to ID.
+  void LookUpAndTrain(uint64_t pc) {
+    if (moved) start = pc;
     const bool training = train.valid && !replay;
     const int64_t trained = mem - 1;
     const bool after = path >> (next - trained) & 1;
@@ -171,31 +180,40 @@ struct Bpred {
     // A replay comes first; the next branch may then take the place of this one.
     if (training) Train(trained, after, train.taken, train.wrong);
     if (!replay) train.valid = false;
+    moved = replay = false;
+  }
 
+  // Nothing can throw branch `mem` away any more.
+  void Retire(uint64_t pc, bool taken, bool wrong) {
+    TrainFast(pc, taken);
+    train = {true, taken, wrong};
+    mem++;
+  }
+
+  // Fetch starts again somewhere else. The branches before `keep` stay. If that
+  // one was just found wrong, it stays too, with its real direction, and the
+  // block behind it starts now.
+  void GoBack(int64_t keep, bool found, bool taken) {
+    path >>= next - keep;
+    next = keep;
+    if (found) Give(taken);
+    block = found ? next : next + 1;
+    moved = replay = true;
+  }
+
+  // One clock edge of today's core.
+  void Clock(const BpredIn& in) {
+    LookUpAndTrain(in.pc);
+    const bool found = in.done && !in.trap;
     if (in.trap) {
       in_mem.valid = false;
+      ex = mem;
     } else if (in.mem_go) {
-      if (in_mem.valid) {
-        TrainFast(in.mem_pc, in_mem.taken);
-        train = {true, in_mem.taken, in_mem.wrong};
-        mem++;
-      }
+      if (in_mem.valid) Retire(in.mem_pc, in_mem.taken, in_mem.wrong);
       in_mem = {in.done, in.taken, in.wrong};
     }
-    if (in.done && !in.trap) ex++;
-    if (in.trap) ex = mem;
-
-    if (in.redirect) {
-      // The branches that stay are those that have left EX (MEM, if it is a
-      // trap). If the last of them was guessed wrong, its real direction
-      // counts, and the block behind it starts now.
-      const bool branch = in.done && !in.trap;
-      path >>= next - ex;
-      if (branch) path = path >> 1 << 1 | (in.taken ? 1 : 0);
-      next = ex;
-      block = branch ? next : next + 1;
-    }
-    moved = replay = in.redirect;
+    if (in.redirect) GoBack(ex, found, in.taken);
+    ex += found;
   }
 };
 

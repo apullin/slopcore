@@ -19,9 +19,18 @@
 // trap, xRET, FENCE.I, ...) takes the branch numbers and the history back
 // to the instructions that stay, and one cycle later (replay_q) reads
 // again the entries that the wrong path has pushed out.
+//
+// With ANY_ORDER = 1 it fits the out-of-order core (docs/OOO_DESIGN.md).
+// There a wrong guess may come to light while older branches are still open,
+// which may turn out wrong later. So what is needed to go back is kept by
+// number: g_any_order.
 `default_nettype none
 module slop_bpred #(
-    parameter int unsigned IW = 11      // 2**IW entries in each table
+    parameter int unsigned IW = 11,     // 2**IW entries in each table
+    parameter bit          ANY_ORDER = 1'b0,
+    // Branches on their way at a time, with ANY_ORDER = 1 branches and JALR
+    parameter int unsigned BRANCHES = ANY_ORDER ? 16 : 4,
+    localparam int unsigned BW = $clog2(BRANCHES)
 ) (
     input  wire        clk_i,
     input  wire        rst_ni,
@@ -35,23 +44,37 @@ module slop_bpred #(
     input  wire        give_i,          // a branch goes to ID: the first one,
     input  wire        give2_i,         // the second one,
     input  wire        give2_taken_i,   // with this guess
-    // EX: a branch leaves it.
-    input  wire        done_i,
-    input  wire        taken_i,
-    input  wire        wrong_i,         // the guess was wrong
     // Fetch starts again somewhere else, because of EX or of a trap.
     input  wire        redirect_i,
     input  wire        trap_i,
+    input  wire        taken_i,         // the branch in EX, or number wrong_no_i
+    /* verilator lint_off UNUSEDSIGNAL */ // each core uses one half
+    // Today's core. EX: a branch leaves it.
+    input  wire        done_i,
+    input  wire        wrong_i,         // the guess was wrong
     // MEM: its instruction moves on, so nothing before it can trap.
     input  wire        mem_go_i,
-    input  wire [6:1]  mem_pc_i
+    input  wire [6:1]  mem_pc_i,
+    // ANY_ORDER = 1: branches and JALR have numbers. At most one per cycle
+    // goes to ID,
+    input  wire          jalr_i,        // and this one is a JALR,
+    input  wire [BW-1:0] no_i,          // with this number
+    input  wire [6:1]    no_pc_i,       // and address.
+    input  wire [BW-1:0] wrong_no_i,    // redirect_i without trap_i: behind this one
+    input  wire          commit_i,      // The oldest one commits, at least two
+    input  wire          commit_wrong_i,  // cycles after its redirect if it was wrong
+    input  wire [BW-1:0] oldest_i       // its number
+    /* verilator lint_on UNUSEDSIGNAL */
 );
   localparam int unsigned TW = 8;       // tag bits
   localparam int unsigned H0 = 11;      // history of table 0,
   localparam int unsigned H1 = 64;      // of table 1,
   localparam int unsigned H1T = 32;     // and as far as its tag covers
 
-  typedef logic [2:0] num_t;            // number of a branch, modulo 8
+  // Numbers of branches. The lookups run two branches ahead, and one that has
+  // retired is still needed to train.
+  localparam int unsigned NUMS = 2 ** $clog2(BRANCHES + 4);
+  typedef logic [$clog2(NUMS)-1:0] num_t;
   typedef struct packed {
     logic       after;                  // direction of the branch before
     logic [2:0] ctr;                    // signed: taken if >= 0
@@ -62,84 +85,168 @@ module slop_bpred #(
     logic          match;               // and whether it was
     entry_t        e;
   } seen_t;
+  typedef struct packed {               // history
+    logic [H0-2:0] h0;                  // the newest directions
+    logic [IW-1:0] fi;                  // the last H1, folded
+    logic [TW-1:0] ft;                  // the last H1T, folded
+  } hist_t;
 
   // ------------------------------------------------------------
   // Branch numbers and directions
   // ------------------------------------------------------------
-  // At most four branches are on their way (two in ID, EX, MEM), so with
-  // the lookups ahead of them eight numbers are enough. In the cycle in which
-  // an interrupt is taken it can be five: the branch whose place it took in ID
-  // still counts. The trap throws all of them away, so nothing uses a lookup
-  // for the fifth.
-  num_t       next_q, ex_q, mem_q;      // next branch to leave IF, EX, MEM
+  // At most BRANCHES are on their way. In today's core that is four (two in
+  // ID, EX, MEM). In the cycle in which an interrupt is taken it can be five:
+  // the branch whose place it took in ID still counts. The trap throws all of
+  // them away, so nothing uses a lookup for the fifth.
+  num_t       next_q, mem_q;            // next branch to leave IF, MEM
   num_t       block_q;                  // next block to look up
   logic [1:0] wait_q;                   // blocks that wait for that
   logic [2:0] dirs_q;                   // last directions given, newest lowest
-  logic       ex_dir_q;                 // direction of the last one out of EX
   logic       moved_q, replay_q;        // last cycle: branch or redirect / redirect
   logic       look;
   assign look = (wait_q != 2'd0) && !replay_q;
 
-  // MEM and what comes after it: the branches that count.
-  logic            mem_v_q, mem_taken_q, mem_wrong_q, retire;
-  logic [H1:0]     old_q;               // their directions, newest lowest
-  logic [IW-1:0]   old_fi_q;            // the last H1 of them, folded
-  logic [TW-1:0]   old_ft_q;            // the last H1T of them, folded
-  assign retire = mem_v_q && mem_go_i && !trap_i;
+  // What comes back from EX and MEM.
+  // A redirect: the branches before `keep` stay, and if one was just found
+  // wrong, that is `keep`, and it stays, too. The last one that stays went
+  // `keep_dir`.
+  num_t            keep;
+  logic            found, keep_dir;
+  // The oldest one retires: nothing can throw it away any more.
+  logic            retire, old_taken, old_wrong;
+  logic [6:1]      old_pc;
+  logic [H1:0]     old_q;               // the directions of all that did, newest lowest
+  hist_t           back;                // history before branch block_q - 1, for replay_q
+  logic [H0-1:0]   h0;                  // history before branch block_q: the newest,
+  logic [IW-1:0]   fi;                  // and folded
+  logic [TW-1:0]   ft;
 
-  num_t ex_keep;
-  logic ex_dir;
-  assign ex_keep = trap_i ? mem_q : ex_q;
-  assign ex_dir = trap_i ? old_q[0] : done_i ? taken_i : ex_dir_q;
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
-      next_q <= 3'd0;
-      ex_q <= 3'd0;
-      mem_q <= 3'd0;
-      block_q <= 3'd1;
-      wait_q <= 2'd0;
+      next_q <= '0;
+      mem_q <= '0;
+      // Snapshots begin with a lookup of block 0.
+      block_q <= num_t'(!ANY_ORDER);
+      wait_q <= 2'(ANY_ORDER);
+      moved_q <= ANY_ORDER;
       dirs_q <= 3'd0;
-      ex_dir_q <= 1'b0;
-      moved_q <= 1'b0;
       replay_q <= 1'b0;
-      mem_v_q <= 1'b0;
-      mem_taken_q <= 1'b0;
-      mem_wrong_q <= 1'b0;
+      old_q <= '0;
     end else begin
       moved_q <= redirect_i || give_i || give2_i;
       replay_q <= redirect_i;
-      ex_dir_q <= ex_dir;
-      ex_q <= ex_keep + 3'(done_i && !trap_i);
       if (redirect_i) begin
         // After a wrong guess the block behind that branch starts now.
-        next_q <= ex_keep + 3'(done_i && !trap_i);
-        block_q <= ex_keep + 3'd1;
-        wait_q <= {1'b0, done_i && !trap_i};
-        dirs_q[0] <= ex_dir;
+        next_q <= keep + num_t'(found);
+        block_q <= keep + num_t'(1);
+        wait_q <= {1'b0, found};
+        dirs_q[0] <= keep_dir;
       end else begin
-        next_q <= next_q + 3'(give_i) + 3'(give2_i);
-        block_q <= block_q + 3'(look);
+        next_q <= next_q + num_t'(give_i) + num_t'(give2_i);
+        block_q <= block_q + num_t'(look);
         wait_q <= wait_q - 2'(look) + 2'(give_i) + 2'(give2_i);
         if (give_i && give2_i) dirs_q <= {dirs_q[0], 1'b0, give2_taken_i};
         else if (give_i)       dirs_q <= {dirs_q[1:0], taken_o};
         else if (give2_i)      dirs_q <= {dirs_q[1:0], give2_taken_i};
       end
-      if (trap_i) begin
-        mem_v_q <= 1'b0;
-      end else if (mem_go_i) begin
-        mem_v_q <= done_i;
-        mem_taken_q <= taken_i;
-        mem_wrong_q <= wrong_i;
-        if (mem_v_q) mem_q <= mem_q + 3'd1;
+      if (retire) begin
+        mem_q <= mem_q + num_t'(1);
+        old_q <= {old_q[H1-1:0], old_taken};
       end
     end
+  end
+
+  if (!ANY_ORDER) begin : g_in_order
+    // EX finds out about one after the other, and then only the one in MEM is
+    // left before it. So the history to come back to is that of the retired ones.
+    num_t          ex_q;                // next branch to leave EX
+    logic          ex_dir_q;            // direction of the last one that did
+    logic          mem_v_q, mem_taken_q, mem_wrong_q;
+    logic [IW-1:0] old_fi_q;            // the last H1 of old_q, folded
+    logic [TW-1:0] old_ft_q;            // the last H1T of them, folded
+    assign found = done_i && !trap_i;
+    assign keep = trap_i ? mem_q : ex_q;
+    assign keep_dir = trap_i ? old_q[0] : done_i ? taken_i : ex_dir_q;
+    assign retire = mem_v_q && mem_go_i && !trap_i;
+    assign old_taken = mem_taken_q;
+    assign old_wrong = mem_wrong_q;
+    assign old_pc = mem_pc_i;
+    assign back = '{h0: old_q[H0-2:0], fi: old_fi_q, ft: old_ft_q};
+    always_ff @(posedge clk_i or negedge rst_ni) begin
+      if (!rst_ni) begin
+        ex_q <= '0;
+        ex_dir_q <= 1'b0;
+        mem_v_q <= 1'b0;
+        mem_taken_q <= 1'b0;
+        mem_wrong_q <= 1'b0;
+        old_fi_q <= '0;
+        old_ft_q <= '0;
+      end else begin
+        ex_q <= keep + num_t'(found);
+        ex_dir_q <= keep_dir;
+        if (trap_i) begin
+          mem_v_q <= 1'b0;
+        end else if (mem_go_i) begin
+          mem_v_q <= done_i;
+          mem_taken_q <= taken_i;
+          mem_wrong_q <= wrong_i;
+        end
+        if (retire) begin
+          old_fi_q <= step_i(old_fi_q, old_taken, old_q[H1-1]);
+          old_ft_q <= step_t(old_ft_q, old_taken, old_q[H1T-1]);
+        end
+      end
+    end
+  end else begin : g_any_order
+    // By number of a branch or JALR: to go back behind it, and to learn it.
+    typedef struct packed {
+      logic       branch;               // it is a branch
+      num_t       no;                   // its number in here. JALR: that of the next branch
+      logic       dir;                  // direction of the branch before it
+    } wrong_t;
+    typedef struct packed {
+      logic       branch;
+      logic       taken;                // the guess
+      logic [6:1] pc;
+    } oldest_t;
+    (* ram_style = "distributed" *) wrong_t  wrong_ram [BRANCHES];
+    (* ram_style = "distributed" *) oldest_t oldest_ram [BRANCHES];
+    wrong_t  wrong;
+    oldest_t oldest;
+    assign wrong = wrong_ram[wrong_no_i];
+    assign oldest = oldest_ram[oldest_i];
+    assign found = !trap_i && wrong.branch;
+    assign keep = trap_i ? mem_q : wrong.no;
+    assign keep_dir = trap_i ? old_q[0] : wrong.branch ? taken_i : wrong.dir;
+    assign retire = commit_i && oldest.branch;
+    assign old_taken = oldest.taken ^ commit_wrong_i;
+    assign old_wrong = commit_wrong_i;
+    assign old_pc = oldest.pc;
+    always_ff @(posedge clk_i)
+      if (give_i || give2_i || jalr_i) begin
+        wrong_ram[no_i] <= '{branch: !jalr_i, no: next_q, dir: dirs_q[0]};
+        oldest_ram[no_i] <= '{branch: !jalr_i, taken: give_i ? taken_o : give2_taken_i, pc: no_pc_i};
+      end
+    // By branch: the history before it.
+    (* ram_style = "distributed" *) hist_t hist_ram [NUMS];
+    assign back = hist_ram[block_q - num_t'(1)];
+    always_ff @(posedge clk_i)
+      if (look) hist_ram[block_q] <= '{h0: h0[H0-2:0], fi: fi, ft: ft};
+`ifndef SYNTHESIS
+    always @(posedge clk_i or negedge rst_ni) if (rst_ni) begin
+      if (give_i && give2_i) $error("slop_bpred: two branches in one cycle");
+      if (redirect_i && (give_i || give2_i || jalr_i))
+        $error("slop_bpred: IF hands over an instruction during a redirect");
+      if (trap_i && commit_i) $error("slop_bpred: a branch commits together with a trap");
+    end
+`endif
   end
 
   // ------------------------------------------------------------
   // The guess
   // ------------------------------------------------------------
   // By branch: {known, taken} if the branch before it was taken, and if not.
-  (* ram_style = "distributed" *) logic [3:0] known_ram [8];
+  (* ram_style = "distributed" *) logic [3:0] known_ram [NUMS];
   // By address: two-bit counters.
   (* ram_style = "distributed" *) logic [1:0] fast_ram [64];
   logic [3:0] known1, known_d;
@@ -147,7 +254,7 @@ module slop_bpred #(
   logic [1:0] fast_old;
   assign known1 = known_ram[next_q];
   assign guess1 = dirs_q[0] ? known1[3:2] : known1[1:0];
-  assign guess2 = 2'(known_ram[next_q + 3'd1]);   // IF got there: the first was not taken
+  assign guess2 = 2'(known_ram[next_q + num_t'(1)]);   // IF got there: the first was not taken
   // Looked up already? (Only the block before the branch matters.)
   logic have1, have2;
   assign have1 = !wait_q[1] && guess1[1];
@@ -160,10 +267,10 @@ module slop_bpred #(
     assign fast2[c] = fast_ram[pc2_i[c]][1];
     assign taken2_o[c] = (br_i ? have2 : have1) ? (br_i ? guess2[0] : guess1[0]) : fast2[c];
   end
-  assign fast_old = fast_ram[mem_pc_i];
+  assign fast_old = fast_ram[old_pc];
   always_ff @(posedge clk_i) begin
-    if (retire && mem_taken_q && (fast_old != 2'b11)) fast_ram[mem_pc_i] <= fast_old + 2'd1;
-    if (retire && !mem_taken_q && (fast_old != 2'b00)) fast_ram[mem_pc_i] <= fast_old - 2'd1;
+    if (retire && old_taken && (fast_old != 2'b11)) fast_ram[old_pc] <= fast_old + 2'd1;
+    if (retire && !old_taken && (fast_old != 2'b00)) fast_ram[old_pc] <= fast_old - 2'd1;
   end
 
   // ------------------------------------------------------------
@@ -178,20 +285,19 @@ module slop_bpred #(
   // 11 directions for table 0; table 1 keeps folds (exclusive-or of groups),
   // where a new direction comes in at bit 0 and the oldest one goes out.
   logic            dir;
-  logic [H0-1:0]   h0;
   logic [H0-2:0]   h0_q;
-  logic [IW-1:0]   fi_q, fi;
-  logic [TW-1:0]   ft_q, ft;
+  logic [IW-1:0]   fi_q;
+  logic [TW-1:0]   ft_q;
   assign dir = dirs_q[wait_q - 2'd1];
   assign h0 = {h0_q, dir};
   // The oldest ones have retired; how long ago depends on how many
   // branches are on their way.
-  num_t       ahead;
-  logic [7:0] out_i, out_t;
-  assign ahead = block_q - mem_q;       // 0 to 4, or 5 as a trap is taken
-  for (genvar k = 0; k < 8; k++) begin : g_out
-    assign out_i[k] = (k <= 4) && old_q[H1 - (k % 5)];
-    assign out_t[k] = (k <= 4) && old_q[H1T - (k % 5)];
+  num_t            ahead;
+  logic [NUMS-1:0] out_i, out_t;
+  assign ahead = block_q - mem_q;       // 0 to BRANCHES; today 5 as a trap is taken
+  for (genvar k = 0; k < NUMS; k++) begin : g_out
+    assign out_i[k] = (k <= BRANCHES) && old_q[H1 - (k % (BRANCHES + 1))];
+    assign out_t[k] = (k <= BRANCHES) && old_q[H1T - (k % (BRANCHES + 1))];
   end
   function automatic logic [IW-1:0] step_i(logic [IW-1:0] f, logic in, logic out);
     step_i = {f[IW-2:0], f[IW-1]};
@@ -211,24 +317,16 @@ module slop_bpred #(
       h0_q <= '0;
       fi_q <= '0;
       ft_q <= '0;
-      old_q <= '0;
-      old_fi_q <= '0;
-      old_ft_q <= '0;
     end else begin
       if (moved_q) start_q <= pc_i;
       if (replay_q) begin
-        h0_q <= old_q[H0-2:0];
-        fi_q <= old_fi_q;
-        ft_q <= old_ft_q;
+        h0_q <= back.h0;
+        fi_q <= back.fi;
+        ft_q <= back.ft;
       end else if (look) begin
         h0_q <= h0[H0-2:0];
         fi_q <= fi;
         ft_q <= ft;
-      end
-      if (retire) begin
-        old_q <= {old_q[H1-1:0], mem_taken_q};
-        old_fi_q <= step_i(old_fi_q, mem_taken_q, old_q[H1-1]);
-        old_ft_q <= step_t(old_ft_q, mem_taken_q, old_q[H1T-1]);
       end
     end
   end
@@ -249,8 +347,8 @@ module slop_bpred #(
   end
 
   // By branch: the entries read for it, and what they said.
-  (* ram_style = "distributed" *) logic [1:0][IW-1:0] index_ram [8];
-  (* ram_style = "distributed" *) seen_t [1:0]        seen_ram [8];
+  (* ram_style = "distributed" *) logic [1:0][IW-1:0] index_ram [NUMS];
+  (* ram_style = "distributed" *) seen_t [1:0]        seen_ram [NUMS];
   num_t               index_no;
   logic [1:0][IW-1:0] index_rd, raddr;
   seen_t [1:0]        seen;
@@ -267,26 +365,26 @@ module slop_bpred #(
   end
   always_ff @(posedge clk_i) begin
     if (look) begin
-      index_ram[block_q + 3'd2] <= raddr;
-      seen_ram[block_q + 3'd1] <= seen;
-      known_ram[block_q + 3'd1] <= known_d;
+      index_ram[block_q + num_t'(2)] <= raddr;
+      seen_ram[block_q + num_t'(1)] <= seen;
+      known_ram[block_q + num_t'(1)] <= known_d;
     end
   end
 
   // ------------------------------------------------------------
-  // Training, in the cycle after the branch left MEM
+  // Training, in the cycle after the branch retired
   // ------------------------------------------------------------
   // The entry with the longest history that knows the branch learns. After a
   // wrong guess, a table with a longer one gets a new entry, in place of one
   // that was not useful the last time. If there is none, all of them lose
   // their protection. A replay needs index_ram first; if the next branch
-  // leaves MEM in that cycle, this one is not learned (it hardly matters).
+  // retires in that cycle, this one is not learned (it hardly matters).
   logic        train_q, train_taken_q, train_wrong_q, train_after_q, train;
   num_t        train_no_q;
   seen_t [1:0] was;
   logic [1:0]  knows, hit, we, we_tag;
   assign train = train_q && !replay_q;
-  assign index_no = replay_q ? block_q + 3'd1 : train_no_q;
+  assign index_no = replay_q ? block_q + num_t'(1) : train_no_q;
   assign was = seen_ram[train_no_q];
   assign knows[0] = was[0].match && (was[0].e.after == train_after_q);
   assign knows[1] = was[1].match && (was[1].e.after == train_after_q);
@@ -299,7 +397,7 @@ module slop_bpred #(
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       train_q <= 1'b0;
-      train_no_q <= 3'd0;
+      train_no_q <= '0;
       train_taken_q <= 1'b0;
       train_wrong_q <= 1'b0;
       train_after_q <= 1'b0;
@@ -307,8 +405,8 @@ module slop_bpred #(
       train_q <= retire || (train_q && replay_q);
       if (retire) begin
         train_no_q <= mem_q;
-        train_taken_q <= mem_taken_q;
-        train_wrong_q <= mem_wrong_q;
+        train_taken_q <= old_taken;
+        train_wrong_q <= old_wrong;
         train_after_q <= old_q[0];
       end
     end
@@ -353,7 +451,7 @@ module slop_bpred #(
   end
 `ifndef SLOP_RANDOM_TABLES   // core-xinit
   initial begin
-    for (int i = 0; i < 8; i++) begin
+    for (int i = 0; i < int'(NUMS); i++) begin
       known_ram[i] = '0;
       seen_ram[i] = '0;
       index_ram[i] = '0;
@@ -370,8 +468,9 @@ module slop_bpred #(
   num_t         chk_open, chk_done;
   logic [IW-1:0] chk_fi;
   logic [TW-1:0] chk_ft;
+  localparam num_t chk_most = num_t'(BRANCHES);
   assign chk_open = next_q - block_q;
-  assign chk_done = block_q + 3'(look) - ex_keep - 3'd1;
+  assign chk_done = block_q + num_t'(look) - keep - num_t'(1);
   assign chk_hist = chk_q >> chk_open;
   always_comb begin
     chk_fi = '0;
@@ -386,21 +485,21 @@ module slop_bpred #(
       chk_q <= '0;
     end else if (chk_live_q) begin
       if (redirect_i) begin
-        chk_q <= chk_q >> num_t'(next_q - ex_keep - 3'(done_i && !trap_i));
-        if (done_i && !trap_i) chk_q[0] <= taken_i;
+        chk_q <= chk_q >> num_t'(next_q - keep - num_t'(found));
+        if (found) chk_q[0] <= taken_i;
       end else if (give_i && give2_i) begin
         chk_q <= {chk_q[125:0], taken_o, give2_taken_i};
       end else if (give_i || give2_i) begin
         chk_q <= {chk_q[126:0], give_i ? taken_o : give2_taken_i};
       end
-      if (look && (ahead != 3'd5) && ({h0, fi, ft} != {chk_hist[H0-1:0], chk_fi, chk_ft}))
+      if (look && (ahead != chk_most + num_t'(1)) && ({h0, fi, ft} != {chk_hist[H0-1:0], chk_fi, chk_ft}))
         $error("slop_bpred: wrong history");
-      if (retire && (mem_taken_q != chk_q[7'(num_t'(next_q - mem_q - 3'd1))]))
+      if (retire && (old_taken != chk_q[7'(num_t'(next_q - mem_q - num_t'(1)))]))
         $error("slop_bpred: a branch retired with another direction");
-      if ((mem_go_i && (num_t'(next_q - mem_q) > (trap_i ? 3'd5 : 3'd4))) ||
+      if (((ANY_ORDER || mem_go_i) && (num_t'(next_q - mem_q) > chk_most + num_t'(trap_i && !ANY_ORDER))) ||
           (3'(wait_q) + 3'(give_i) + 3'(give2_i) - 3'(look) > 3'd3))
         $error("slop_bpred: too many branches on their way");
-      if (redirect_i && (chk_done > (trap_i ? 3'd5 : 3'd4)))
+      if (redirect_i && (chk_done > chk_most + num_t'(trap_i && !ANY_ORDER)))
         $error("slop_bpred: a block was not looked up");
       if (trap_i && !redirect_i)
         $error("slop_bpred: a trap without a redirect");

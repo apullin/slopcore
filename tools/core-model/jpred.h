@@ -4,6 +4,10 @@
 // the RTL with it in every cycle. Written to be easy to check, not like the
 // hardware: jumps are numbered from 0 for ever, and history is what comes out
 // of looking back at them.
+//
+// Clock() is one cycle of today's core. The testbenches of the out-of-order
+// core (ANY_ORDER = 1 in the RTL) call its parts themselves: LookUpAndLearn(),
+// then GoBack() or HandOver(). They keep the Count before every branch and JALR.
 #ifndef SLOP_CORE_MODEL_JPRED_H_
 #define SLOP_CORE_MODEL_JPRED_H_
 
@@ -53,8 +57,10 @@ struct Jpred {
   std::vector<Entry> table[3];
   int victim = 1;                  // table 1 or 2: gets the next new entry
   std::vector<uint64_t> stack;
-  uint64_t popped = 0;             // what the last return took
-  size_t popped_at = 0;
+  struct Popped { uint64_t to = 0; size_t at = 0; };
+  Popped popped[kRing];            // what each return took, and from where. Today's
+                                   // core knows the last one only: popped[0]
+  bool any_order;
   uint64_t starts[kRing] = {};     // where each taken jump went
   Count now, ex, mem;              // after IF, EX and MEM
 
@@ -63,12 +69,18 @@ struct Jpred {
   bool looking = false;            // the tables are answering `look`
   Look look;
   int64_t look_for = 0;            // the indirect jump it is for
-  Look looks[kRing];               // by indirect jump
+  // By indirect jump. In the out-of-order core one without a guess is right if
+  // it goes to the next instruction. The one behind it starts no block, and
+  // finds what an old one has left: the hardware has 32 of them.
+  Look looks[kRing];
+  Look& LookOf(int64_t n) { return looks[size_t(n) % (any_order ? 32 : kRing)]; }
   bool known = false;              // the guess for the next indirect jump
   uint64_t to = 0;
-  struct { bool valid = false, guessed = false; int64_t jump = 0; uint64_t to = 0; } learn;
+  struct Lesson { bool valid = false, guessed = false; int64_t jump = 0; uint64_t to = 0; };
+  Lesson learn;                    // the jump that is learned at the next edge
 
-  explicit Jpred(size_t returns = 8, int index_bits = kIndexBits) : stack(returns) {
+  explicit Jpred(size_t returns = 8, int index_bits = kIndexBits, bool any_order_ = false)
+      : stack(returns), any_order(any_order_) {
     for (auto& t : table) t.resize(size_t(1) << index_bits);
   }
 
@@ -134,47 +146,68 @@ struct Jpred {
 
   uint64_t Return() const { return stack[now.top]; }
 
-  // One clock edge.
-  void Clock(const JpredIn& in) {
-    if (jumped) Start(now.taken - 1) = in.pc;
+  // The part of a clock edge that does not depend on what comes back from EX.
+  // pc: the next instruction IF hands to ID.
+  void LookUpAndLearn(uint64_t pc) {
+    if (jumped) Start(now.taken - 1) = pc;
     // The tables read when a block starts; the tags are compared in the
     // next cycle, and the guess is there in the one after that.
     if (looking) {
-      looks[size_t(look_for) % kRing] = look;
+      LookOf(look_for) = look;
       to = look.to;
     }
-    known = !in.jump && !in.redirect && !moved && (looking ? look.Known() : known);
+    known = !moved && (looking ? look.Known() : known);
     looking = moved;
     if (moved) {
-      look = Read(in.pc, Path(now.taken));
+      look = Read(pc, Path(now.taken));
       look_for = now.indirect;
     }
-    if (learn.valid) Learn(looks[size_t(learn.jump) % kRing], learn.to, learn.guessed);
-    learn = {in.done && in.was_indirect && in.wrong, in.guessed, ex.indirect, in.target};
+    if (learn.valid) Learn(LookOf(learn.jump), learn.to, learn.guessed);
+    learn.valid = jumped = moved = false;
+  }
 
+  // What IF hands over in this cycle. `jump`: IF goes on somewhere else.
+  void HandOver(bool jump, bool call, bool ret, bool indirect, uint64_t after) {
+    if (ret) popped[any_order ? size_t(now.pops) % kRing : 0] = {Return(), now.top};
+    now.taken += jump;
+    now.indirect += indirect;
+    Move(&now, call, ret);
+    if (call) stack[now.top] = Kept(after);
+    if (jump) known = false;
+    jumped = moved = jump;
+  }
+
+  // Fetch starts again somewhere else, and what IF handed over behind `keep` is
+  // gone. A wrong path may have popped an entry and pushed another one there. So
+  // what a return took comes back: today the last one, in the out-of-order core
+  // the first one of the wrong path.
+  void GoBack(const Count& keep) {
+    if (now.pops != keep.pops) {
+      const Popped& p = popped[any_order ? size_t(keep.pops) % kRing : 0];
+      stack[p.at] = p.to;
+    }
+    now = keep;
+    known = false;
+    moved = true;
+  }
+
+  // The count behind an instruction that really went to `target`, if anywhere.
+  Count Behind(Count c, bool taken, uint64_t target, bool call, bool ret, bool indirect) {
+    if (taken) Start(c.taken++) = target;
+    c.indirect += indirect;
+    Move(&c, call, ret);
+    return c;
+  }
+
+  // One clock edge of today's core.
+  void Clock(const JpredIn& in) {
+    LookUpAndLearn(in.pc);
+    if (in.done && in.was_indirect && in.wrong) learn = {true, in.guessed, ex.indirect, in.target};
     if (in.trap) ex = mem;
     else if (in.mem_go) mem = ex;
-    if (in.done) {
-      if (in.taken) Start(ex.taken++) = in.target;
-      ex.indirect += in.was_indirect;
-      Move(&ex, in.was_call, in.was_ret);
-    }
-    if (in.redirect) {
-      // A wrong path may have popped an entry and pushed another one there.
-      if (now.pops != ex.pops) stack[popped_at] = popped;
-      now = ex;
-    } else {
-      if (in.ret) {
-        popped = Return();
-        popped_at = now.top;
-      }
-      now.taken += in.jump;
-      now.indirect += in.indirect;
-      Move(&now, in.call, in.ret);
-      if (in.call) stack[now.top] = Kept(in.after);
-    }
-    jumped = in.jump && !in.redirect;
-    moved = in.jump || in.redirect;
+    if (in.done) ex = Behind(ex, in.taken, in.target, in.was_call, in.was_ret, in.was_indirect);
+    if (in.redirect) GoBack(ex);
+    else HandOver(in.jump, in.call, in.ret, in.indirect, in.after);
   }
 
   void Move(Count* c, bool call, bool ret) const {

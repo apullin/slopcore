@@ -348,26 +348,68 @@ bext: $(BUILD)/bext_tb
 
 ## ---- Direction predictor unit test (#180) ---------------------------------
 # Against the predictor of the core model, cycle by cycle.
-BPRED_REF := $(ROOT)/tools/core-model/bpred.h
-$(BUILD)/bpred_tb: $(ROOT)/tb/cpp/bpred_tb.cpp $(BPRED_REF) $(RTL)/slop_bpred.sv | $(BUILD) $(OBJ)
-	$(VERILATOR) $(VFLAGS) $(OBJ)/bpred -CFLAGS -I$(abspath $(ROOT)/tools/core-model) \
-	  --top-module slop_bpred -o $(abspath $(BUILD)/bpred_tb) $(RTL)/slop_bpred.sv \
-	  $(abspath $(ROOT)/tb/cpp/bpred_tb.cpp)
+# bpred_16: the same for the out-of-order core (#295).
+BPRED_DEP := $(ROOT)/tb/cpp/bpred_tb.cpp $(ROOT)/tools/core-model/bpred.h $(ROOT)/tb/cpp/ooo_window.h \
+             $(RTL)/slop_bpred.sv
+BPRED_BUILD = $(VERILATOR) $(VFLAGS) $(OBJ)/$(basename $(@F)) \
+  -CFLAGS -I$(abspath $(ROOT)/tools/core-model) -CFLAGS -I$(abspath $(ROOT)/tb/cpp) \
+  --top-module slop_bpred -o $(abspath $@) $(RTL)/slop_bpred.sv $(abspath $<)
+$(BUILD)/bpred_tb: $(BPRED_DEP) | $(BUILD) $(OBJ)
+	$(BPRED_BUILD)
+$(BUILD)/bpred_16_tb: $(BPRED_DEP) | $(BUILD) $(OBJ)
+	$(BPRED_BUILD) "-GANY_ORDER=1'b1" -CFLAGS -DANY_ORDER
 
 bpred: $(BUILD)/bpred_tb
 	cd $(BUILD) && COV_FILE=cov_bpred.dat ./bpred_tb
+.PHONY: bpred_16
+all: bpred_16
+bpred_16: $(BUILD)/bpred_16_tb
+	cd $(BUILD) && COV_FILE=nocov_bpred_16.dat ./bpred_16_tb
 
 ## ---- Jump predictor unit test (#182) --------------------------------------
-JPRED_REF := $(ROOT)/tools/core-model/jpred.h
-$(BUILD)/jpred_tb: $(ROOT)/tb/cpp/jpred_tb.cpp $(JPRED_REF) $(RTL)/slop_jpred.sv | $(BUILD) $(OBJ)
-	$(VERILATOR) $(VFLAGS) $(OBJ)/jpred -CFLAGS -I$(abspath $(ROOT)/tools/core-model) \
-	  --top-module slop_jpred -o $(abspath $(BUILD)/jpred_tb) $(RTL)/slop_jpred.sv \
-	  $(abspath $(ROOT)/tb/cpp/jpred_tb.cpp)
+# Against the predictor of the core model, cycle by cycle. jpred_16: the same
+# for the out-of-order core (#295).
+JPRED_DEP := $(ROOT)/tb/cpp/jpred_tb.cpp $(ROOT)/tools/core-model/jpred.h $(ROOT)/tb/cpp/ooo_window.h \
+             $(RTL)/slop_jpred.sv
+JPRED_BUILD = $(VERILATOR) $(VFLAGS) $(OBJ)/$(basename $(@F)) \
+  -CFLAGS -I$(abspath $(ROOT)/tools/core-model) -CFLAGS -I$(abspath $(ROOT)/tb/cpp) \
+  --top-module slop_jpred -o $(abspath $@) $(RTL)/slop_jpred.sv $(abspath $<)
+$(BUILD)/jpred_tb: $(JPRED_DEP) | $(BUILD) $(OBJ)
+	$(JPRED_BUILD)
+$(BUILD)/jpred_16_tb: $(JPRED_DEP) | $(BUILD) $(OBJ)
+	$(JPRED_BUILD) "-GANY_ORDER=1'b1" -CFLAGS -DANY_ORDER
 
-.PHONY: jpred
-all: jpred
+.PHONY: jpred jpred_16
+all: jpred jpred_16
 jpred: $(BUILD)/jpred_tb
 	cd $(BUILD) && COV_FILE=cov_jpred.dat ./jpred_tb
+jpred_16: $(BUILD)/jpred_16_tb
+	cd $(BUILD) && COV_FILE=nocov_jpred_16.dat ./jpred_16_tb
+
+## ---- Fetch as the out-of-order core uses it (#295) ------------------------
+FETCH_RTL := $(addprefix $(RTL)/,slop_pkg.sv slop_cache_pkg.sv slop_rvc.sv slop_bpred.sv slop_jpred.sv slop_fetch.sv)
+$(BUILD)/fetch_ooo_tb: $(ROOT)/tb/cpp/fetch_ooo_tb.cpp $(ROOT)/tb/cpp/ooo_window.h $(ROOT)/tb/cpp/ooo_tb.h \
+                       $(ROOT)/tools/core-model/bpred.h $(ROOT)/tools/core-model/jpred.h $(FETCH_RTL) | $(BUILD) $(OBJ)
+	$(VERILATOR) $(VFLAGS) $(OBJ)/fetch_ooo "-GANY_ORDER=1'b1" --top-module slop_fetch \
+	  -CFLAGS -I$(abspath $(ROOT)/tools/core-model) -CFLAGS -I$(abspath $(ROOT)/tb/cpp) \
+	  -o $(abspath $@) $(FETCH_RTL) $(abspath $<)
+.PHONY: fetch_ooo
+all: fetch_ooo
+fetch_ooo: $(BUILD)/fetch_ooo_tb
+	cd $(BUILD) && COV_FILE=nocov_fetch_ooo.dat ./fetch_ooo_tb
+
+# LUT levels and sizes of the predictors with 16 branches, alone and inside
+# fetch. Block RAMs count like registers.
+PREDICT_16 := $(addprefix ooo-levels_,bpred_16 jpred_16 fetch_16)
+ooo-levels_bpred_16: PREDICT_TOP := slop_bpred
+ooo-levels_jpred_16: PREDICT_TOP := slop_jpred
+ooo-levels_fetch_16: PREDICT_TOP := slop_fetch
+$(PREDICT_16):
+	@$(MAKE) -s -C $(ROOT) build/tools/ooo_levels
+	@printf '%-9s' $(@:ooo-levels_%=%)
+	@$(ROOT)/build/tools/ooo_levels $(PREDICT_TOP) ANY_ORDER=1 $(FETCH_RTL)
+.PHONY: $(PREDICT_16)
+ooo-levels: $(PREDICT_16)
 
 CRYPTO_RTL := $(RTL)/slop_bext_pkg.sv $(RTL)/slop_aes.sv $(RTL)/slop_clmul.sv \
               $(RTL)/slop_crypto_pipe.sv
