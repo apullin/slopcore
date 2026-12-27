@@ -1,354 +1,638 @@
 // slop_ooo_rename: every source gets the register of the last instruction
-// before it that writes it, also after a wrong guess and after a trap; a new
-// register is used by nobody else; and none is ever lost.
+// before it that writes it, also after a flush; a new register is used by
+// nobody else, so none is ever lost; and nobody gets a place that is not free.
 //
-// Two registers are watched, any ones, chosen freely during the first reset.
-//   reg_n of the program: now_q is the register its last writer got, and
-//     then_q[b] the same for the place right after branch b.
-//   phys_n of the hardware: it holds a finished value (at_done, at_reg), or
-//     it has a place in the ring of the free list, where the instructions on
-//     their way have the first `count` places.
-// list_* are the instructions on their way that write a register, oldest
-// first. They say what finishes next.
+// One name and one register are watched, any ones, chosen freely during the
+// first reset, for x and f alike. The harness has a window of its own: who is
+// in it, oldest first, and which registers they got. It says what commits next.
 //
 // Assumptions, all on inputs and built in by gating them:
-//   - a group comes only when room_o says so, with two branches at most
-//   - a branch is resolved or flushed once, while it is open; in the cycle
-//     of a flush only branches before the flushed one are resolved
-//   - instructions finish in order, with the registers they got, none
-//     behind an open branch, and none in the cycle of a trap
+//   - the lanes of dec_i have no gap, nobody writes x0, and no ALU an f register
+//   - instructions commit in order, with at most one f register per cycle, and
+//     not as long as their access, for which loads wait, is not over
+//   - such accesses come to an end in program order
+//   - only what is in a queue can leave it, and only stores that have
+//     committed free their places
 `default_nettype none
-module fv_ooo_rename #(
-    parameter int LANES    = 2,            // 2 or 4
-    parameter int TAG_W    = 6,
-    parameter int BRANCHES = 4
+
+// The registers of one class.
+module fv_ooo_regs import slop_ooo_pkg::*; #(
+    parameter bit ZERO = 1'b0                  // name 0 is x0
 ) (
-    input wire                          clk_i,
-    input wire                          rst_ni,
-    input wire [LANES-1:0]              valid_i,
-    input wire [LANES-1:0]              branch_i,
-    input wire [LANES-1:0][1:0][4:0]    src_i,
-    input wire [LANES-1:0][4:0]         dst_i,
-    input wire [BRANCHES-1:0]           resolve_i,
-    input wire                          flush_i,
-    input wire [$clog2(BRANCHES)-1:0]   flush_no_i,
-    input wire                          trap_i,
-    input wire [LANES-1:0]              com_i,        // this lane finishes one that writes,
-    input wire [LANES-1:0]              com_none_i,   // or one that does not
-    input wire [4:0]                    reg_n_i,
-    input wire [TAG_W-1:0]              phys_n_i
+    input  wire                             clk_i,
+    input  wire                             rst_ni,
+    input  wire        [4:0]                reg_n_i,
+    input  wire tag_t                       phys_n_i,
+    input  wire        [NUM_LANES-1:0]      in_i,       // goes in and writes
+    input  wire        [NUM_LANES-1:0][4:0] rd_i,
+    input  wire tag_t  [NUM_LANES-1:0]      new_i,
+    input  wire bank_t [NUM_LANES-1:0]      bank_i,
+    input  wire        [NUM_LANES-1:0]      com_i,      // commits and writes
+    input  wire                             flush_i,
+    output logic       [NUM_LANES-1:0][4:0] com_rd_o,
+    output tag_t       [NUM_LANES-1:0]      now_o,      // what reg_n stands for, before each lane
+    output bank_t      [NUM_LANES-1:0]      now_bank_o,
+    output logic                            new_ok_o,
+    output rob_t                            give_o,     // counts the writers
+    output rob_t                            take_o,
+    // The inside of the circuit, and what is true there.
+    input  wire        [5:0]                fill_i,
+    input  wire tag_t  [31:0]               cmap_i,
+    input  wire tag_t  [31:0]               smap_i,
+    input  wire bank_t [31:0]               cbank_i,
+    input  wire bank_t [31:0]               sbank_i,
+    input  wire        [31:0]               spec_i,
+    input  wire tag_t  [WINDOW-1:0]         spare_i,
+    input  wire bank_t [WINDOW-1:0]         bank_q_i,
+    output logic                            list_ok_o,
+    output logic                            once_ok_o,
+    output logic                            map_ok_o,
+    output logic                            fresh_ok_o  // as after the reset
 );
-  localparam int CAP = 16 * LANES;         // registers that can be on their way
-  localparam int PW = $clog2(CAP) + 1;
-  localparam int BW = (LANES > 2) ? 2 : 1;
-  localparam int HALF = BRANCHES / 2;
-  typedef logic [PW-1:0]    ptr_t;         // counts the writers, modulo 2 * CAP
-  typedef logic [TAG_W-1:0] tag_t;
-  function automatic logic [PW-2:0] slot(input ptr_t p);
-    return p[PW-2:0];
-  endfunction
-
-  logic       started = 1'b0;
-  logic [4:0] reg_n;
-  tag_t       phys_n, phys_0;
-  assign phys_0 = started ? phys_n : (int'(phys_n_i) < 32 + CAP) ? phys_n_i : '0;
-  always_ff @(posedge clk_i) begin
-    started <= started || !rst_ni;
-    if (!started) begin
-      reg_n <= reg_n_i;
-      phys_n <= phys_0;
-    end
-  end
-
-  // ---- The list, and the branches that are open ----
-  logic [CAP-1:0][4:0] list_dst;
-  tag_t [CAP-1:0]      list_new;
-  ptr_t                give_q, take_q;     // oldest one, one after the newest
-  tag_t                done_q;             // reg_n as the finished ones left it,
-  tag_t                now_q;              // after the newest one
-  tag_t [BRANCHES-1:0] then_q;             // and right after each branch
-  logic [BRANCHES-1:0] open_q;
-  logic [BRANCHES-1:0][BRANCHES-1:0] older_q;
-  ptr_t [BRANCHES-1:0] pos_q;              // take_q right after the branch
-  ptr_t                count;              // how many are on their way
-  assign count = take_q - give_q;
-
-  // ---- Inputs ----
-  logic                            room;
-  logic [LANES-1:0]                valid, branch, writes, com, com_valid;
-  logic [LANES-1:0][4:0]           com_dst;
-  tag_t [LANES-1:0]                com_new, new_reg;
-  logic [BRANCHES-1:0]             resolve, flush;
-  logic [LANES-1:0][BRANCHES-1:0]  own, mask;
-  ptr_t [LANES:0]                  take, give;  // before each lane, after all
-  assign valid = valid_i & {LANES{room}};
-  assign flush = (flush_i && open_q[flush_no_i]) ? (BRANCHES'(1) << flush_no_i) : '0;
-  assign resolve = resolve_i & open_q & ((flush != '0) ? older_q[flush_no_i] : '1);
-  always_comb
-    for (int l = 0; l < LANES; l++) begin
-      branch[l] = valid[l] && branch_i[l];
-      for (int m = 0; m < l; m++)
-        for (int n = 0; n < m; n++) if (branch[m] && branch[n]) branch[l] = 1'b0;
-    end
+  localparam int LANES = int'(NUM_LANES);
+  localparam int RINGS = ZERO ? LANES : 1;     // RAMs that the ring is made of
+  typedef logic [ROB_W-1:0] spot_t;            // unsigned: a cast to a width alone keeps the sign
+  logic [WINDOW-1:0][4:0] list_rd;             // those in the window, by number
+  tag_t  [WINDOW-1:0]     list_tag;
+  bank_t [WINDOW-1:0]     list_bank;
+  rob_t                   give_q, take_q, count;
+  tag_t                   done_q, now_q;       // reg_n: after the last commit, after the newest one
+  bank_t                  done_bank_q, now_bank_q;
+  rob_t  [LANES:0]        give, take;
+  tag_t  [LANES:0]        now;
+  bank_t [LANES:0]        now_bank;
+  // phys_n belongs to name at_reg after the last commit, or has a place in the ring.
+  logic                   at_done_q, at_done;
+  logic [4:0]             at_reg_q, at_reg;
+  logic [ROB_W-1:0]       at_slot_q, at_slot;
+  assign count = give_q - take_q;
+  assign give_o = give_q;
+  assign take_o = take_q;
   always_comb begin
-    take[0] = take_q;
-    give[0] = give_q;
+    logic used;
+    used = at_done_q || (rob_t'({1'b0, at_slot_q - take_q[ROB_W-1:0]}) < count);
+    new_ok_o = 1'b1;
+    give = {(LANES+1){give_q}};
+    now = {(LANES+1){now_q}};
+    now_bank = {(LANES+1){now_bank_q}};
     for (int l = 0; l < LANES; l++) begin
-      writes[l] = valid[l] && (dst_i[l] != 5'd0);
-      take[l+1] = take[l] + ptr_t'(writes[l]);
-      mask[l] = open_q & ~resolve;
-      for (int m = 0; m < l; m++) mask[l] |= own[m];
-      com[l] = com_i[l] && !trap_i && (give[l] != take_q);
-      for (int b = 0; b < BRANCHES; b++) if (open_q[b] && (give[l] == pos_q[b])) com[l] = 1'b0;
-      give[l+1] = give[l] + ptr_t'(com[l]);
-      com_valid[l] = com[l] || (com_none_i[l] && !trap_i);
-      com_dst[l] = com[l] ? list_dst[slot(give[l])] : 5'd0;
-      com_new[l] = com[l] ? list_new[slot(give[l])] : phys_n_i;
-    end
-  end
-  assign own = dut.own;                    // checked at the outputs, one cycle later
-  assign new_reg = dut.to;
-
-  logic [LANES-1:0]               out_valid;
-  tag_t [LANES-1:0][1:0]          out_src;
-  tag_t [LANES-1:0]               out_dst;
-  logic [LANES-1:0][BRANCHES-1:0] out_mask, out_branch;
-  slop_ooo_rename #(.LANES(LANES), .TAG_W(TAG_W), .BRANCHES(BRANCHES)) dut (
-      .clk_i, .rst_ni, .in_valid_i(valid), .in_branch_i(branch), .in_src_i(src_i),
-      .in_dst_i(dst_i), .room_o(room), .out_valid_o(out_valid), .out_src_o(out_src),
-      .out_dst_o(out_dst), .out_mask_o(out_mask), .out_branch_o(out_branch),
-      .resolve_i(resolve), .flush_i(flush), .trap_i, .com_valid_i(com_valid),
-      .com_dst_i(com_dst), .com_new_i(com_new));
-
-  logic go;
-  assign go = (flush == '0) && !trap_i;
-  tag_t [LANES:0] now;                     // before each lane, after all
-  always_comb begin
-    now[0] = now_q;
-    for (int l = 0; l < LANES; l++)
-      now[l+1] = (writes[l] && (dst_i[l] == reg_n)) ? new_reg[l] : now[l];
-  end
-  always_ff @(posedge clk_i) begin
-    if (!rst_ni) begin
-      give_q <= '0;
-      take_q <= '0;
-      open_q <= '0;
-      done_q <= tag_t'(started ? reg_n : reg_n_i);
-      now_q <= tag_t'(started ? reg_n : reg_n_i);
-    end else begin
-      give_q <= give[LANES];
-      now_q <= trap_i ? done_q : (flush != '0) ? then_q[flush_no_i] : now[LANES];
-      for (int l = 0; l < LANES; l++) if (com[l] && (com_dst[l] == reg_n)) done_q <= com_new[l];
-      take_q <= trap_i ? give_q : (flush != '0) ? pos_q[flush_no_i] : take[LANES];
-      open_q <= trap_i ? '0 : (((flush != '0) ? older_q[flush_no_i] : open_q) & ~resolve);
-      for (int b = 0; b < BRANCHES; b++) older_q[b] <= older_q[b] & ~resolve;
-      if (go)
-        for (int l = 0; l < LANES; l++) begin
-          if (writes[l]) begin
-            list_dst[slot(take[l])] <= dst_i[l];
-            list_new[slot(take[l])] <= new_reg[l];
-          end
-          for (int b = 0; b < BRANCHES; b++)
-            if (branch[l] && own[l][b]) begin
-              open_q[b] <= 1'b1;
-              older_q[b] <= mask[l];
-              pos_q[b] <= take[l+1];
-              then_q[b] <= now[l+1];
-            end
+      give[l+1] = give[l] + rob_t'(in_i[l]);
+      now[l+1] = now[l];
+      now_bank[l+1] = now_bank[l];
+      now_o[l] = now[l];
+      now_bank_o[l] = now_bank[l];
+      if (in_i[l]) begin
+        if (rd_i[l] == reg_n_i) begin
+          now[l+1] = new_i[l];
+          now_bank[l+1] = bank_i[l];
         end
+        if (used && (new_i[l] == phys_n_i)) new_ok_o = 1'b0;
+        if (new_i[l] == phys_n_i) used = 1'b1;
+      end
     end
   end
-
-  // ---- phys_n: in the finished state, on its way, or free ----
-  logic          at_done_q, at_done, on_way;
-  logic [4:0]    at_reg_q, at_reg;
-  logic [PW-2:0] at_slot_q, at_slot;       // its place in the ring of the free list
   always_comb begin
-    on_way = !at_done_q && (ptr_t'({1'b0, at_slot_q - slot(give_q)}) < count);
+    take = {(LANES+1){take_q}};
     at_done = at_done_q;
     at_reg = at_reg_q;
     at_slot = at_slot_q;
-    for (int l = 0; l < LANES; l++)
-      if (com[l]) begin
-        if (com_new[l] == phys_n) begin
+    for (int l = 0; l < LANES; l++) begin
+      com_rd_o[l] = list_rd[take[l][ROB_W-1:0]];
+      take[l+1] = take[l] + rob_t'(com_i[l]);
+      if (com_i[l]) begin
+        if (list_tag[take[l][ROB_W-1:0]] == phys_n_i) begin
           at_done = 1'b1;
-          at_reg = com_dst[l];
-        end else if (at_done && (at_reg == com_dst[l])) begin
+          at_reg = com_rd_o[l];
+        end else if (at_done && (at_reg == com_rd_o[l])) begin
           at_done = 1'b0;
-          at_slot = slot(give[l]);
+          at_slot = take[l][ROB_W-1:0];
         end
+      end
+    end
+  end
+  tag_t  done;
+  bank_t done_bank;
+  always_comb begin
+    done = done_q;
+    done_bank = done_bank_q;
+    for (int l = 0; l < LANES; l++)
+      if (com_i[l] && (com_rd_o[l] == reg_n_i)) begin
+        done = list_tag[take[l][ROB_W-1:0]];
+        done_bank = list_bank[take[l][ROB_W-1:0]];
       end
   end
   always_ff @(posedge clk_i)
     if (!rst_ni) begin
-      at_done_q <= int'(phys_0) < 32;
-      at_reg_q <= 5'(phys_0);
-      at_slot_q <= (PW-1)'(int'(phys_0) - 32);
+      give_q <= '0;
+      take_q <= '0;
+      done_q <= tag_t'(reg_n_i);
+      now_q <= tag_t'(reg_n_i);
+      done_bank_q <= ZERO ? '0 : BANK_W'(BANK_L);
+      now_bank_q <= ZERO ? '0 : BANK_W'(BANK_L);
+      at_done_q <= phys_n_i < 6'd32;
+      at_reg_q <= phys_n_i[4:0];
+      at_slot_q <= phys_n_i[4:0];
     end else begin
+      take_q <= take[LANES];
+      give_q <= flush_i ? take[LANES] : give[LANES];
+      done_q <= done;
+      done_bank_q <= done_bank;
+      now_q <= flush_i ? done : now[LANES];
+      now_bank_q <= flush_i ? done_bank : now_bank[LANES];
       at_done_q <= at_done;
       at_reg_q <= at_reg;
       at_slot_q <= at_slot;
+      for (int l = 0; l < LANES; l++)
+        if (in_i[l]) begin
+          list_rd[give[l][ROB_W-1:0]] <= rd_i[l];
+          list_tag[give[l][ROB_W-1:0]] <= new_i[l];
+          list_bank[give[l][ROB_W-1:0]] <= bank_i[l];
+        end
+    end
+  // The tables are filled row by row after the reset.
+  always_comb begin
+    list_ok_o = 1'b1;
+    once_ok_o = 1'b1;
+    for (int i = 0; i < int'(WINDOW); i++) begin
+      if (rob_t'({1'b0, spot_t'(i) - take_q[ROB_W-1:0]}) < count)
+        list_ok_o &= (list_tag[i] == spare_i[i]) &&
+                     (ZERO ? (list_bank[i] == bank_q_i[i]) && (list_rd[i] != '0) : list_bank[i] == BANK_W'(BANK_L)) && ((list_rd[i] != reg_n_i) || spec_i[reg_n_i]);
+      if (i / RINGS < int'(fill_i))
+        once_ok_o &= (spare_i[i] == phys_n_i) == (!at_done_q && (at_slot_q == spot_t'(i)));
+    end
+    for (int n = 0; n < 32; n++)
+      if (n < int'(fill_i)) once_ok_o &= (cmap_i[n] == phys_n_i) == (at_done_q && (at_reg_q == 5'(n)));
+    map_ok_o = !(ZERO && (reg_n_i == '0)) || !spec_i[0];
+    if (spec_i[reg_n_i])
+      map_ok_o &= (smap_i[reg_n_i] == now_q) && (!ZERO || (sbank_i[reg_n_i] == now_bank_q));
+    else map_ok_o &= (now_q == done_q) && (now_bank_q == done_bank_q);
+    if (6'(reg_n_i) < fill_i)
+      map_ok_o &= (cmap_i[reg_n_i] == done_q) && (!ZERO || (cbank_i[reg_n_i] == done_bank_q));
+    if (!ZERO) map_ok_o &= (now_bank_q == BANK_W'(BANK_L)) && (done_bank_q == BANK_W'(BANK_L));
+    fresh_ok_o = (give_q == '0) && (take_q == '0) && !spec_i[reg_n_i] && (done_q == tag_t'(reg_n_i)) &&
+                 (done_bank_q == (ZERO ? '0 : BANK_W'(BANK_L))) && (at_done_q == (phys_n_i < 6'd32)) &&
+                 (at_reg_q == phys_n_i[4:0]) && (at_slot_q == phys_n_i[4:0]);
+  end
+endmodule
+
+module fv_ooo_rename import slop_ooo_pkg::*; (
+    input wire                           clk_i,
+    input wire                           rst_ni,
+    input wire dec_t   [NUM_LANES-1:0]   dec_i,
+    input wire                           irq_i,
+    input wire         [NUM_LANES-1:0]   com_i,        // this lane commits
+    input wire                           flush_i,
+    input wire                           to_head_i,
+    input wire resolve_t                 resolve_i,
+    input wire         [NUM_LANES+2:0]   leaves_i,     // one leaves this queue
+    input wire                           written_i,    // a store is in the cache
+    input wire                           over_i,
+    input wire         [4:0]             reg_n_i,
+    input wire tag_t                     phys_n_i
+);
+  localparam int LANES = int'(NUM_LANES);
+  localparam int QUEUES = LANES + 3;             // the ALUs, then memory, slow units, head
+  typedef logic [ROB_W-1:0] spot_t;              // unsigned: a cast to a width alone keeps the sign of i
+  typedef logic [4:0] count_t;
+  function automatic count_t size_of(input int q);
+    return count_t'((q < LANES) ? ALUQ : (q == LANES) ? MEMQ : (q == LANES + 1) ? SLOWQ : HEADQ);
+  endfunction
+
+  logic       started = 1'b0;
+  logic [4:0] reg_n, reg_q;
+  tag_t       phys_n, phys_q;
+  assign reg_n = started ? reg_q : reg_n_i;
+  assign phys_n = started ? phys_q : phys_n_i;
+  always_ff @(posedge clk_i) begin
+    started <= started || !rst_ni;
+    reg_q <= reg_n;
+    phys_q <= phys_n;
+  end
+
+  // ---- The window ----
+  typedef struct packed {
+    logic   writes, fpd, is_store;
+    rob_t   rob;                                 // its place, with the lap
+    rob_t   x, f;                                // writers before it
+    store_t store;                               // stores before it
+  } who_t;
+  who_t [WINDOW-1:0]        who;
+  logic [WINDOW-1:0]        in_window_q;         // who counts
+  logic [WINDOW-1:0]        waits_q;             // an access that is not over: loads wait
+  rob_t                     give_q, take_q, count;
+  store_t                   s_give_q, s_take_q, s_left_q;  // stores: given out, committed, written
+  count_t [QUEUES-1:0]      in_q;                // how many are in each queue
+  logic [QUEUES-1:0]        left_q;              // one left it in the last cycle
+  logic                     wrong_q, stop_q, first_q;
+  assign count = give_q - take_q;
+
+  // ---- Inputs ----
+  dec_t    [LANES-1:0]      dec, d;              // from decode; what goes in
+  logic    [LANES-1:0]      com, com_x, com_f, go, take;
+  commit_t [LANES-1:0]      commit;
+  rob_t    [LANES:0]        com_at;
+  store_t                   s_take;
+  logic    [LANES-1:0][4:0] rd_x, rd_f;
+  logic    [QUEUES-1:0]     leaves;
+  logic                     marker, over, empty;
+  logic    [ROB_W-1:0]      over_at;
+  flush_t                   flush;
+  places_t                  places;
+  mem_left_t                left;
+  head_runs_t               runs;
+  uop_t    [LANES-1:0]      uop;
+  assign marker = irq_i && !first_q && dec[0].valid;
+  always_comb begin
+    for (int l = 0; l < LANES; l++) begin
+      dec[l] = dec_i[l];
+      if (l > 0) dec[l].valid = dec_i[l].valid && dec[l-1].valid;
+      if (dec_i[l].fpd ? (dec_i[l].unit == U_ALU) || (dec_i[l].unit == U_BRANCH) : dec_i[l].rd == '0)
+        dec[l].writes = 1'b0;
+    end
+    // What the design says of the marker, and of the instruction after to_head.
+    d = dec;
+    if (marker) begin
+      d[0].unit = U_STOP;
+      d[0].op = OP_W'(STOP_IRQ);
+      d[0].bars = 1'b0;
+      d[0].uses1 = 1'b0;
+      d[0].uses2 = 1'b0;
+      d[0].uses3 = 1'b0;
+      d[0].writes = 1'b0;
+    end else if (first_q && ((dec[0].unit == U_LOAD) || (dec[0].unit == U_STORE))) begin
+      d[0].unit = U_HEAD;
+      d[0].bars = 1'b1;
+    end
+  end
+  always_comb begin
+    logic f_seen;
+    f_seen = 1'b0;
+    com_at = {(LANES+1){take_q}};
+    s_take = s_take_q;
+    for (int l = 0; l < LANES; l++) begin
+      who_t w;
+      w = who[com_at[l][ROB_W-1:0]];
+      com[l] = com_i[l] && (com_at[l] != give_q) && !waits_q[com_at[l][ROB_W-1:0]] &&
+               !(f_seen && w.writes && w.fpd);
+      if (l > 0) com[l] &= com[l-1];
+      com_x[l] = com[l] && w.writes && !w.fpd;
+      com_f[l] = com[l] && w.writes && w.fpd;
+      f_seen |= com_f[l];
+      com_at[l+1] = com_at[l] + rob_t'(com[l]);
+      s_take += store_t'(com[l] && w.is_store);
+      commit[l] = '{valid: com[l], writes: w.writes, fpd: w.fpd,
+                    rd: w.fpd ? rd_f[l] : rd_x[l],
+                    is_store: w.is_store, is_branch: 1'b0, is_load: 1'b0};
+    end
+  end
+  always_comb begin
+    logic found;
+    logic [ROB_W-1:0] at;
+    found = 1'b0;
+    over_at = '0;
+    for (int i = 0; i < int'(WINDOW); i++) begin
+      at = take_q[ROB_W-1:0] + spot_t'(i);
+      if (!found && waits_q[at]) begin
+        found = 1'b1;
+        over_at = at;
+      end
+    end
+    over = over_i && found;
+  end
+  always_comb begin
+    for (int q = 0; q < QUEUES; q++) leaves[q] = leaves_i[q] && ((in_q[q] != '0) || flush_i);
+    places = '0;
+    for (int a = 0; a < LANES; a++) places.gone[a][0] = leaves[a];
+    left = '0;
+    left.store = s_left_q;
+    flush = '0;
+    flush.valid = flush_i;
+    flush.to_head = to_head_i;
+    runs.valid = over;
+    runs.rob = take_q + rob_t'(spot_t'(over_at - take_q[ROB_W-1:0]));
+  end
+  slop_ooo_rename dut (
+      .clk_i, .rst_ni, .dec_i(dec), .take_o(take), .uop_o(uop), .empty_o(empty), .irq_i,
+      .commit_i(commit), .flush_i(flush), .resolve_i, .places_i(places), .left_i(left),
+      .mem_gone_i(leaves[LANES]), .slow_gone_i(leaves[LANES+1]), .head_gone_i(leaves[LANES+2]),
+      .over_i(runs));
+
+  // ---- What goes in. The outputs have to say the same one cycle later ----
+  logic   [LANES-1:0]             in_x, in_f;
+  logic   [LANES-1:0][4:0]        rd;
+  tag_t   [LANES-1:0]             new_f, now_x, now_f;
+  bank_t  [LANES-1:0]             bank, now_bank_x, now_bank_f;
+  logic   [LANES-1:0][QUEUES-1:0] to;
+  rob_t   [LANES:0]               at;
+  store_t [LANES:0]               s_at;
+  rob_t                           x_give, x_take, f_give, f_take;
+  assign go = dut.go;
+  always_comb begin
+    at = {(LANES+1){give_q}};
+    s_at = {(LANES+1){s_give_q}};
+    for (int l = 0; l < LANES; l++) begin
+      in_x[l] = go[l] && d[l].writes && !d[l].fpd;
+      in_f[l] = go[l] && d[l].writes && d[l].fpd;
+      rd[l] = d[l].rd;
+      new_f[l] = dut.new_f;
+      to[l] = '0;
+      bank[l] = BANK_W'(BANK_L);
+      case (d[l].unit)
+        U_ALU, U_BRANCH: begin
+          for (int a = 0; a < LANES; a++) to[l][a] = go[l] && (dut.alu[l] == bank_t'(a));
+          bank[l] = dut.alu[l];
+        end
+        U_LOAD, U_STORE: to[l][LANES] = go[l];
+        U_SLOW: to[l][LANES+1] = go[l];
+        U_HEAD, U_STOP: to[l][LANES+2] = go[l];
+        default: ;
+      endcase
+      at[l+1] = at[l] + rob_t'(go[l]);
+      s_at[l+1] = s_at[l] + store_t'(go[l] && (d[l].unit == U_STORE));
+    end
+  end
+  always_ff @(posedge clk_i)
+    if (!rst_ni) begin
+      give_q <= '0;
+      take_q <= '0;
+      s_give_q <= '0;
+      s_take_q <= '0;
+      s_left_q <= '0;
+      in_q <= '0;
+      left_q <= '0;
+      waits_q <= '0;
+      in_window_q <= '0;
+      {wrong_q, stop_q, first_q} <= '0;
+    end else begin
+      take_q <= com_at[LANES];
+      give_q <= flush_i ? com_at[LANES] : at[LANES];
+      s_take_q <= s_take;
+      s_give_q <= flush_i ? s_take : s_at[LANES];
+      if (written_i && (s_left_q != s_take_q)) s_left_q <= s_left_q + store_t'(1);
+      left_q <= flush_i ? '0 : leaves;
+      wrong_q <= !flush_i && (wrong_q || (resolve_i.valid && resolve_i.redirect));
+      if (count == '0) stop_q <= 1'b0;
+      if (over) waits_q[over_at] <= 1'b0;
+      for (int l = 0; l < LANES; l++) if (com[l]) in_window_q[com_at[l][ROB_W-1:0]] <= 1'b0;
+      for (int l = 0; l < LANES; l++)
+        if (go[l]) begin
+          who[at[l][ROB_W-1:0]] <= '{writes: d[l].writes, fpd: d[l].fpd, is_store: d[l].unit == U_STORE,
+                                     rob: at[l],
+                                     x: x_give + rob_t'((l > 0) && in_x[0]),
+                                     f: f_give + rob_t'((l > 0) && in_f[0]), store: s_at[l]};
+          waits_q[at[l][ROB_W-1:0]] <= d[l].bars;
+          in_window_q[at[l][ROB_W-1:0]] <= 1'b1;
+          if (d[l].unit == U_STOP) stop_q <= 1'b1;
+          first_q <= 1'b0;
+        end
+      for (int q = 0; q < QUEUES; q++) begin
+        count_t n;
+        n = in_q[q] - count_t'(leaves[q]);
+        for (int l = 0; l < LANES; l++) n += count_t'(to[l][q]);
+        in_q[q] <= flush_i ? '0 : n;
+      end
+      if (flush_i) begin
+        waits_q <= '0;
+        in_window_q <= '0;
+        stop_q <= 1'b0;
+        first_q <= to_head_i;
+      end
     end
 
-  // ---- What the outputs must say, one cycle later ----
-  logic [LANES-1:0]               w_valid_q, w_branch_q, w_writes_q;
-  logic [LANES-1:0][1:0]          w_reads_q;    // reg_n
-  tag_t [LANES-1:0][1:0]          w_src_q;
-  tag_t [LANES-1:0]               w_dst_q;
-  logic [LANES-1:0][BRANCHES-1:0] w_mask_q, w_own_q;
-  logic                           w_used_q;     // phys_n was in use
-  logic [BRANCHES-1:0]            w_open_q;
-  logic                           w_go_q;       // no flush, no trap, the free list was filled
-  ptr_t                           w_com_q;      // finished in the last cycle
-  always_ff @(posedge clk_i) begin
-    w_valid_q <= rst_ni ? (valid & {LANES{go}}) : '0;
-    w_go_q <= go && rst_ni && dut.fill_q[4];
-    w_branch_q <= branch;
-    w_writes_q <= writes;
-    w_mask_q <= mask;
-    w_own_q <= own;
-    w_dst_q <= new_reg;
-    w_used_q <= at_done_q || on_way;
-    w_open_q <= open_q;
-    w_com_q <= give[LANES] - give_q;
-    for (int l = 0; l < LANES; l++)
-      for (int s = 0; s < 2; s++) begin
-        w_reads_q[l][s] <= src_i[l][s] == reg_n;
-        w_src_q[l][s] <= now[l];
-      end
+  // ---- The registers ----
+  tag_t  [31:0]       cmap_x, smap_x, cmap_f, smap_f;
+  bank_t [31:0]       cbank_x, sbank_x, cbank_f, sbank_f;
+  tag_t  [WINDOW-1:0] spare_x, spare_f;
+  bank_t [WINDOW-1:0] bank_x, bank_f;
+  logic               new_x_ok, new_f_ok;
+  logic  [1:0]        list_ok, once_ok, map_ok, fresh_ok;
+  localparam int NAME_W = $bits(bank_t) + $bits(tag_t);
+  for (genvar n = 0; n < 32; n++) begin : g_name
+    logic [NAME_W:0] ca, cb, sa, sb;
+    assign ca = dut.u_x.u_cmap.g_two.a_q[n];
+    assign cb = dut.u_x.u_cmap.g_two.b_q[n];
+    assign sa = dut.u_x.u_smap.g_two.a_q[n];
+    assign sb = dut.u_x.u_smap.g_two.b_q[n];
+    assign {cbank_x[n], cmap_x[n]} = NAME_W'((ca[NAME_W] ^ cb[NAME_W]) ? cb : ca);
+    assign {sbank_x[n], smap_x[n]} = NAME_W'((sa[NAME_W] ^ sb[NAME_W]) ? sb : sa);
+    assign {cbank_f[n], cmap_f[n]} = dut.u_f.u_cmap.g_one.a_q[n];
+    assign {sbank_f[n], smap_f[n]} = dut.u_f.u_smap.g_one.a_q[n];
   end
-  logic src_ok, new_ok, used, same_ok, branch_ok, short_of, bits_left;
-  logic [BRANCHES-1:0] taken_bits;
+  for (genvar i = 0; i < int'(WINDOW); i++) begin : g_place
+    assign spare_x[i] = dut.u_x.g_ring[i%LANES].spare_q[i/LANES];
+    assign bank_x[i] = dut.u_x.g_ring[i%LANES].bank_q[i/LANES];
+    assign spare_f[i] = dut.u_f.g_ring[0].spare_q[i];
+    assign bank_f[i] = dut.u_f.g_ring[0].bank_q[i];
+  end
+  fv_ooo_regs #(.ZERO(1'b1)) u_regs_x (
+      .clk_i, .rst_ni, .reg_n_i(reg_n), .phys_n_i(phys_n), .in_i(in_x), .rd_i(rd), .new_i(dut.new_x),
+      .bank_i(bank), .com_i(com_x), .flush_i, .com_rd_o(rd_x), .now_o(now_x), .now_bank_o(now_bank_x),
+      .new_ok_o(new_x_ok), .give_o(x_give), .take_o(x_take), .fill_i(dut.fill_q), .cmap_i(cmap_x),
+      .smap_i(smap_x), .cbank_i(cbank_x), .sbank_i(sbank_x), .spec_i(dut.u_x.spec_q), .spare_i(spare_x),
+      .bank_q_i(bank_x), .list_ok_o(list_ok[0]), .once_ok_o(once_ok[0]), .map_ok_o(map_ok[0]),
+      .fresh_ok_o(fresh_ok[0]));
+  fv_ooo_regs #(.ZERO(1'b0)) u_regs_f (
+      .clk_i, .rst_ni, .reg_n_i(reg_n), .phys_n_i(phys_n), .in_i(in_f), .rd_i(rd), .new_i(new_f),
+      .bank_i(bank), .com_i(com_f), .flush_i, .com_rd_o(rd_f), .now_o(now_f), .now_bank_o(now_bank_f),
+      .new_ok_o(new_f_ok), .give_o(f_give), .take_o(f_take), .fill_i(dut.fill_q), .cmap_i(cmap_f),
+      .smap_i(smap_f), .cbank_i(cbank_f), .sbank_i(sbank_f), .spec_i(dut.u_f.spec_q), .spare_i(spare_f),
+      .bank_q_i(bank_f), .list_ok_o(list_ok[1]), .once_ok_o(once_ok[1]), .map_ok_o(map_ok[1]),
+      .fresh_ok_o(fresh_ok[1]));
+
+  // ---- Promises ----
+  // In the cycle in which something goes in.
+  logic room_ok, wait_ok, group_ok, first_goes;
   always_comb begin
-    src_ok = 1'b1;
-    new_ok = 1'b1;
-    used = w_used_q;
-    same_ok = 1'b1;
-    branch_ok = 1'b1;
-    taken_bits = w_open_q;
+    logic   any_waits;
+    logic   room;                                // for lane 0 in its queue
+    count_t n;
+    store_t s_used;
+    any_waits = waits_q != '0;
+    room_ok = 1'b1;
+    wait_ok = 1'b1;
+    group_ok = 1'b1;
+    s_used = s_give_q - s_left_q;
     for (int l = 0; l < LANES; l++)
-      if (out_valid[l]) begin
-        for (int s = 0; s < 2; s++) src_ok &= !w_reads_q[l][s] || (out_src[l][s] == w_src_q[l][s]);
-        if (w_writes_q[l]) begin
-          new_ok &= (out_dst[l] != '0) && !(used && (out_dst[l] == phys_n));
-          used |= out_dst[l] == phys_n;
-        end
-        same_ok &= out_dst[l] == (w_writes_q[l] ? w_dst_q[l] : '0);
-        branch_ok &= (out_mask[l] == w_mask_q[l]) && (out_branch[l] == w_own_q[l]) &&
-                     (w_branch_q[l] ? $onehot(out_branch[l]) : (out_branch[l] == '0)) &&
-                     ((out_branch[l] & taken_bits) == '0);
-        taken_bits |= out_branch[l];
+      if (go[l]) begin
+        // A place is free in the cycle after its commit, not in it.
+        if (rob_t'(at[l] - take_q) >= rob_t'(WINDOW)) room_ok = 1'b0;
+        if ((d[l].unit == U_STORE) && (store_t'(s_at[l] - s_left_q) >= store_t'(NUM_STORES))) room_ok = 1'b0;
+        if (flush_i || wrong_q || (stop_q && (count != '0)) || !dec[l].valid) wait_ok = 1'b0;
+        if ((d[l].unit == U_LOAD) && any_waits) wait_ok = 1'b0;
+        any_waits |= d[l].bars;
+        for (int m = 0; m < l; m++)
+          if (!go[m] || (d[m].unit == U_STOP) || ((to[m] & to[l] & {{(QUEUES-LANES){1'b0}}, {LANES{1'b1}}}) != '0) ||
+              (in_f[m] && in_f[l]) || marker) group_ok = 1'b0;
+        if ((d[l].unit == U_BRANCH) && !to[l][0]) group_ok = 1'b0;
+        if (((d[l].unit == U_ALU) || (d[l].unit == U_BRANCH)) && (int'(dut.alu[l]) >= LANES)) group_ok = 1'b0;
       end
-    // A reason to have no room: too few registers, or bits for branches.
-    short_of = (count + w_com_q) > ptr_t'(CAP - LANES);
-    bits_left = 1'b1;                      // in each half, for two branches
-    for (int h = 0; h < 2; h++) begin
-      logic full, was_full;
-      full = 1'b1;
-      was_full = 1'b1;
-      for (int i = h; i < BRANCHES; i += 2) begin
-        full &= open_q[i];
-        was_full &= open_q[i] || w_open_q[i];
+    for (int q = 0; q < QUEUES; q++) begin
+      n = in_q[q] + count_t'(left_q[q]);
+      for (int l = 0; l < LANES; l++) n += count_t'(to[l][q]);
+      if (n > size_of(q)) room_ok = 1'b0;
+    end
+    // Nothing gets stuck: lane 0 goes as soon as it has all it needs.
+    room = 1'b1;
+    for (int q = 0; q < QUEUES; q++) begin
+      logic full;
+      full = in_q[q] + count_t'(left_q[q]) >= size_of(q);
+      case (d[0].unit)
+        U_ALU: if (q == 0) room = !full; else if (q < LANES) room |= !full;
+        U_BRANCH: if ((q == 0) && full) room = 1'b0;
+        U_LOAD, U_STORE: if ((q == LANES) && full) room = 1'b0;
+        U_SLOW: if ((q == LANES + 1) && full) room = 1'b0;
+        U_HEAD, U_STOP: if ((q == LANES + 2) && full) room = 1'b0;
+        default: ;
+      endcase
+    end
+    first_goes = dec[0].valid && dut.fill_q[5] && room && !flush_i && !wrong_q &&
+                 !(stop_q && (count != '0)) && (count != rob_t'(WINDOW)) &&
+                 !((d[0].unit == U_STORE) && (s_used == store_t'(NUM_STORES))) &&
+                 !((d[0].unit == U_LOAD) && (waits_q != '0));
+  end
+  // At the outputs.
+  uop_t  [LANES-1:0]      want_q;                // dst and src: only what is watched, below
+  logic  [LANES-1:0]      go_q;
+  logic                   empty_q;
+  tag_t  [LANES-1:0]      now_x_q, now_f_q, tag_q;
+  bank_t [LANES-1:0]      now_bank_x_q, now_bank_f_q;
+  logic                   out_ok, src_ok;
+  always_ff @(posedge clk_i) begin
+    go_q <= rst_ni ? go : '0;
+    empty_q <= rst_ni && (count == '0) && !dec[0].valid;
+    now_x_q <= now_x;
+    now_f_q <= now_f;
+    now_bank_x_q <= now_bank_x;
+    now_bank_f_q <= now_bank_f;
+    for (int l = 0; l < LANES; l++) begin
+      want_q[l].d <= d[l];
+      want_q[l].lane <= dut.alu[l];
+      want_q[l].rob <= at[l];
+      want_q[l].store <= s_at[l];
+      want_q[l].dst <= '{fp: d[l].fpd, bank: bank[l], tag: '0};
+      tag_q[l] <= d[l].fpd ? dut.new_f : dut.new_x[l];
+      want_q[l].src <= '0;
+    end
+  end
+  always_comb begin
+    out_ok = 1'b1;
+    src_ok = 1'b1;
+    for (int l = 0; l < LANES; l++) begin
+      dec_t w;
+      w = want_q[l].d;
+      out_ok &= uop[l].d.valid == go_q[l];
+      if (go_q[l]) begin
+        out_ok &= (uop[l].d == w) && (uop[l].rob == want_q[l].rob) && (uop[l].store == want_q[l].store);
+        if ((w.unit == U_ALU) || (w.unit == U_BRANCH)) out_ok &= uop[l].lane == want_q[l].lane;
+        if (w.writes) out_ok &= uop[l].dst == {w.fpd, want_q[l].dst.bank, tag_q[l]};
       end
-      bits_left &= !full;
-      short_of |= was_full;
+      for (int s = 0; s < 3; s++) begin
+        logic [4:0] name;
+        logic       fp, used, pair;
+        name = (s == 0) ? w.rs1 : (s == 1) ? w.rs2 : w.rs3;
+        fp = (s == 0) ? w.fp1 : (s == 1) ? w.fp2 : 1'b1;
+        used = (s == 0) ? w.uses1 : (s == 1) ? w.uses2 : w.uses3;
+        pair = 1'b0;
+        for (int m = 0; m < l; m++)
+          pair |= want_q[m].d.writes && (want_q[m].d.fpd == fp) && (want_q[m].d.rd == name);
+        src_ok &= !go_q[l] || ((uop[l].src[s].used == used) && (uop[l].src[s].pair == pair));
+        if (go_q[l] && (name == reg_n))
+          src_ok &= uop[l].src[s].from == {fp, fp ? {now_bank_f_q[l], now_f_q[l]}
+                                                 : {now_bank_x_q[l], now_x_q[l]}};
+      end
     end
   end
   always_comb if (started && rst_ni) begin
-    a_valid:  assert (out_valid == w_valid_q);
+    a_out:    assert (out_ok);
     a_source: assert (src_ok);
-    a_new:    assert (new_ok);
-    a_same:   assert (same_ok);
-    a_branch: assert (branch_ok);
-    if (room) a_room: assert ((count <= ptr_t'(CAP - LANES)) && bits_left);
-    // None is lost: with enough of them back there is room again.
-    if (!room) a_none_lost: assert (!w_go_q || short_of);
-    c_full:  cover (!room && w_go_q && (&open_q));
-    c_flush: cover ((flush != '0) && $onehot(open_q & ~older_q[flush_no_i] & ~flush) &&
-                    (now_q != then_q[flush_no_i]));
-    c_trap:  cover (trap_i && (open_q != '0) && (now_q != done_q) && (give_q != '0));
-    c_again: cover (at_done_q && (int'(phys_n) >= 32));
+    a_new:    assert (new_x_ok && new_f_ok);
+    if (reg_n == '0) a_zero: assert (now_x[0] == '0);
+    a_take:   assert (take == (marker ? '0 : go));
+    a_room:   assert (room_ok);
+    a_wait:   assert (wait_ok);
+    a_group:  assert (group_ok);
+    a_goes:   assert (go[0] == first_goes);
+    a_empty:  assert (empty == empty_q);
+    c_nested: cover (flush_i && wrong_q && com_x[0] && (rd_x[0] == reg_n) && (count > 6'd4) &&
+                     (now_x[0] != u_regs_x.done_q));
+    c_again:  cover (u_regs_x.at_done_q && u_regs_f.at_done_q && (phys_n >= 6'd32));
+    c_marker: cover (marker && go[0] && (count != '0));
+    c_redo:   cover (first_q && go[0] && (dec[0].unit == U_LOAD) && dec[1].valid && (dec[1].unit == U_LOAD));
+    c_queue:  cover ((in_q[0] == count_t'(ALUQ)) && (in_q[1] == count_t'(ALUQ)) && dec[0].valid);
+    c_stop:   cover (stop_q && (count == '0) && (go == '1));
   end
 
   // ---- How the unit keeps it, for the induction ----
   // Not promises to the outside: they are proven like the rest.
-  typedef struct packed {
-    logic [LANES-1:0][4:0] row;
-    logic [BW-1:0]         bank;
-  } place_t;
-  typedef struct packed {
-    tag_t [31:0]           map;
-    logic [LANES-1:0]      writes;
-    logic [LANES-1:0][4:0] dst;
-    tag_t [LANES-1:0]      to;
-    place_t                place;
-  } snapshot_t;
-  function automatic place_t place(input ptr_t p);
-    place.bank = BW'(p % ptr_t'(LANES));
-    for (int b = 0; b < LANES; b++) place.row[b] = 5'((p + ptr_t'(LANES - 1 - b)) / ptr_t'(LANES));
-  endfunction
-  tag_t [CAP-1:0]           ring;
-  snapshot_t [BRANCHES-1:0] snap;
-  for (genvar i = 0; i < CAP; i++) assign ring[i] = dut.g_free[i%LANES].ram_q[i/LANES];
-  for (genvar i = 0; i < BRANCHES; i++) assign snap[i] = dut.g_snapshot[i%2].ram_q[i/2];
-
-  logic list_ok, free_ok, place_ok, order_ok, snap_ok, done_ok;
-  logic [LANES-1:0] snap_writes;           // reg_n, in the group of the branch
-  tag_t snap_reg;
+  logic who_ok, x_ok, f_ok, store_ok, bar_ok, queue_ok;
+  logic x_few, f_few, store_few;                 // not more writers, or stores, than instructions
   always_comb begin
-    list_ok = 1'b1;
-    free_ok = 1'b1;
-    for (int i = 0; i < CAP; i++) begin
-      if (ptr_t'({1'b0, (PW-1)'(i) - slot(give_q)}) < count)
-        list_ok &= (ring[i] == list_new[i]) && (list_dst[i] != 5'd0);
-      if (dut.fill_q[4] || (i / LANES < int'(dut.fill_q)))
-        free_ok &= ((ring[i] == phys_n) == (!at_done_q && (at_slot_q == (PW-1)'(i)))) &&
-                   (ring[i] != '0);
-    end
-    done_ok = 1'b1;
-    for (int r = 0; r < 32; r++)
-      done_ok &= ((dut.done_q[r] == phys_n) == (at_done_q && (at_reg_q == 5'(r)))) &&
-                 ((dut.done_q[r] == '0) == (r == 0));
-    place_ok = (dut.take_q == place(take_q)) && (dut.give_q == place(give_q + ptr_t'(CAP)));
-    order_ok = dut.open_q == open_q;
-    snap_ok = 1'b1;
-    snap_reg = '0;
-    snap_writes = '0;
-    for (int b = 0; b < BRANCHES; b++)
-      if (open_q[b]) begin
-        order_ok &= (dut.older_q[b] == older_q[b]) && ((older_q[b] & ~open_q) == '0) &&
-                    (ptr_t'(pos_q[b] - give_q) <= count) && !older_q[b][b];
-        for (int c = 0; c < BRANCHES; c++)
-          if (open_q[c] && (c != b)) begin
-            order_ok &= older_q[b][c] != older_q[c][b];
-            if (older_q[b][c])
-              order_ok &= ((older_q[c] & ~older_q[b]) == '0) &&
-                          (ptr_t'(pos_q[c] - give_q) <= ptr_t'(pos_q[b] - give_q));
-          end
-        snap_reg = snap[b].map[reg_n];
-        for (int l = 0; l < LANES; l++) begin
-          snap_writes[l] = snap[b].writes[l] && (snap[b].dst[l] == reg_n);
-          if (snap_writes[l]) snap_reg = snap[b].to[l];
-        end
-        snap_ok &= $onehot0(snap_writes) && ((reg_n != 5'd0) || (snap_writes == '0)) &&
-                   (snap_reg == then_q[b]) && (snap[b].place == place(pos_q[b])) &&
-                   (snap[b].map[0] == '0);
+    who_ok = 1'b1;
+    x_ok = 1'b1;
+    x_few = 1'b1;
+    f_few = 1'b1;
+    store_few = 1'b1;
+    f_ok = 1'b1;
+    store_ok = 1'b1;
+    bar_ok = dut.bar_q == (waits_q != '0);
+    if (dut.bar_q) bar_ok &= waits_q[dut.bar_rob_q[ROB_W-1:0]] && (who[dut.bar_rob_q[ROB_W-1:0]].rob == dut.bar_rob_q);
+    for (int i = 0; i < int'(WINDOW); i++) begin
+      who_t w, next;
+      w = who[i];
+      next = who[spot_t'(i+1)];
+      if (rob_t'(w.rob + rob_t'(1)) == give_q) begin   // it is the newest one
+        next.x = x_give;
+        next.f = f_give;
+        next.store = s_give_q;
       end
+      who_ok &= in_window_q[i] == (rob_t'({1'b0, spot_t'(i) - take_q[ROB_W-1:0]}) < count);
+      if (in_window_q[i]) begin
+        who_ok &= (w.rob[ROB_W-1:0] == spot_t'(i)) && (rob_t'(w.rob - take_q) < count);
+        x_ok &= (next.x == w.x + rob_t'(w.writes && !w.fpd)) && ((w.rob != take_q) || (w.x == x_take));
+        x_few &= (rob_t'(x_give - w.x) <= rob_t'(give_q - w.rob));
+        f_ok &= (next.f == w.f + rob_t'(w.writes && w.fpd)) && ((w.rob != take_q) || (w.f == f_take));
+        f_few &= (rob_t'(f_give - w.f) <= rob_t'(give_q - w.rob));
+        store_ok &= (next.store == w.store + store_t'(w.is_store)) && ((w.rob != take_q) || (w.store == s_take_q));
+        store_few &= (store_t'(w.store - s_left_q) <= store_t'(s_give_q - s_left_q));
+      end
+      if (waits_q[i])
+        bar_ok &= in_window_q[i] && (rob_t'(w.rob - take_q) <= rob_t'(dut.bar_rob_q - take_q));
+    end
+    if (count == '0) begin
+      x_ok &= x_give == x_take;
+      f_ok &= f_give == f_take;
+      store_ok &= s_give_q == s_take_q;
+    end
+    queue_ok = 1'b1;
+    for (int q = 0; q < QUEUES; q++)
+      queue_ok &= (count_t'(dut.free_q[q]) + in_q[q] + count_t'(left_q[q]) == size_of(q)) &&
+                  (in_q[q] <= size_of(q));
   end
-  always_comb if (started) h_exists: assert (int'(phys_n) < 32 + CAP);  // in a reset too
   always_comb if (started && rst_ni) begin
-    if (dut.fill_q[4]) h_filled: assert (dut.fill_q == 5'd16);
-    else h_filling: assert ((count == '0) && (give_q == '0) && !room && (open_q == '0) &&
-                            (at_done_q == (int'(phys_n) < 32)) && (at_reg_q == 5'(phys_n)) &&
-                            (at_slot_q == (PW-1)'(int'(phys_n) - 32)));
-    h_inside: assert (count <= ptr_t'(CAP));
-    h_place:  assert (place_ok);
-    h_list:   assert (list_ok);
-    h_free:   assert (free_ok);
-    h_done:   assert (done_ok && (dut.done_q[reg_n] == done_q));
-    h_map:    assert ((dut.map_q[reg_n] == now_q) && (dut.map_q[0] == '0));
-    h_order:  assert (order_ok);
-    h_snap:   assert (snap_ok);
+    h_count: assert ((count <= rob_t'(WINDOW)) && (rob_t'(x_give - x_take) <= count) &&
+                     (rob_t'(f_give - f_take) <= count) &&
+                     (store_t'(s_give_q - s_left_q) <= store_t'(NUM_STORES)) &&
+                     (store_t'(s_take_q - s_left_q) <= store_t'(s_give_q - s_left_q)));
+    h_same:  assert ((dut.rob_give_q == give_q) && (dut.rob_take_q == take_q) &&
+                     (dut.store_give_q == s_give_q) && (dut.store_take_q == s_take_q) &&
+                     (dut.gone_q == left_q) && (dut.wrong_q == wrong_q) && (dut.stop_q == stop_q) &&
+                     (dut.first_q == first_q) && (dut.u_x.give_q == x_give[ROB_W-1:0]) &&
+                     (dut.u_x.take_q == x_take[ROB_W-1:0]) && (dut.u_f.give_q == f_give[ROB_W-1:0]) &&
+                     (dut.u_f.take_q == f_take[ROB_W-1:0]));
+    h_who:   assert (who_ok);
+    h_x:     assert (x_ok);
+    h_few_x: assert (x_few);
+    h_f:     assert (f_ok);
+    h_few_f: assert (f_few);
+    h_store: assert (store_ok);
+    h_few_s: assert (store_few);
+    h_bar:   assert (bar_ok);
+    h_queue: assert (queue_ok);
+    h_list:  assert (list_ok == '1);
+    h_once:  assert (once_ok == '1);
+    h_map:   assert (map_ok == '1);
+    h_fill:  assert (dut.fill_q <= 6'd32);
+    if (!dut.fill_q[5]) h_fresh: assert ((fresh_ok == '1) && (count == '0));
   end
 endmodule
 `default_nettype wire

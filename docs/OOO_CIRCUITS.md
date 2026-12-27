@@ -31,15 +31,16 @@ LUT levels / LUTs, from `make -C sim ooo-levels`:
 | the same, with the early wakeup | 2 queues of 6 | 6 / 2,789 | | | |
 | before #190: one queue | 12 / 16 / 16 entries, pairs 8 each | 7 / 3,802 | 8 / 9,279 | 8 / 12,193 | 7 / 7,922 |
 | the same, smaller | 8 / 12 / 12 entries, pairs 6 each | 7 / 2,468 | 7 / 6,874 | 8 / 9,139 | 7 / 6,537 |
-| Rename | 64 / 80 / 96 registers, 8 / 12 / 12 snapshots | 7 / 2,196 | 7 / 4,357 | 7 / 4,858 | |
+| Rename, for x and f, and all places (#189) | 64 + 64 registers | 6 / 1,139 | | | |
+| before #189: x only | 64 / 80 / 96 registers, 8 / 12 / 12 snapshots | 7 / 2,196 | 7 / 4,357 | 7 / 4,858 | |
 | Load against stores | 8 stores, 1 load per cycle | 6 / 817 | | | |
 | before #191 | 8 / 12 / 16 stores, 1 / 2 / 2 loads per cycle | 7 / 1,334 | 7 / 5,731 | 8 / 8,201 | |
 | Register read and ALUs | 64 / 80 / 96 registers | 8 / 7,090 | 8 / 17,672 | **9** / 26,203 | 8 / 24,847 |
 | Reorder buffer | 32 places | 6 / 1,497 | | | |
 | Slow units, the queue with today's units | queue of 3 | **10** / 6,677 | | | |
 
-LUTs used as RAM are included. The one queue for all lanes and the old store
-queue are gone; commit e0c63a6 has them. The one queue handed through 16 bits per instruction, the new queues also the constants
+LUTs used as RAM are included. The one queue for all lanes, the old rename and the
+old store queue are gone; commit e0c63a6 has them. The one queue handed through 16 bits per instruction, the new queues also the constants
 (153 bits), and it knew nothing of f registers. Its size of 16 for three lanes is
 mapped with a simpler script, because the usual one fails on it. That script gave one
 level more for the queue of 16 for four lanes, so 8 may be one too many here.
@@ -106,17 +107,27 @@ its load had found the data keeps its place, and starts again if it did not come
 [`slop_ooo_rename.sv`](../rtl/ooo/slop_ooo_rename.sv) gives every result its
 own physical register, so that instructions only wait for real results. A
 group must be done before the next one arrives: every stage before the queue
-costs 1.5% or more, because it makes wrong guesses more expensive.
+costs 1.5% or more, because it makes wrong guesses more expensive. This is the
+circuit of the core, not a study any more
+([how it works](OOO_DESIGN.md#renaming-and-going-back)).
 
-- The map, from x register to physical register, is in flip-flops.
+- **No snapshots.** The study kept a copy of the map for every branch, 1,908
+  LUTs and 7 levels for the x registers alone. Now a wrong branch only closes
+  rename. When it is the oldest instruction, a flush empties the whole window,
+  and the map of the last commit is right again.
+- **Three tables in LUT RAM** for x and three for f: the map of the last commit,
+  a ring with the other 32 registers, and the newest register that each name got
+  in the window. A flush only sets one pointer back and clears 32 bits.
+- **A LUT RAM has one write port,** but two instructions rename and commit per
+  cycle. So the maps for x have two copies, and one more bit in every word says
+  which copy is newer (LaForest and others, 2012). A third lane would need a
+  third copy and a second such bit.
+- Neighbours in the ring are in different RAMs, so a group finds both its
+  registers at once.
 - Instructions of one group see each other: the later one takes the register
   of the earlier one instead of the map's.
-- The free list is a ring in LUT RAM with exactly as many places as there
-  can be free registers. It cannot overflow.
-- For every branch a snapshot of the map is kept in LUT RAM. A wrong guess
-  brings it back in one cycle and moves the pointer of the free list back.
-  Two branches fit into one group.
-- A trap goes back to the map of the finished instructions, also in one cycle.
+- Rename also gives out the places in the window, in the store queue and in all
+  other queues. It counts itself what is free, from what commits and leaves.
 
 ## Load against stores
 
