@@ -488,6 +488,15 @@ ooo-lint: ooo-lint_mem_late ooo-lint_mem_early
 ooo-list: ooo-list_mem_late
 ooo-levels: ooo-levels_mem_late
 
+# The same testbench with the real store queue (#191) behind the load pipe.
+OOO_TOP_pair := slop_ooo_pair
+OOO_FILES_pair := slop_ooo_pkg.sv slop_ooo_mem.sv slop_ooo_sq.sv ../../tb/sv/slop_ooo_pair.sv
+OOO_pair := EARLY=0
+$(eval $(call OOO_RULE,pair,pair))
+$(BUILD)/ooo_pair_tb: $(ROOT)/tb/cpp/ooo_mem_tb.cpp
+.PHONY: ooo_pair
+ooo: ooo_pair
+
 # Decode (#188, #192), around today's decoder. slop_rvc is only for the test.
 OOO_FILES_decode := ../core/slop_pkg.sv ../core/slop_bext_pkg.sv slop_ooo_pkg.sv ../core/slop_decoder.sv \
                     ../core/slop_rvc.sv slop_ooo_decode.sv slop_ooo_decode_top.sv
