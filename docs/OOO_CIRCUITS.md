@@ -323,10 +323,11 @@ Each testbench compares the circuit in every cycle with a simple reference,
 on random input and on the corners: full and empty queues, wrong guesses
 inside wrong guesses, traps, and results that are used in the first possible
 cycle. It counts flushes, traps, forwarded loads and cycles without room, and
-fails if one of them never happened. Decode is compared with a list typed from
-the manual, for all short encodings and all long ones, as far as opcode,
-`funct3`, `funct7` and `rs2` go. For the queues, rename, the reorder buffer, the
-store queue, the ALU and the branches there are also
+fails if one of them never happened. Decode is compared with a list of all
+instructions, for all short encodings and all long ones, as far as opcode,
+`funct3`, `funct7` and `rs2` go. The list was typed by hand, not taken from the
+decoder, and compared once with what `objdump` says. For the queues, rename, the
+reorder buffer, the store queue, the ALU and the branches there are also
 [proofs](VERIFICATION.md#formal-proofs).
 
 On a machine with Vivado (costs money on AWS, ask first):
