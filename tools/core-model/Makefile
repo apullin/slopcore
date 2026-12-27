@@ -10,7 +10,7 @@ SRCS := main.cpp config.cpp check.cpp trace.cpp predictor.cpp inorder.cpp ooo.cp
 
 all: $(BUILD)/core-model
 
-$(BUILD)/core-model: $(SRCS) config.h trace.h predictor.h cache.h model.h
+$(BUILD)/core-model: $(SRCS) config.h trace.h predictor.h bpred.h jpred.h cache.h model.h
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) $(SRCS) -o $@
 

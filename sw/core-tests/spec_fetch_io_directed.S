@@ -13,8 +13,12 @@
 //     device page (the call was the last instruction of the code page).
 //  5: a taken branch guessed not taken as the last instruction of the
 //     code page: the wrong path falls through into the device.
-//  6: the same with an indirect jump (never predicted).
+//  6: the same with an indirect jump, before the core has learned where
+//     it goes.
 //  7: the same with a load that page-faults in MEM.
+//  8: an indirect jump that the core has learned while the page was still
+//     ordinary memory (#182). Then the page becomes the device or, every
+//     other time, goes away, and the jump goes somewhere else.
 // The device is then read as data: the count must be 0 (no reads).
     .option norvc
     .text
@@ -105,6 +109,16 @@ s_main:
     RUNPAGE pg5, pg5e, 5
     RUNPAGE pg6, pg6e, 6
     RUNPAGE pg7, pg7e, 7
+    li s5, PGL0 + 256 * 8        // the entry of VA_D
+    la s8, pg8t
+    srli s8, s8, 2
+    ori s8, s8, 0xCF             // to ordinary memory
+    li s9, (DEV >> 2) | 0xCF     // to the device
+    mv s11, s9
+    li s6, 4
+    RUNPAGE pg8, pg8, 8
+    sd s11, 0(s5)
+    sfence.vma
     li t1, VA_D
     ld a0, 0(t1)                 // device reads before this one
     beqz a0, 1f
@@ -221,3 +235,36 @@ pg7e:
     li t2, VA_NONE
     SLOW
     ld t0, 0(t2)
+
+// The way to the jump is the same with and without the device, or the core
+// would guess nothing.
+    .balign 4096
+pg8:
+    snez t2, s6                  // s6 = 4 to 1: learn, 0: the page is gone
+    neg t2, t2
+    lla s7, 1f
+    li t1, VA_D
+    xor t1, t1, s7
+    and t1, t1, t2
+    xor t1, t1, s7               // jump to VA_D or 1f
+    xor t3, s8, s9
+    and t3, t3, t2
+    xor t3, t3, s9               // map VA_D to pg8t or s9
+    sd t3, 0(s5)
+    sfence.vma
+    nop
+    nop
+    SLOW
+    add t1, t1, t0
+    jr t1
+1:  addi s6, s6, -1
+    bgez s6, pg8
+    li s6, 4
+    xor s9, s9, s11              // next time without a mapping, or with
+    addi s2, s2, -1
+    bnez s2, pg8
+    jr s3
+
+    .balign 4096
+pg8t:
+    jr s7

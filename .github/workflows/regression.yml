@@ -38,6 +38,18 @@ jobs:
     steps:
       - name: Check out Slopcore
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 2  # a pull request is tested as a merge into main
+
+      - name: No new Python files
+        if: github.event_name == 'pull_request'
+        run: |
+          new=$(git diff --name-only --diff-filter=A HEAD^1 -- '*.py')
+          if [ -n "$new" ]; then
+            echo "$new"
+            echo "::error::This pull request adds Python files. Python leaves this repository (issue #247): write new tools in C++ or shell."
+            exit 1
+          fi
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -61,7 +73,7 @@ jobs:
       - name: Validate shell and Python sources
         run: |
           bash -n scripts/*.sh
-          python3 -m py_compile scripts/*.py sw/core-tests/*.py
+          python3 -m py_compile scripts/*.py
 
       - name: Run unit and host tests
         shell: bash

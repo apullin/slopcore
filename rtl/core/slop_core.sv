@@ -10,8 +10,8 @@
 //   bypass so an instruction reading a register in the cycle its
 //   producer is in WB latches the new value.
 // - One bubble on load-use (consumer in ID against a load in EX).
-// - IF predicts branches (slop_bpred), direct jumps and returns
-//   (targets from the instruction, a 4-entry return stack). All
+// - IF predicts branches (slop_bpred), direct jumps (the target is in
+//   the instruction), indirect jumps and returns (slop_jpred). All
 //   control transfers resolve in EX: a wrong or
 //   missing prediction, xRET, SFENCE, FENCE.I and a write to satp
 //   or the PMP flush IF/ID + ID/EX.
@@ -371,13 +371,16 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
 
   // Branch prediction (#57), on the instruction IF is about to hand to
   // ID: a conditional branch by the direction predictor (slop_bpred), a
-  // JAL always, both to the target in the instruction itself, and a
-  // return (JALR through x1/x5) by a 4-entry return stack. EX checks
+  // JAL always, both to the target in the instruction itself, a return
+  // (JALR through x1/x5) to the top of the return stack, and any other
+  // JALR where slop_jpred thinks it goes, if it knows it. EX checks
   // every prediction (flush), so the state here is only a hint and
-  // needs no invalidation. Other JALRs are not predicted.
-  localparam int unsigned RAS = 4;
-  logic [63:0] ras_q [RAS];
-  logic [1:0]  ras_sp_q, ras_arch_q;    // next free entry: IF's, EX's
+  // needs no invalidation.
+  logic        jp_known;                // a target for the next indirect jump
+  logic [38:1] jp_ret_va, jp_ind_va;    // bit 38 is the sign (Sv39)
+  logic [63:0] jp_ret, jp_ind;
+  assign jp_ret = {{25{jp_ret_va[38]}}, jp_ret_va, 1'b0};
+  assign jp_ind = {{25{jp_ind_va[38]}}, jp_ind_va, 1'b0};
   logic        bp_jal, bp_br, bp_jalr, bp_link_rd, bp_link_rs1;
   logic        bp_call, bp_ret, bp_taken;
   logic [63:0] bp_seq, bp_target, bp_imm;
@@ -389,14 +392,15 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
   assign bp_link_rs1 = (fetch_instr[19:15] == 5'd1) || (fetch_instr[19:15] == 5'd5);
   assign bp_call = (bp_jal || bp_jalr) && bp_link_rd;
   assign bp_ret  = bp_jalr && bp_link_rs1 && !bp_link_rd;
-  assign bp_taken = !fetch_fault && (bp_jal || (bp_br && bp_dir) || bp_ret);
+  assign bp_taken = !fetch_fault && (bp_jal || (bp_br && bp_dir) ||
+                                     (bp_jalr && (bp_ret || jp_known)));
   assign bp_seq = pc_q + (fetch_rvc ? 64'd2 : 64'd4);
   assign bp_imm = bp_jal ?
       {{43{fetch_instr[31]}}, fetch_instr[31], fetch_instr[19:12], fetch_instr[20],
        fetch_instr[30:21], 1'b0} :
       {{51{fetch_instr[31]}}, fetch_instr[31], fetch_instr[7], fetch_instr[30:25],
        fetch_instr[11:8], 1'b0};
-  assign bp_target = bp_ret ? ras_q[ras_sp_q - 2'd1] : (pc_q + bp_imm);
+  assign bp_target = bp_jalr ? (bp_ret ? jp_ret : jp_ind) : (pc_q + bp_imm);
 
   // The instruction after it (#58), handed over in the same cycle if
   // its bytes are buffered, in the same page, and that page is allowed
@@ -405,11 +409,11 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
   // both cases are worked out in parallel.
   logic [7:0][15:0] f2_win;
   logic [7:0]       f2_have;
-  logic [1:0]       f2c_ok, f2c_rvc, f2c_br, f2c_dir, f2c_taken, f2c_call, f2c_ret;
+  logic [1:0]       f2c_ok, f2c_rvc, f2c_br, f2c_dir, f2c_taken, f2c_call, f2c_ret, f2c_ind;
   logic [1:0][15:0] f2c_parcel;
   logic [1:0][31:0] f2c_instr;
   logic [1:0][63:0] f2c_pc, f2c_seq, f2c_target;
-  logic             f2_rvc, f2_br, f2_call, f2_ret;
+  logic             f2_rvc, f2_br, f2_call, f2_ret, f2_ind;
   logic [15:0]      f2_parcel;
   logic [31:0]      f2_instr;
   logic [63:0]      f2_pc, f2_seq, f2_target;
@@ -443,11 +447,13 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
     assign link_rs1 = (ins[19:15] == 5'd1) || (ins[19:15] == 5'd5);
     assign f2c_call[c] = (jal || jalr) && link_rd;
     assign f2c_ret[c] = jalr && link_rs1 && !link_rd;
-    assign f2c_taken[c] = jal || (f2c_br[c] && f2c_dir[c]) || f2c_ret[c];
+    assign f2c_ind[c] = jalr && !f2c_ret[c];
+    assign f2c_taken[c] = jal || (f2c_br[c] && f2c_dir[c]) || f2c_ret[c] ||
+                          (f2c_ind[c] && jp_known);
     assign imm = jal ?
         {{43{ins[31]}}, ins[31], ins[19:12], ins[20], ins[30:21], 1'b0} :
         {{51{ins[31]}}, ins[31], ins[7], ins[30:25], ins[11:8], 1'b0};
-    assign f2c_target[c] = f2c_ret[c] ? ras_q[ras_sp_q - 2'd1] : (f2c_pc[c] + imm);
+    assign f2c_target[c] = jalr ? (f2c_ret[c] ? jp_ret : jp_ind) : (f2c_pc[c] + imm);
   end
   assign f2_v = Dual && !straddle_q && !fetch_fault && !fetch_stall && pg_ok &&
                 !straddle_enter && !bp_taken && !bp_jalr && f2c_ok[parcel_long];
@@ -455,6 +461,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
   assign f2_br = f2c_br[parcel_long];
   assign f2_call = f2c_call[parcel_long];
   assign f2_ret = f2c_ret[parcel_long];
+  assign f2_ind = f2c_ind[parcel_long];
   assign f2_rvc = f2c_rvc[parcel_long];
   assign f2_parcel = f2c_parcel[parcel_long];
   assign f2_instr = f2c_instr[parcel_long];
@@ -1119,6 +1126,11 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
     if (!ifid_valid_q && !ifid1_valid_q && !idex_valid_q &&
         !(exmem_valid_q && exmem_exc_q) && !trap_fire && (u_bpred.next_q != u_bpred.ex_q))
       $error("slop_core: the predictor waits for a branch that was thrown away");
+    // The same for the jump predictor: path, return stack, jump numbers.
+    if (!ifid_valid_q && !ifid1_valid_q && !idex_valid_q &&
+        !(exmem_valid_q && exmem_exc_q) && !trap_fire &&
+        ({u_jpred.path, u_jpred.if_q.top, u_jpred.if_q.pops, u_jpred.if_q.no} != u_jpred.ex_q))
+      $error("slop_core: the jump predictor counts a jump that was thrown away");
   end
   // The multi-cycle M unit's state exists only with COMB = 0 (the
   // legacy single-cycle mode has none). S_IDLE is encoding 0 (the
@@ -1722,7 +1734,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
        (idex_ctrl_q.branch && branch_taken)) && redirect_pc[0];
 
   // IF went on at idex_ptgt_q (idex_pred_q) or at the next
-  // instruction. A direct target cannot differ; a return's can.
+  // instruction. A direct target cannot differ; that of a JALR can.
   logic ex_taken, ex_mispredict;
   assign ex_taken = idex_ctrl_q.jal || idex_ctrl_q.jalr ||
                     (idex_ctrl_q.branch && branch_taken);
@@ -2889,38 +2901,11 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
     else                                   pc_d = bp_taken ? bp_target : bp_seq;
   end
 
-  // Return stack. IF pushes and pops it ahead of EX; after a flush or a
-  // trap its pointer restarts from EX's, which only counts calls and
-  // returns that were really executed.
-  logic       ex_done, ex_link_rd, ex_link_rs1, ex_call, ex_ret_jalr;
-  logic [1:0] ras_arch_d;
+  logic ex_done, ex_link_rd, ex_link_rs1;
   assign ex_done = idex_valid_q && !idex_exc_q && !ex_illegal && !trap_take &&
                    !freeze && !mem_stall && !ex_hold;
   assign ex_link_rd  = (idex_rd_q == 5'd1) || (idex_rd_q == 5'd5);
   assign ex_link_rs1 = (idex_rs1_addr_q == 5'd1) || (idex_rs1_addr_q == 5'd5);
-  assign ex_call = ex_done && (idex_ctrl_q.jal || idex_ctrl_q.jalr) && ex_link_rd;
-  assign ex_ret_jalr = ex_done && idex_ctrl_q.jalr && ex_link_rs1 && !ex_link_rd;
-  assign ras_arch_d = ras_arch_q + 2'(ex_call) - 2'(ex_ret_jalr);
-  always_ff @(posedge clk_i or negedge rst_ni) begin
-    if (!rst_ni) begin
-      for (int i = 0; i < int'(RAS); i++) ras_q[i] <= 64'd0;
-      ras_sp_q <= 2'd0;
-      ras_arch_q <= 2'd0;
-    end else begin
-      ras_arch_q <= ras_arch_d;
-      if (if_redirect) begin
-        ras_sp_q <= ras_arch_d;
-      end else if (if_give1 && !fetch_fault) begin
-        // (No second instruction behind a call or return.)
-        if (bp_call || (if_give2 && f2_call)) begin
-          ras_q[ras_sp_q] <= bp_call ? bp_seq : f2_seq;
-          ras_sp_q <= ras_sp_q + 2'd1;
-        end else if (bp_ret || (if_give2 && f2_ret)) begin
-          ras_sp_q <= ras_sp_q - 2'd1;
-        end
-      end
-    end
-  end
 
   // FENCE.I marker travelling with EX/MEM (qualified by
   // exmem_valid_q; same update condition as the EX/MEM register).
@@ -2998,6 +2983,32 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
       .trap_i        (trap_take),
       .mem_go_i      (!freeze && !mem_stall),
       .mem_pc_i      (exmem_pc_q[6:1])
+  );
+
+  slop_jpred #(.IW(JPRED_IW)) u_jpred (
+      .clk_i         (clk_i),
+      .rst_ni        (rst_ni),
+      .pc_i          (pc_q[18:1]),
+      .jump_i        (if_jump),
+      // (No second instruction behind a jump.)
+      .call_i        (if_give1 && !fetch_fault && (bp_call || (if_give2 && f2_call))),
+      .after_i       (bp_call ? bp_seq[38:1] : f2_seq[38:1]),
+      .ret_i         (if_give1 && !fetch_fault && (bp_ret || (if_give2 && f2_ret))),
+      .ind_i         (if_give1 && !fetch_fault && ((bp_jalr && !bp_ret) || (if_give2 && f2_ind))),
+      .ret_o         (jp_ret_va),
+      .known_o       (jp_known),
+      .to_o          (jp_ind_va),
+      .done_i        (ex_done),
+      .ex_jump_i     (ex_taken),
+      .ex_to_i       (redirect_pc[38:1]),
+      .ex_call_i     ((idex_ctrl_q.jal || idex_ctrl_q.jalr) && ex_link_rd),
+      .ex_ret_i      (idex_ctrl_q.jalr && ex_link_rs1 && !ex_link_rd),
+      .ex_ind_i      (idex_ctrl_q.jalr && !(ex_link_rs1 && !ex_link_rd)),
+      .ex_guessed_i  (idex_pred_q),
+      .ex_wrong_i    (ex_mispredict),
+      .redirect_i    (if_redirect),
+      .trap_i        (trap_take),
+      .mem_go_i      (!freeze && !mem_stall)
   );
 
   always_ff @(posedge clk_i or negedge rst_ni) begin

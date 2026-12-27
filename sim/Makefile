@@ -18,9 +18,12 @@ VERILATOR ?= verilator
 # Verilator 5.020 intermittently aborts with "attempted to destroy locked
 # Thread Pool" when verilating multi-threaded. BJOBS=N keeps that safe and
 # still compiles the generated C++ on N cores.
+# VM_PARALLEL_BUILDS=1 compiles the files of small models one by one too:
+# Verilator would first join them with a Python script (#247).
 VJOBS     ?= 0
 BJOBS     ?=
-VJFLAGS   := $(if $(BJOBS),--verilate-jobs 1 --build-jobs $(BJOBS),-j $(VJOBS))
+VJFLAGS   := $(if $(BJOBS),--verilate-jobs 1 --build-jobs $(BJOBS),-j $(VJOBS)) \
+             -MAKEFLAGS VM_PARALLEL_BUILDS=1
 # COV=0 builds the testbenches without line and toggle coverage: the same
 # checks, many times faster (CI; `make coverage` needs the default COV=1).
 # --coverage-user only links the coverage library the testbenches call.
@@ -66,7 +69,7 @@ CORE_RTL := $(PKG) $(RTL)/slop_cache_pkg.sv $(RTL)/slop_regfile.sv \
             $(RTL)/slop_rvc.sv \
             $(RTL)/slop_decoder.sv \
             $(RTL)/slop_pmp.sv $(RTL)/slop_csr.sv $(RTL)/slop_mmu.sv \
-            $(RTL)/slop_bpred.sv \
+            $(RTL)/slop_bpred.sv $(RTL)/slop_jpred.sv \
             $(RTL)/slop_core.sv
 # L1 caches + CPU wrapper (slop_cpu is the harness top).
 CACHE_RTL := $(RTL)/slop_cache_pkg.sv $(RTL)/slop_sram_sp.sv \
@@ -94,7 +97,7 @@ TESTS    := rv64i_directed rv64m_directed md_directed md_irq_directed md_kill_di
             pmp_partial_directed pmp_modes_directed pmp_whole64_directed \
             mem53r_vmisal_fault_directed mem53r_vmisal_dbit_directed \
             irq_csr_window_directed irq_csr_window_stall_directed instret_exact_directed irq_ctl_window_directed irq_mie_sweep_directed \
-            pa56_trap_directed vm_bound_trap_directed vls_io_once_directed vls_pack_directed target_buffer_directed pair_directed block_timer_directed hpm_directed bpred_directed \
+            pa56_trap_directed vm_bound_trap_directed vls_io_once_directed vls_pack_directed target_buffer_directed pair_directed block_timer_directed hpm_directed bpred_directed return_stack_directed jpred_directed \
             mem53r_pmpvec_directed mem53r_pmpwalk_directed mem53r_vmisal_directed \
             mem53r_tlbthrash_directed mem53r_vst_ad_directed mem53r_race_directed \
             pipe53_page_hazard_directed pipe53_page_rand_1_directed pipe53_page_rand_2_directed \
@@ -322,6 +325,18 @@ $(BUILD)/bpred_tb: $(ROOT)/tb/cpp/bpred_tb.cpp $(BPRED_REF) $(RTL)/slop_bpred.sv
 
 bpred: $(BUILD)/bpred_tb
 	cd $(BUILD) && COV_FILE=cov_bpred.dat ./bpred_tb
+
+## ---- Jump predictor unit test (#182) --------------------------------------
+JPRED_REF := $(ROOT)/tools/core-model/jpred.h
+$(BUILD)/jpred_tb: $(ROOT)/tb/cpp/jpred_tb.cpp $(JPRED_REF) $(RTL)/slop_jpred.sv | $(BUILD) $(OBJ)
+	$(VERILATOR) $(VFLAGS) $(OBJ)/jpred -CFLAGS -I$(abspath $(ROOT)/tools/core-model) \
+	  --top-module slop_jpred -o $(abspath $(BUILD)/jpred_tb) $(RTL)/slop_jpred.sv \
+	  $(abspath $(ROOT)/tb/cpp/jpred_tb.cpp)
+
+.PHONY: jpred
+all: jpred
+jpred: $(BUILD)/jpred_tb
+	cd $(BUILD) && COV_FILE=cov_jpred.dat ./jpred_tb
 
 CRYPTO_RTL := $(RTL)/slop_bext_pkg.sv $(RTL)/slop_aes.sv $(RTL)/slop_clmul.sv \
               $(RTL)/slop_crypto_pipe.sv
@@ -812,22 +827,27 @@ $(BUILD)/%.bin: $(ROOT)/sw/core-tests/%.S $(ROOT)/sw/core-tests/link.ld | $(BUIL
 	$(RISCV_GCC) $(SWFLAGS) $< -o $(BUILD)/$*.elf
 	$(RISCV_OBJCOPY) -O binary $(BUILD)/$*.elf $@
 
-# Tests written by a script are generated here, not kept in git. The
-# output is the same on every run (fixed seeds).
+# Tests written by a program (sw/core-tests/gen_*.cpp) are generated here,
+# not kept in git. The output is the same on every run (fixed seeds).
 GEN_S := $(BUILD)/gen
-GEN_mem53r_race_directed            := gen_mem53r_race.py
-GEN_pipe53_page_hazard_directed     := gen_page_hazard.py
-GEN_pipe53_page_rand_1_directed     := gen_page_rand.py 1 250
-GEN_pipe53_page_rand_2_directed     := gen_page_rand.py 2 250
-GEN_pipe53_page_rand_user_1_directed := gen_page_rand.py 1 200 --user
-GEN_vm_walk_overlap_directed        := gen_walk_race.py root0
+GEN_mem53r_race_directed            := gen_mem53r_race
+GEN_pipe53_page_hazard_directed     := gen_page_hazard
+GEN_pipe53_page_rand_1_directed     := gen_page_rand 1 250
+GEN_pipe53_page_rand_2_directed     := gen_page_rand 2 250
+GEN_pipe53_page_rand_user_1_directed := gen_page_rand 1 200 --user
+GEN_vm_walk_overlap_directed        := gen_walk_race root0
 GEN_TESTS := mem53r_race_directed pipe53_page_hazard_directed \
              pipe53_page_rand_1_directed pipe53_page_rand_2_directed \
              pipe53_page_rand_user_1_directed \
              vm_walk_overlap_directed
-$(addprefix $(GEN_S)/,$(addsuffix .S,$(GEN_TESTS))): $(GEN_S)/%.S: $(wildcard $(ROOT)/sw/core-tests/gen_*.py)
+HOST_CXX ?= c++
+$(GEN_S)/gen_%: $(ROOT)/sw/core-tests/gen_%.cpp $(wildcard $(ROOT)/sw/core-tests/gen*.h)
 	@mkdir -p $(GEN_S)
-	python3 $(ROOT)/sw/core-tests/$(GEN_$*) > $@.tmp && mv $@.tmp $@
+	$(HOST_CXX) -std=c++17 -O1 -Wall -Wextra -Werror -o $@ $<
+# Each file is written again when its own generator changes.
+$(foreach t,$(GEN_TESTS),$(eval $(GEN_S)/$(t).S: $(GEN_S)/$(firstword $(GEN_$(t)))))
+$(addprefix $(GEN_S)/,$(addsuffix .S,$(GEN_TESTS))): $(GEN_S)/%.S:
+	$(GEN_S)/$(GEN_$*) > $@.tmp && mv $@.tmp $@
 $(addprefix $(BUILD)/,$(addsuffix .bin,$(GEN_TESTS))): $(BUILD)/%.bin: $(GEN_S)/%.S $(ROOT)/sw/core-tests/link.ld | $(BUILD)
 	$(RISCV_GCC) $(SWFLAGS) $< -o $(BUILD)/$*.elf
 	$(RISCV_OBJCOPY) -O binary $(BUILD)/$*.elf $@
@@ -900,8 +920,8 @@ core-mdcomb: $(BUILD)/core_tb_mdcomb $(addprefix $(BUILD)/,$(addsuffix .bin,$(TE
 # caches on, random bus latency) with +verilator+rand+reset+2 at two
 # seeds. Every simulation check must stay quiet until reset, and the
 # core and the test programs must not depend on initial register
-# contents (e.g. a test using sp without setting it). The direction
-# predictor's tables start with random entries too.
+# contents (e.g. a test using sp without setting it). The predictors'
+# tables start with random entries too.
 $(BUILD)/core_tb_xinit: $(ROOT)/tb/cpp/core_tb.cpp $(ROOT)/tb/cpp/mbus_model.h $(CPU_RTL) $(CPU_INC) | $(BUILD) $(OBJ)
 	$(VERILATOR) $(VFLAGS) $(OBJ)/core_xinit --top-module slop_cpu \
 	  --x-initial unique +define+SLOP_RANDOM_TABLES \
@@ -912,7 +932,7 @@ $(BUILD)/core_tb_xinit: $(ROOT)/tb/cpp/core_tb.cpp $(ROOT)/tb/cpp/mbus_model.h $
 
 core-xinit: $(BUILD)/core_tb_xinit $(addprefix $(BUILD)/,$(addsuffix .bin,$(TESTS)))
 	for s in 1 3; do \
-	  CORE_TB=./core_tb_xinit bash $(ROOT)/sim/run_directed.sh xinit$$s $(CORE_RAND_ARGS) \
+	  CORE_TB=./core_tb_xinit JOBS=$(CORE_JOBS) bash $(ROOT)/sim/run_directed_par.sh xinit$$s $(CORE_RAND_ARGS) \
 	    +verilator+rand+reset+2 +verilator+seed+$$s || exit 1; \
 	done
 
