@@ -92,9 +92,9 @@ jobs:
       - name: Run Verilator lint
         run: make lint
 
-      - name: Check the generated memory models
+      - name: Build the C++ tools, check the generated memory models
         run: |
-          make sram-models
+          make host-tools-check sram-models
           git diff --exit-code flow
 
       - name: Run Yosys synthesis smoke test

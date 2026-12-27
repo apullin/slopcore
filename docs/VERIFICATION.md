@@ -14,7 +14,7 @@ the gates are listed in [`../AGENTS.md`](../AGENTS.md) (`make test`,
 | Linux boot | OpenSBI and Linux 6.12 to user space on the RTL SoC, no kernel error or warning and no failed driver in the log | `sim/run_linux_boot.sh` |
 | **Full regression** | Linux boot, all of ACT and the whole directed suites with the caches on and off, on the default core and on the FPGA version | CI on demand: `.github/workflows/full-regression.yml` (next section) |
 | **Formal proofs** | single units, for every input and any length of time | `make -C sim formal` (this page); CI `.github/workflows/formal.yml` when one of them changes |
-| TestFloat | the FPU against SoftFloat | `scripts/build_testfloat.sh` |
+| TestFloat | the FPU against SoftFloat | `scripts/testfloat_fpu_vectors.sh` |
 | **riscv-dv vs Spike** | random programs; every retired instruction compared with Spike | `make -C sim riscv-dv` (this page); nightly/manual CI `.github/workflows/riscv-dv.yml` |
 
 ## Full regression

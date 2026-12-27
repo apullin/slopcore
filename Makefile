@@ -104,6 +104,21 @@ regs-check: $(BUILD)/gen_regs ## Fail if a generated CSR file is out of date
 core-test: ## In-house core C++ Verilator TBs + directed asm + coverage (issue #18)
 	$(MAKE) -C sim
 
+# Programs that scripts/*.sh run: scripts/NAME.cpp becomes build/tools/NAME.
+$(BUILD)/tools/%: scripts/%.cpp
+	@mkdir -p $(@D)
+	$(HOST_CXX) -std=c++17 -O2 -Wall -Wextra -Werror -o $@ $<
+
+.PHONY: host-tools host-tools-check
+host-tools: $(patsubst scripts/%.cpp,$(BUILD)/tools/%,$(wildcard scripts/*.cpp)) ## Build all of them
+
+# Tools whose output is a stream must fail when they cannot write it: a disk
+# that fills up would otherwise leave a short vector file that passes.
+host-tools-check: host-tools ## Run them with a closed output
+	echo 0 0 0 0 | $(BUILD)/tools/testfloat_fpu_vectors f64_add min 2>&1 >&- | grep "cannot write"
+	echo 0 0 0 0 | $(BUILD)/tools/testfloat_cva6 f64_add 2>&1 >&- | grep "cannot write"
+	$(BUILD)/tools/act_sig_cases /dev/null /dev/null /dev/null none --csv 2>&1 >&- | grep "cannot write"
+
 riscv-tests: ## Stage gate: upstream riscv-tests rv64ui/um on the in-house core (#18)
 	$(MAKE) -C sim riscv-tests
 

@@ -11,8 +11,8 @@
 #   TF_DIR=/path/to/berkeley-testfloat-3 ./scripts/testfloat_fpu_vectors.sh
 #
 # TF_DIR is cloned (a9c849f1) if missing. Outputs: build/testfloat-fpu/.
-# TF_BUILD_ONLY=1 stops after building testfloat_gen (used by
-# scripts/testfloat_fpu_l2.sh).
+# TF_BUILD_ONLY=1 stops after building testfloat_gen and the converter
+# (used by scripts/testfloat_fpu_l2.sh).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT=$PWD
@@ -32,7 +32,7 @@ if [ ! -x "$GEN" ]; then
   mkdir -p "$B"
   cp "$TF_DIR/build/template/Makefile" "$B/"
   cp "$TF_DIR/build/Linux-x86_64-GCC/platform.h" "$B/"
-  sed -i -e 's/^==> *//' \
+  sed -i.bak -e 's/^==> *//' \
     -e "s|^SOFTFLOAT_DIR ?= .*|SOFTFLOAT_DIR ?= $SF_DIR|" \
     -e "s|^SOFTFLOAT_LIB = .*|SOFTFLOAT_LIB = $SF_LIB|" \
     -e 's|^PLATFORM ?= .*|PLATFORM ?= HostSlop|' \
@@ -43,6 +43,7 @@ if [ ! -x "$GEN" ]; then
   make -C "$B" -j8 testfloat_gen >"$OUT/build.log" 2>&1
 fi
 [ -x "$GEN" ] || { echo "testfloat_gen build failed (see $OUT/build.log)"; exit 1; }
+make -s build/tools/testfloat_fpu_vectors
 [ "${TF_BUILD_ONLY:-0}" = 1 ] && exit 0
 
 OPS="f32_add f32_sub f32_mul f32_div f32_sqrt f32_mulAdd f64_add f64_sub
@@ -56,7 +57,7 @@ for rm in near_even minMag min max near_maxMag; do
     extra=""
     case "$op" in *_to_i*|*_to_ui*) extra="-exact" ;; esac
     "$GEN" -level 1 -seed 42 -r$rm $extra "$op" |
-      python3 -I scripts/testfloat_fpu_vectors.py "$op" "$rm" >> "$OUT/vectors.txt"
+      build/tools/testfloat_fpu_vectors "$op" "$rm" >> "$OUT/vectors.txt"
   done
 done
 echo "vectors: $(wc -l < "$OUT/vectors.txt")"

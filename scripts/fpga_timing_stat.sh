@@ -9,7 +9,7 @@
 #                               black boxes
 # Per side: sv2v -DSYNTHESIS of the rtl/slop_soc_files.mk list; Yosys
 # read_verilog, hierarchy, proc, flatten, opt_clean -purge, memory_collect;
-# scripts/netlist_canon.py; then synth -flatten (generic cells; -run :fine
+# scripts/netlist_canon.cpp; then synth -flatten (generic cells; -run :fine
 # for "coarse") and stat -width on the canonical netlist. Yosys 0.33 counts
 # from the source text depend on identifier order (the same RTL read after
 # an unrelated module counts differently), so the comparison is made on
@@ -18,8 +18,8 @@
 #   SV2V=/path/to/sv2v scripts/fpga_timing_stat.sh [-v full|coarse|none] [config ...]
 # Output: build/fpga_timing_stat/ (OUT=dir to run several at once); exit 1
 # on any difference. On one,
-#   python3 scripts/netlist_canon.py <ref|head>-<cfg>.raw.json x.json --rounds 2 <side>.rounds
-#   python3 scripts/netlist_canon.py diff ref.rounds head.rounds
+#   build/tools/netlist_canon <ref|head>-<cfg>.raw.json x.json --rounds 2 <side>.rounds
+#   build/tools/netlist_canon diff ref.rounds head.rounds
 # names the source of the first differing cells.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -31,6 +31,7 @@ cfgs=("$@")
 [ ${#cfgs[@]} -gt 0 ] || cfgs=(core-default core-oreg soc-default soc-oreg soc-fakeram45 soc-sky130)
 O=${OUT:-build/fpga_timing_stat}
 rm -rf "$O/ref"; mkdir -p "$O/ref"
+make -s build/tools/netlist_canon
 git archive "$REF" rtl flow/designs | tar x -C "$O/ref"
 rc=0
 
@@ -45,7 +46,7 @@ side_run() { # side(ref|head) root cfg top
   for l in ${macros[@]+"${macros[@]}"}; do libs="$libs $root/flow/designs/$l"; done
   yosys -q -l "$o.elab.log" -p "${libs:+read_verilog -sv -lib$libs; }read_verilog $o.v; hierarchy -check -top $top $chparam; proc; flatten; opt_clean -purge; memory_collect; write_json $o.raw.json" \
     > /dev/null 2>&1 || { echo "yosys failed, see $o.elab.log" >&2; return 1; }
-  python3 scripts/netlist_canon.py "$o.raw.json" "$o.canon.json" --labels "$o.labels.tsv" 2> "$o.canon.log"
+  build/tools/netlist_canon "$o.raw.json" "$o.canon.json" --labels "$o.labels.tsv" 2> "$o.canon.log"
   [ "$var" != none ] || return 0
   s="synth -flatten -top $top"; [ "$var" = coarse ] && s="$s -run :fine"
   yosys -q -l "$o.$var.log" -p "read_json $o.canon.json; hierarchy -check -top $top; $s; tee -q -o $o.$var.stat stat -width" \

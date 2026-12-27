@@ -138,7 +138,7 @@ static inline void ohex(uint64_t v, int width, bool upper, char sep) {
   int n = 0;
   if (width > 0) {
     for (int i = width - 1; i >= 0; i--) obuf[olen++] = d[(v >> (4 * i)) & 0xF];
-  } else { /* minimal lowercase, as Python's format(v, "x") */
+  } else { /* minimal lowercase, as printf's %x */
     do { tmp[n++] = d[v & 0xF]; v >>= 4; } while (v);
     while (n) obuf[olen++] = tmp[--n];
   }
