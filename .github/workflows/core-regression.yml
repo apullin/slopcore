@@ -61,6 +61,7 @@ jobs:
           path: third_party/berkeley-softfloat-3
 
       - name: Install Verilator
+        timeout-minutes: 10
         run: |
           sudo apt-get update
           sudo apt-get install -y verilator ccache build-essential
@@ -112,6 +113,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install Verilator and RISC-V toolchain
+        timeout-minutes: 10
         run: |
           sudo apt-get update
           sudo apt-get install -y verilator ccache gcc-riscv64-unknown-elf build-essential
@@ -152,6 +154,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install Verilator, RISC-V toolchains and QEMU
+        timeout-minutes: 10
         run: |
           sudo apt-get update
           sudo apt-get install -y verilator ccache gcc-riscv64-unknown-elf \
@@ -237,6 +240,7 @@ jobs:
 
       - name: Install Verilator, RISC-V toolchains and QEMU
         if: steps.changed.outputs.run == 'true'
+        timeout-minutes: 10
         run: |
           sudo apt-get update
           sudo apt-get install -y verilator ccache gcc-riscv64-unknown-elf \
@@ -323,6 +327,7 @@ jobs:
 
       - name: Install Verilator and RISC-V toolchain
         if: steps.changed.outputs.run == 'true'
+        timeout-minutes: 10
         run: |
           sudo apt-get update
           sudo apt-get install -y verilator ccache gcc-riscv64-unknown-elf \
@@ -397,6 +402,7 @@ jobs:
           submodules: recursive
 
       - name: Install Verilator and RISC-V toolchain
+        timeout-minutes: 10
         run: |
           sudo apt-get update
           sudo apt-get install -y verilator ccache gcc-riscv64-unknown-elf \
@@ -445,6 +451,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install host tools
+        timeout-minutes: 10
         run: |
           sudo apt-get update
           sudo apt-get install -y verilator build-essential ccache
