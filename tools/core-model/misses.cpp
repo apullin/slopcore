@@ -3,6 +3,7 @@
 // programs"):
 //
 //   misses [virtual] [cold] TRACE...
+//   misses check                      are the tables as large as they say?
 //
 // prints the sum over all traces, one line `name count` per event. What counts
 // in a trace is the same as in the core model: the regions between perf
@@ -13,6 +14,7 @@
 // differ before it.
 #include <array>
 #include <cinttypes>
+#include <cstdlib>
 #include <deque>
 #include <string>
 #include <unordered_map>
@@ -123,11 +125,12 @@ struct CountedTlb {
 
 struct Targets {
   Counter misses;
-  int ways;
-  bool emptied;  // by fence.i, sfence and satp, as today
+  bool emptied;  // by traps, xRET, fences, satp and the PMP, as today
+  bool code;     // finds the code at the target, as today, not the branch
   Cache tags;
 
-  void Look(uint64_t key) {
+  void Look(const Inst& x) {
+    const uint64_t key = code ? x.next >> 3 : x.pc >> 1;
     if (Find(&tags, key)) return;
     Insert(&tags, key);
     misses.Add();
@@ -188,12 +191,13 @@ Machine MakeMachine() {
     for (int entries : {128, 256, 512, 1024, 2048, 4096})
       m.tlbs.push_back({{(selective ? "tlbselective.32+" : "tlb.32+") + std::to_string(entries)},
                         MakeTlb(32, entries, selective)});
+  m.targets.push_back({{"btb.today"}, true, true, MakeCache(16, 1)});
   for (bool emptied : {true, false})
     for (int ways : {1, 4})
       for (int entries = 16; entries <= 16384; entries *= 2)
         m.targets.push_back({{std::string("btb") + (emptied ? "emptied." : ".") +
                               std::to_string(entries) + "." + std::to_string(ways) + "way"},
-                             ways, emptied, MakeCache(entries / ways, ways)});
+                             emptied, false, MakeCache(entries / ways, ways)});
   for (const char* pred :
        {"counters:64", "counters:4096", "ahead:512", "ahead:1024", "ahead:2048", "ahead:4096",
         "ahead:8192", "ahead:16384", "ahead:65536", "ahead:2048+1024", "ahead:2048+4096",
@@ -272,7 +276,7 @@ struct Replay {
         true, x.priv == 0, x.priv == 1, x.priv == 3, x.cls == kBranch,
         x.cls == kBranch && jumps, x.cls == kJal, x.cls == kJalr && !x.ret, x.call, x.ret,
         x.cls == kLoad, x.cls == kStore, x.cls == kAmo, mem && x.aux % x.size != 0, x.cls == kFp,
-        x.cls == kVector, x.cls == kCsr, IsSfence(x.insn), x.cls == kCsr && x.insn >> 20 == 0x180,
+        x.cls == kVector, x.cls == kCsr, IsSfence(x.insn), WritesSatp(x),
         x.trap, !next_trapped && !Follows(x)};
     for (int k = 0; k < kKinds; k++) m->insts[k].Add(events[k]);
 
@@ -290,7 +294,7 @@ struct Replay {
     }
 
     if (jumps)
-      for (Targets& t : m->targets) t.Look(x.pc);
+      for (Targets& t : m->targets) t.Look(x);
     if (!next_trapped && (jumps || x.cls == kBranch))
       for (Guesser& g : m->guessers) {
         if (g.what == kDirections && x.cls != kBranch) continue;
@@ -304,11 +308,10 @@ struct Replay {
     if (events[kSatps]) asid = x.aux >> 44 & 0xffff;
     if (IsSfence(x.insn))
       for (CountedTlb& t : m->tlbs) Fence(&t.tlb, x, asid);
-    if (EmptiesTargets(x)) {
-      code_page = data_page = kNone;
+    if (EmptiesTargets(x)) code_page = data_page = kNone;
+    if (EmptiesTargets(x) || next_trapped)
       for (Targets& t : m->targets)
         if (t.emptied) t.tags = MakeCache(t.tags.sets, t.tags.ways);
-    }
     if ((x.insn & 0x707f) == 0x100f) {  // FENCE.I
       code_line = kNone;
       for (L1& c : m->icaches) c.tags = MakeCache(c.tags.sets, c.tags.ways);
@@ -393,6 +396,50 @@ void Run(const std::string& path, bool use_pages, bool cold, Machine* m) {
   Close(&file);
 }
 
+// Goes through some loops four times. A table that has room for everything in
+// the loop misses only in the first round, one of half the size again and again.
+int Check() {
+  constexpr uint32_t kJump = 0xa009, kRead = 0x3003;  // c.j .+2; ld x0, 0(x0)
+  struct Loop {
+    uint32_t insn;
+    int length, code_step, data_step, priv;
+    std::vector<std::pair<std::string, int>> events;  // -n: must be more than n
+  };
+  const Loop loops[] = {
+      {kJump, 8192, 2, 0, 3,
+       {{"btb.8192.1way", 8192}, {"btb.8192.4way", 8192}, {"btb.4096.4way", -8192},
+        {"icache.16K.2way", 256}, {"icache.8K.8way", -256}}},
+      {kRead, 512, 0, 64, 3, {{"dcache.32K.4way", 512}, {"dcache.16K.8way", -512}}},
+      // One line and one page more: the code.
+      {kRead, 3000, 0, 64, 3, {{"l2.256K", 3001}, {"l2.128K", -3001}}},
+      {kRead, 200, 0, 4160, 0, {{"tlb.256", 201}, {"tlb.32+256", 201}, {"tlb.32+128", -201}}}};
+  int mistakes = 0;
+  for (const Loop& loop : loops) {
+    Machine m = MakeMachine();
+    Replay replay = {};
+    replay.m = &m;
+    counting = true;
+    for (int i = 0; i < 4 * loop.length; i++) {
+      Inst x = Decode(0x80000000 + uint64_t(i % loop.length * loop.code_step), loop.insn);
+      x.next = x.pc + x.len;
+      x.aux = 0x90000000 + uint64_t(i % loop.length * loop.data_step);
+      x.priv = loop.priv;
+      replay.Step(x, false);
+    }
+    for (const auto& [name, want] : loop.events) {
+      int64_t n = -1;
+      for (const Counter* c : Counters(&m))
+        if (c->name == name) n = int64_t(c->n);
+      if (want > 0 ? n == want : n > -want) continue;
+      std::printf("%s: %" PRId64 " misses instead of %s%d\n", name.c_str(), n,
+                  want > 0 ? "" : "more than ", std::abs(want));
+      mistakes++;
+    }
+  }
+  std::printf("misses check: %s\n", mistakes ? "FAILED" : "OK");
+  return mistakes ? 1 : 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -404,8 +451,9 @@ int main(int argc, char** argv) {
     else if (arg == "cold") cold = true;
     else traces.push_back(arg);
   }
+  if (traces == std::vector<std::string>{"check"}) return Check();
   if (traces.empty()) {
-    std::fprintf(stderr, "misses [virtual] [cold] TRACE...\n");
+    std::fprintf(stderr, "misses [virtual] [cold] TRACE...\nmisses check\n");
     return 2;
   }
   Machine m = MakeMachine();

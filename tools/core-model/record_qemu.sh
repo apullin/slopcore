@@ -18,7 +18,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 OUT=build/core-model
-REAL=$OUT/real
+REAL=${REAL:-$OUT/real}
 RELEASE=https://github.com/bubblebabyboi/slopcore/releases/download/slop-linux-f2-2026-12-26
 DEBIAN=http://snapshot.debian.org/archive/debian/20261020T000000Z/pool/main
 PROGRAMS=(boot gcc python gzip ssh)  # the numbers that guest.sh gives them
@@ -116,7 +116,7 @@ boot() {
 # Debian with an SSH server and guest.sh, which installs that server and runs
 # in every boot.
 disk() {
-  [ ! -f $REAL/disk.ext4 ] || return 0
+  [ ! -f "$REAL/disk.ext4" ] || return 0
   local file deb
   fetch $RELEASE/fw_jump.bin d98908b4ce2187b3a7e26b27f78747b03eb9bd2ee457e4e974d05a49649cacbf
   fetch $RELEASE/Image 2c716086d2d280d70d0dde05903fc00b0238ad40fb05ad4d32c73cf5692a2fad
@@ -124,8 +124,8 @@ disk() {
   dtc -q -O dtb -p 4096 -o $OUT/download/slop-qemu.dtb sw/linux/dts/slop-qemu.dts
   file=slop-debian-13-riscv64.ext4.zst
   fetch $RELEASE/$file 5b06b971093808e89d4141acc086ddf785db673e9b582483261a24c36cfec8d3
-  zstd -dqf --sparse $OUT/download/$file -o $REAL/run.img
-  cat > $REAL/service <<'END'
+  zstd -dqf --sparse $OUT/download/$file -o "$REAL/run.img"
+  cat > "$REAL/service" <<'END'
 [Unit]
 Description=Real programs for the core model
 DefaultDependencies=no
@@ -161,11 +161,11 @@ END
     echo "mkdir multi-user.target.wants"
     echo "cd multi-user.target.wants"
     echo "symlink real-programs.service ../real-programs.service"
-  } > $REAL/debugfs
-  debugfs -w -f $REAL/debugfs $REAL/run.img > $REAL/debugfs.log 2>&1
-  boot > $REAL/prepare.log
-  grep -q 'REAL PROGRAMS: ready' $REAL/prepare.log
-  mv $REAL/run.img $REAL/disk.ext4
+  } > "$REAL/debugfs"
+  debugfs -w -f "$REAL/debugfs" "$REAL/run.img" > "$REAL/debugfs.log" 2>&1
+  boot > "$REAL/prepare.log"
+  grep -q 'REAL PROGRAMS: ready' "$REAL/prepare.log"
+  mv "$REAL/run.img" "$REAL/disk.ext4"
 }
 
 # The windows of all programs, in order: evenly spread, none at a program's
@@ -183,17 +183,17 @@ windows() {
 }
 
 real() {
-  mkdir -p $REAL/count
+  mkdir -p "$REAL/count"
   disk
   # Once to count the instructions, once to record.
-  rm -f $REAL/run.img
-  boot -plugin "$OUT/libqemu_trace.so,out=$REAL/count" > $REAL/count.log
-  grep 'REAL PROGRAMS' $REAL/count.log
-  cat $REAL/count/instructions.txt
-  rm -f $REAL/run.img
-  boot -plugin "$OUT/libqemu_trace.so,out=$REAL,count=$COUNT$(windows $REAL/count/instructions.txt)" \
-    > $REAL/record.log
-  rm -f $REAL/run.img
+  rm -f "$REAL/run.img"
+  boot -plugin "$OUT/libqemu_trace.so,out=$REAL/count" > "$REAL/count.log"
+  grep 'REAL PROGRAMS' "$REAL/count.log"
+  cat "$REAL/count/instructions.txt"
+  rm -f "$REAL/run.img"
+  boot -plugin "$OUT/libqemu_trace.so,out=$REAL,count=$COUNT$(windows "$REAL/count/instructions.txt")" \
+    > "$REAL/record.log"
+  rm -f "$REAL/run.img"
 }
 
 plugin

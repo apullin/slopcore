@@ -157,7 +157,7 @@ void Execute(unsigned hart, void* data) {
   const uint32_t bits = c.x.insn;
   if (c.x.cls == kAmo || c.x.cls == kCsr) s.record.aux = reg(c.x.rs1);
   if (c.x.cls == kDiv) s.record.aux = DivCycles(bits, reg(c.x.rs1), reg(c.x.rs2));
-  if (c.x.cls == kCsr && bits >> 20 == 0x180) s.asid = s.record.aux >> 44 & 0xffff;
+  if (WritesSatp(c.x)) s.asid = s.record.aux >> 44 & 0xffff;
   if (IsSfence(bits))
     s.record.aux = (reg(bits >> 15) >> 12 & 0x7ffffff) | (reg(bits >> 20) & 0xffff) << 32;
 }

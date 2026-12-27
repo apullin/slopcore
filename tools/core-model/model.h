@@ -35,7 +35,8 @@ struct InOrderConfig {
   PredictorConfig pred;
   MemoryConfig mem;
   int lanes = 2;
-  int btb = 16;       // target buffer entries (they hold the code at the target)
+  int btb = 16, btbways = 1;  // target buffer entries (they hold the code at the target)
+  int btbkeep = 0;    // 1: nothing empties it, as if it held only addresses
   int queue = 2;      // instructions waiting in ID
   int front = 0;      // extra stages between fetch and ID
   int load = 2;       // cycles from a load to an instruction that uses it
@@ -51,7 +52,7 @@ struct OooConfig {
   int width = 2;        // instructions renamed and retired per cycle
   int fetch = 8;        // bytes per cycle, one aligned block
   int jumps = 1;        // taken branches fetch gets through per cycle
-  int btb = 256;        // branches whose target fetch knows in time
+  int btb = 256, btbways = 1;  // branches whose target fetch knows in time
   int btbmiss = 3;      // cycles until decode has the target otherwise
   int front = 5;        // cycles from fetch to rename
   int fq = 16;          // instructions waiting for rename
@@ -205,10 +206,13 @@ inline void Fence(Tlb* t, const Inst& x, uint64_t asid) {
     for (Cache::Line& l : c->lines)
       if (!t->selective || (one ? l.tag == PageOf(va, of) : !space || l.tag >> 28 == of)) l = {};
 }
-// The target buffer holds code, so all of these empty it.
-inline bool EmptiesTargets(const Inst& x) {
-  return IsSfence(x.insn) || (x.insn & 0x707f) == 0x100f ||  // FENCE.I
-         (x.cls == kCsr && x.insn >> 20 == 0x180);           // satp
+// A write to satp or the PMP: code is translated or allowed in a new way.
+inline bool ChangesFetch(const Inst& x) {
+  const uint32_t csr = x.insn >> 20;
+  return WritesSatp(x) || (WritesCsr(x) && csr >= 0x3a0 && csr < 0x3f0);
 }
+// The target buffer holds code, so these empty it, with xRET, SFENCE.VMA and
+// FENCE.I among them. Every trap does, too.
+inline bool EmptiesTargets(const Inst& x) { return x.cls == kSystem || ChangesFetch(x); }
 
 #endif  // SLOP_CORE_MODEL_MODEL_H_
