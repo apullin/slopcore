@@ -385,7 +385,7 @@ module slop_decoder import slop_pkg::*; (
         end
       end
       7'b0001111: begin  // FENCE / FENCE.I: NOP in stage 1
-        ctrl_o.valid = 1'b1;
+        ctrl_o.valid = (funct3[2:1] == 2'b00);  // CBO.* and others: illegal
       end
       7'b0101111: begin  // AMO / LR / SC (funct3: 010=.W, 011=.D)
         if ((funct3 == 3'b010) || (funct3 == 3'b011)) begin
@@ -969,22 +969,23 @@ module slop_decoder import slop_pkg::*; (
       end
       7'b1110011: begin  // SYSTEM
         if (funct3 == 3'b000) begin
-          if (instr_i[31:20] == 12'd0) begin
+          // rs1 and rd are 0; SFENCE.VMA has rs1.
+          if (instr_i[31:7] == {12'h000, 13'd0}) begin
             ctrl_o.valid = 1'b1;
             ctrl_o.ecall = 1'b1;
-          end else if (instr_i[31:20] == 12'd1) begin
+          end else if (instr_i[31:7] == {12'h001, 13'd0}) begin
             ctrl_o.valid = 1'b1;
             ctrl_o.ebreak = 1'b1;
-          end else if (instr_i[31:20] == 12'h302) begin
+          end else if (instr_i[31:7] == {12'h302, 13'd0}) begin
             ctrl_o.valid = 1'b1;
             ctrl_o.mret = 1'b1;
-          end else if (instr_i[31:20] == 12'h102) begin
+          end else if (instr_i[31:7] == {12'h102, 13'd0}) begin
             ctrl_o.valid = 1'b1;
             ctrl_o.sret = 1'b1;
-          end else if (instr_i[31:20] == 12'h105) begin
+          end else if (instr_i[31:7] == {12'h105, 13'd0}) begin
             ctrl_o.valid = 1'b1;
             ctrl_o.wfi = 1'b1;
-          end else if (funct7 == 7'b0001001) begin
+          end else if ((funct7 == 7'b0001001) && (instr_i[11:7] == 5'd0)) begin
             ctrl_o.valid = 1'b1;
             ctrl_o.sfence = 1'b1;
           end

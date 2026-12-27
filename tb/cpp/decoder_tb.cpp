@@ -368,7 +368,7 @@ Ctrl Golden(uint32_t insn) {
       }
       break;
     case 0x0f:  // FENCE / FENCE.I
-      c.valid = true;
+      c.valid = f3 < 2;
       break;
     case 0x57: {  // OP-V (RVV 1.0 integer classes)
       c.imm = static_cast<uint64_t>(
@@ -589,13 +589,12 @@ Ctrl Golden(uint32_t insn) {
     }
     case 0x73:  // SYSTEM
       if (f3 == 0) {
-        const uint32_t imm12 = insn >> 20;
-        if (imm12 == 0) { c.valid = c.ecall = true; }
-        else if (imm12 == 1) { c.valid = c.ebreak = true; }
-        else if (imm12 == 0x302) { c.valid = c.mret = true; }
-        else if (imm12 == 0x102) { c.valid = c.sret = true; }
-        else if (imm12 == 0x105) { c.valid = c.wfi = true; }
-        else if (((insn >> 25) & 0x7f) == 0x09) { c.valid = c.sfence = true; }
+        if (insn == 0x00000073) { c.valid = c.ecall = true; }
+        else if (insn == 0x00100073) { c.valid = c.ebreak = true; }
+        else if (insn == 0x30200073) { c.valid = c.mret = true; }
+        else if (insn == 0x10200073) { c.valid = c.sret = true; }
+        else if (insn == 0x10500073) { c.valid = c.wfi = true; }
+        else if ((insn & 0xfe007fff) == 0x12000073) { c.valid = c.sfence = true; }
       } else if (f3 != 4) {
         c.valid = c.reg_write = c.csr = true;
         c.csr_imm = ((f3 >> 2) & 1) != 0;
@@ -754,6 +753,13 @@ int main(int argc, char** argv) {
   if (!run_one(0x10200073u)) return 1;  // SRET
   if (!run_one(0x10500073u)) return 1;  // WFI
   if (!run_one(0x12000073u)) return 1;  // SFENCE.VMA x0, x0
+  // The same with a register where there is none: illegal. SFENCE.VMA has rs1.
+  for (uint32_t insn : {0x00000073u, 0x00100073u, 0x30200073u, 0x10200073u, 0x10500073u, 0x12000073u}) {
+    for (uint32_t bit = 0; bit < 5; ++bit) {
+      if (!run_one(insn | (1u << (7 + bit)))) return 1;
+      if (!run_one(insn | (1u << (15 + bit)))) return 1;
+    }
+  }
   // The hypervisor extension is not implemented: all illegal.
   if (!run_one(0x6005c573u)) return 1;  // HLV.B
   if (!run_one(0x6015c573u)) return 1;  // HLV.BU
