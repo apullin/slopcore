@@ -25,6 +25,11 @@ module slop_amo import slop_pkg::*; (
     // Reservation
     input  wire        complete_i,    // the instruction is done, without a trap
     input  wire        trap_i,        // a trap is taken
+    // A store that does not come through here: the out-of-order core puts it into
+    // the cache when it has committed.
+    input  wire        store_i,
+    input  wire [55:3] store_pa_i,
+    input  wire [7:0]  store_bytes_i,
     output wire        sc_ok_o        // the SC may write
 );
   logic        amo_wr_q;        // AMO read phase done; write next
@@ -110,12 +115,16 @@ module slop_amo import slop_pkg::*; (
   logic [63:0] store_end, res_end;
   assign store_end = pa_i + (64'd1 << ctrl_i.funct3[1:0]);
   assign res_end = res_pa_q + (res_is_d_q ? 64'd8 : 64'd4);
+  logic [7:0]  res_bytes;
+  assign res_bytes = res_is_d_q ? 8'hFF : (8'h0F << {res_pa_q[2], 2'b00});
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       res_valid_q <= 1'b0;
       res_pa_q <= 64'd0;
       res_is_d_q <= 1'b0;
     end else if (trap_i) begin
+      res_valid_q <= 1'b0;
+    end else if (store_i && (store_pa_i == res_pa_q[55:3]) && (|(store_bytes_i & res_bytes))) begin
       res_valid_q <= 1'b0;
     end else if (complete_i) begin
       if (ctrl_i.lr) begin
