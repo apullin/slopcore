@@ -14,12 +14,12 @@ SV2V=${SV2V:-sv2v}
 IMAGE=${ORFS_IMAGE:-openroad/orfs:latest}
 OUT=build/synth
 mkdir -p "$OUT"
-"$SV2V" -DSYNTHESIS rtl/core/slop_cache_pkg.sv rtl/core/slop_icache.sv \
+"$SV2V" -DSYNTHESIS -DSLOP_SRAM_FAKERAM45 rtl/core/slop_cache_pkg.sv rtl/core/slop_icache.sv \
   rtl/core/slop_dcache.sv rtl/core/slop_bus_arb.sv > "$OUT/caches.v"
 cat > "$OUT/sram_bb.v" <<'EOF'
 (* blackbox *)
 module slop_sram_sp #(parameter WIDTH = 64, parameter DEPTH = 64,
-                          parameter LANES = 8) (
+                          parameter LANES = 8, parameter READ_FIRST = 0) (
   input clk_i, input en_i, input [LANES-1:0] we_i,
   input [((DEPTH > 1) ? $clog2(DEPTH) : 1)-1:0] addr_i,
   input [WIDTH-1:0] wdata_i, output [WIDTH-1:0] rdata_o);

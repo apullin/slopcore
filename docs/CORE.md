@@ -461,6 +461,9 @@ does not wait for that (#275).
 - **Bus errors** do not reach the D$: the AXI bridge records them and
   answers normally. The old line is written back whatever the refill brought.
 - A reset drops the buffer, like every dirty line.
+- **Size** (Yosys, no Vivado run yet): the D$ grows from 2,879 to 2,996 LUTs and
+  from 1,571 to 1,623 registers, with `SLOP_FPGA_TIMING` from 2,858 to 3,011
+  LUTs. The number of block RAMs stays the same.
 
 Tests: `dcache_tb` compares every bus transaction with a model of the tags
 and fails if one of the cases above never happened;
