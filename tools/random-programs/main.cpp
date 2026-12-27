@@ -1,7 +1,7 @@
 // Runs random programs on builds of the core and on Spike.
 //
-//   random-programs [seeds=1-20] [jobs=2] [out=DIR] [spike=PATH] [directed=DIR]
-//                   [covers=DIR] SIMULATOR...
+//   random-programs [seeds=1-20] [jobs=2] [fv=0] [out=DIR] [spike=PATH]
+//                   [directed=DIR] [covers=DIR] SIMULATOR...
 //
 // Three programs for each seed:
 // - one that fills the window of an out-of-order core,
@@ -11,7 +11,11 @@
 // With directed=DIR instead the programs of that folder (kDirected), which
 // draw their numbers from the seed themselves.
 //
-// Each runs on every simulator (builds of core_tb), and on Spike if there is
+// With fv=0 without FP arithmetic, and all vector instructions trap: for the
+// out-of-order core as long as it has neither. Not everything must happen then.
+//
+// Each runs on every simulator (builds of core_tb, each with options of its own if
+// they are in one argument: "core_tb +x=1"), and on Spike if there is
 // one. All must retire the same instructions with the same results.
 //
 // What happened is counted (measure.cpp, coverage.cpp), and a run of 20 seeds
@@ -39,6 +43,7 @@ using std::to_string;
 struct Options {
   uint64_t first = 1, last = 20;
   int jobs = 2;
+  bool with_fv = true;
   string out = "build/random-programs", spike, directed, covers, gcc = "riscv64-unknown-elf-gcc";
   std::vector<string> simulators;
 };
@@ -91,7 +96,7 @@ string Program(const Options& o, uint64_t seed, size_t which, Counts* counts, Co
     source = o.directed + "/" + kDirected[which].file;
     flags = " -Wl,--no-relax -DRDV_SEED=" + to_string(seed) + kDirected[which].defines;
   } else {
-    std::ofstream(source) << (isa ? GenerateIsa(seed) : GenerateWindow(seed, device));
+    std::ofstream(source) << (isa ? GenerateIsa(seed, o.with_fv) : GenerateWindow(seed, device, o.with_fv));
   }
   if (!Call(o.gcc + kMarch + " -static -mcmodel=medany -nostdlib -nostartfiles" +
             " -Wl,-n,--no-warn-rwx-segments,-Ttext=0x80000000,--section-start=.pages=0x8040a000" + flags +
@@ -113,9 +118,14 @@ string Program(const Options& o, uint64_t seed, size_t which, Counts* counts, Co
     if (!difference.empty()) wrong += "  " + where + ": " + difference + "\n";
   };
   for (const string& simulator : o.simulators) {
-    const string where = simulator.substr(simulator.rfind('/') + 1), file = base + "." + where;
+    // core_tb wants the program first, then its options.
+    const size_t space = std::min(simulator.find(' '), simulator.size());
+    const string program = simulator.substr(0, space), options = simulator.substr(space);
+    string where = simulator.substr(simulator.rfind('/', space) + 1);
+    std::replace(where.begin(), where.end(), ' ', '_');
+    const string file = base + "." + where;
     const bool passed =
-        Call(simulator + " " + base + ".elf 5000000 --drain 64 +slop_trace=" + file + ".trace" + kBus +
+        Call(program + " " + base + ".elf 5000000 --drain 64 +slop_trace=" + file + ".trace" + options + kBus +
              " --mem-seed " + to_string(seed) + (device ? " --irq-timer-every 300" : "") + " > " + file +
              ".log 2>&1");
     if (!passed) wrong += "  " + where + ": " + LastLine(file + ".log") + "\n";
@@ -179,6 +189,8 @@ int main(int argc, char** argv) {
         o.last = std::strtoull(value.c_str() + value.find('-') + 1, nullptr, 10);
     } else if (a.rfind("jobs=", 0) == 0) {
       o.jobs = std::max(1, std::atoi(value.c_str()));
+    } else if (a == "fv=0") {
+      o.with_fv = false;
     } else if (a.rfind("out=", 0) == 0) {
       o.out = value;
     } else if (a.rfind("spike=", 0) == 0) {
@@ -192,7 +204,7 @@ int main(int argc, char** argv) {
     }
   }
   if (o.simulators.empty() || o.last < o.first) {
-    std::fprintf(stderr, "random-programs [seeds=1-20] [jobs=2] [out=DIR] [spike=PATH] [directed=DIR]"
+    std::fprintf(stderr, "random-programs [seeds=1-20] [jobs=2] [fv=0] [out=DIR] [spike=PATH] [directed=DIR]"
                          " [covers=DIR] SIMULATOR...\n");
     return 2;
   }
@@ -225,7 +237,7 @@ int main(int argc, char** argv) {
   for (std::thread& t : pool) t.join();
 
   bool all = true;
-  const bool enough = o.last - o.first + 1 >= kEnough;
+  const bool enough = o.with_fv && o.last - o.first + 1 >= kEnough;
   auto report = [&](const string& what, uint64_t count) {
     std::printf("%10" PRIu64 "  %s%s\n", count, what.c_str(), count || !enough ? "" : ": NEVER HAPPENED");
     all &= count > 0 || !enough;
