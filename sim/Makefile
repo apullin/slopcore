@@ -346,8 +346,16 @@ crypto_pipe: $(BUILD)/crypto_pipe_tb $(BUILD)/crypto_pipe_tb_fpga
 
 ## ---- The hard circuits of the planned out-of-order core (#187) ------------
 # One testbench per circuit, built once per size. `make ooo` runs all.
+# They test the *_top modules that fpga/scripts/ooo_clock.tcl measures.
+# Rename is tested without its registers, because what comes next depends
+# on the numbers it gives out.
+OOO_TOP_rename := slop_ooo_rename
 OOO_RTL := $(ROOT)/rtl/ooo
 OOO_FILES_iq := slop_ooo_count.sv slop_ooo_iq.sv slop_ooo_iq_top.sv
+OOO_FILES_rename := slop_ooo_rename.sv slop_ooo_rename_top.sv
+OOO_FILES_sq := slop_ooo_sq.sv slop_ooo_sq_top.sv
+OOO_FILES_exec := slop_ooo_pkg.sv slop_ooo_alu.sv slop_ooo_regfile.sv slop_ooo_exec.sv \
+                  slop_ooo_exec_top.sv
 OOO_2 := LANES=2 TAG_W=6 BRANCHES=8
 OOO_3 := LANES=3 TAG_W=7 BRANCHES=12
 OOO_4 := LANES=4 TAG_W=7 BRANCHES=12
@@ -359,13 +367,25 @@ OOO_iq_4_12   := $(OOO_4) PAIRS=1 ENTRIES=12 BR_PICKS=2 WAKES=3
 OOO_iq_4_16   := $(OOO_4) PAIRS=1 ENTRIES=16 BR_PICKS=2 WAKES=3
 OOO_iq_2x2_6  := LANES=2 TAG_W=7 BRANCHES=12 PAIRS=2 ENTRIES=6 BR_PICKS=1 WAKES=3
 OOO_iq_2x2_8  := LANES=2 TAG_W=7 BRANCHES=12 PAIRS=2 ENTRIES=8 BR_PICKS=1 WAKES=3
-OOO_SIZES := iq_2_8 iq_2_12 iq_3_12 iq_3_16 iq_4_12 iq_4_16 iq_2x2_6 iq_2x2_8
+OOO_rename_2  := $(OOO_2)
+OOO_rename_3  := $(OOO_3)
+OOO_rename_4  := $(OOO_4)
+OOO_sq_2      := LANES=2 ENTRIES=8 PORTS=1
+OOO_sq_3      := LANES=3 ENTRIES=12 PORTS=2
+OOO_sq_4      := LANES=4 ENTRIES=16 PORTS=2
+OOO_exec_2    := LANES=2 NEAR=2 REGS=64 TAG_W=6 EXT=2
+OOO_exec_3    := LANES=3 NEAR=3 REGS=80 TAG_W=7 EXT=3
+OOO_exec_4    := LANES=4 NEAR=4 REGS=96 TAG_W=7 EXT=3
+OOO_exec_2x2  := LANES=4 NEAR=2 REGS=96 TAG_W=7 EXT=3
+OOO_SIZES := iq_2_8 iq_2_12 iq_3_12 iq_3_16 iq_4_12 iq_4_16 iq_2x2_6 iq_2x2_8 \
+             rename_2 rename_3 rename_4 sq_2 sq_3 sq_4 \
+             exec_2 exec_3 exec_4 exec_2x2
 
 # $(1): size, $(2): circuit
 define OOO_RULE
 $(BUILD)/ooo_$(1)_tb: $(ROOT)/tb/cpp/ooo_$(2)_tb.cpp $(ROOT)/tb/cpp/ooo_tb.h \
                       $(addprefix $(OOO_RTL)/,$(OOO_FILES_$(2))) | $(BUILD) $(OBJ)
-	$(VERILATOR) $(VFLAGS) $(OBJ)/ooo_$(1) --top-module slop_ooo_$(2)_top \
+	$(VERILATOR) $(VFLAGS) $(OBJ)/ooo_$(1) --top-module $(or $(OOO_TOP_$(2)),slop_ooo_$(2)_top) \
 	  $(addprefix -G,$(OOO_$(1))) -CFLAGS "$(addprefix -D,$(OOO_$(1)))" \
 	  -o $(abspath $(BUILD)/ooo_$(1)_tb) $(addprefix $(OOO_RTL)/,$(OOO_FILES_$(2))) \
 	  $(abspath $(ROOT)/tb/cpp/ooo_$(2)_tb.cpp)

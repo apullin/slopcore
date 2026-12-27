@@ -5,10 +5,10 @@
 //   ready  ->  pick the oldest LANES  ->  who waited for them?  ->  ready
 //
 // An operand does not wait for a register number but for a place in the
-// queue (waits_q), so the pick itself wakes it and no number has to be
-// read and compared in the loop. Results from outside (loads, multiplies,
-// the other pair of lanes) come with their register number and do take
-// the compare, but they start at a register.
+// queue (from_q): "was my place picked?" is one multiplexer, and no number
+// has to be read and compared in the loop. Results from outside (loads,
+// multiplies, the other pair of lanes) come with their register number
+// and do take the compare, but they start at a register.
 //
 //   ins_*     a group from rename, lane 0 first in the program. Only
 //             when room_o is set
@@ -51,12 +51,14 @@ module slop_ooo_iq #(
     output logic [LANES-1:0][DATA_W-1:0]       pick_data_o
 );
   localparam int N = ENTRIES;
+  localparam int IW = $clog2(N);
 
   logic [N-1:0]                 valid_q, branch_q;
   logic [N-1:0]                 ready_q, ready_br_q;  // others, branches
   logic [N-1:0][N-1:0]          older_q;   // [i][j]: j came before i
-  logic [N-1:0][1:0][N-1:0]     waits_q;   // [i][s][j]: operand s waits for entry j
-  logic [N-1:0][1:0]            out_q;     // it waits for a result from outside
+  logic [N-1:0][1:0]            wait_q;    // operand s waits for an instruction
+  logic [N-1:0][1:0][IW-1:0]    from_q;    // in this entry
+  logic [N-1:0][1:0]            out_q;     // or for a result from outside
   logic [N-1:0][1:0][TAG_W-1:0] src_q;
   logic [N-1:0][TAG_W-1:0]      dst_q;
   logic [N-1:0][BRANCHES-1:0]   mask_q;
@@ -69,6 +71,11 @@ module slop_ooo_iq #(
   function automatic logic woken(input logic [TAG_W-1:0] r, input logic [WAKES-1:0][TAG_W-1:0] w);
     woken = 1'b0;
     for (int k = 0; k < WAKES; k++) woken |= same(r, w[k]);
+  endfunction
+
+  function automatic logic [IW-1:0] number(input logic [N-1:0] one_hot);
+    number = '0;
+    for (int i = 0; i < N; i++) if (one_hot[i]) number |= IW'(i);
   endfunction
 
   // ---- Pick: lane k takes the one with k older ones that start ----
@@ -122,29 +129,32 @@ module slop_ooo_iq #(
   end
 
   // ---- What the new ones wait for ----
-  logic [LANES-1:0][1:0][N-1:0] match;       // the operand comes from entry j
-  logic [LANES-1:0][1:0][N-1:0] new_waits;   // or from an earlier lane
-  logic [LANES-1:0][1:0]        new_out;     // or from outside
-  logic [LANES-1:0]             new_ready;
+  logic [LANES-1:0][1:0]         new_wait;   // for an entry that is not picked now
+  logic [LANES-1:0][1:0][IW-1:0] new_from;
+  logic [LANES-1:0][1:0]         new_out;    // for a result from outside
+  logic [LANES-1:0]              new_ready;
   always_comb begin
     for (int l = 0; l < LANES; l++) begin
       new_ready[l] = 1'b1;
       for (int s = 0; s < 2; s++) begin
         logic [TAG_W-1:0] r;
-        logic             lane;
+        logic [N-1:0]     match;
+        logic             lane;      // it comes from an earlier lane
         r = ins_src_i[l][s];
+        for (int j = 0; j < N; j++) match[j] = valid_q[j] && same(dst_q[j], r) && (r != '0);
         lane = 1'b0;
-        new_waits[l][s] = '0;
-        for (int m = 0; m < l; m++) begin
-          lane |= same(ins_dst_i[m], r) && ins_valid_i[m] && (r != '0);
-          if (same(ins_dst_i[m], r) && (r != '0)) new_waits[l][s] |= place[m];
-        end
-        for (int j = 0; j < N; j++) match[l][s][j] = valid_q[j] && same(dst_q[j], r) && (r != '0);
-        new_waits[l][s] |= match[l][s];
+        new_from[l][s] = number(match);
+        new_wait[l][s] = |match && !grant[number(match)];
+        for (int m = 0; m < l; m++)
+          if (same(ins_dst_i[m], r) && ins_valid_i[m] && (r != '0)) begin
+            lane = 1'b1;
+            new_from[l][s] = number(place[m]);
+          end
         // The register may still be busy for its last owner, who was dropped.
         new_out[l][s] = busy_q[r] && !woken(r, wake_dst_i) && !lane;
         for (int a = 0; a < AWAY; a++) new_out[l][s] |= same(away_dst_i[a], r) && (r != '0);
-        new_ready[l] &= !(|(match[l][s] & ~grant)) && !lane && !new_out[l][s];
+        new_wait[l][s] |= lane;
+        new_ready[l] &= !new_wait[l][s] && !new_out[l][s];
       end
     end
   end
@@ -158,7 +168,7 @@ module slop_ooo_iq #(
       branch_d[i] = branch_q[i];
       ready_d[i] = valid_q[i];
       for (int s = 0; s < 2; s++)
-        ready_d[i] &= !(|(waits_q[i][s] & ~grant)) &&
+        ready_d[i] &= !(wait_q[i][s] && !grant[from_q[i][s]]) &&
                       !(out_q[i][s] && !woken(src_q[i][s], wake_dst_i));
       for (int l = 0; l < LANES; l++) begin
         ready_d[i] |= place[l][i] && new_ready[l];
@@ -217,7 +227,7 @@ module slop_ooo_iq #(
     branch_q <= branch_d;
     for (int i = 0; i < N; i++) begin
       for (int s = 0; s < 2; s++) begin
-        waits_q[i][s] <= waits_q[i][s] & ~grant;
+        if (grant[from_q[i][s]]) wait_q[i][s] <= 1'b0;
         if (woken(src_q[i][s], wake_dst_i)) out_q[i][s] <= 1'b0;
       end
       for (int j = 0; j < N; j++)
@@ -225,7 +235,8 @@ module slop_ooo_iq #(
       mask_q[i] <= mask_q[i] & ~resolve_i;
       for (int l = 0; l < LANES; l++)
         if (place[l][i]) begin
-          for (int s = 0; s < 2; s++) waits_q[i][s] <= new_waits[l][s] & ~grant;
+          wait_q[i]  <= new_wait[l];
+          from_q[i]  <= new_from[l];
           out_q[i]   <= new_out[l];
           for (int j = 0; j < N; j++) older_q[i][j] <= (j != i) && (valid_q[j] || earlier[l][j]);
           src_q[i]   <= ins_src_i[l];

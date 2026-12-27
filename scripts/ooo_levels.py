@@ -36,6 +36,13 @@ def synthesize(top, params, files):
             return json.load(f)["modules"][top]
 
 
+def ram_port(pin):
+    """ADDRA and DOA are one port, DPRA3 and DPO, A3 and SPO or O."""
+    if pin.startswith(("ADDR", "DO")):
+        return pin[-1]
+    return "second" if pin.startswith("DP") else "first"
+
+
 def arcs(cell):
     """Which outputs of a cell depend on which inputs, and the levels between."""
     kind, pins = cell["type"], cell["port_directions"]
@@ -43,8 +50,9 @@ def arcs(cell):
     outs = [p for p in pins if pins[p] == "output"]
     if kind.startswith("FD"):
         return []
-    if kind.startswith("RAM"):  # read address to data; writes are clocked
-        return [(p, q, 1) for p in ins if re.match(r"DPRA|ADDR|A\d*$", p) for q in outs]
+    if kind.startswith("RAM"):  # read address to the data of its port; writes are clocked
+        return [(p, q, 1) for p in ins if re.match(r"DPRA|ADDR|A\d*$", p) for q in outs
+                if ram_port(p) == ram_port(q)]
     if kind.startswith("CARRY"):
         return [(p, q, 0 if p.startswith("C") else 1) for p in ins for q in outs]
     cost = 0 if re.match(r"MUXF|INV$", kind) else 1
@@ -103,7 +111,7 @@ def main():
     count = collections.Counter(c["type"] for c in cells.values())
     luts = sum(k for t, k in count.items() if re.match(r"LUT\d", t))
     ram_luts = {"RAM32M16": 8, "RAM64M8": 8, "RAM32M": 4, "RAM64M": 4, "RAM32X1D": 2, "RAM64X1D": 2,
-                "RAM128X1D": 4}
+                "RAM128X1D": 4, "RAM32X1S": 1, "RAM64X1S": 1}
     ram = sum(k * ram_luts[t] for t, k in count.items() if t.startswith("RAM"))
     regs = sum(k for t, k in count.items() if t.startswith("FD"))
     worst = max(ends.values())
