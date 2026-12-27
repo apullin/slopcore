@@ -70,7 +70,7 @@ jobs:
           set -o pipefail
           disk=disk.ext4
           for i in ${{ matrix.boots }}; do
-            /usr/bin/time -f "%e s" build/sim/slop_host_tb_l2_1024 --axi-lat 38:38 -- slop_host ${{ matrix.args }} --scrub never \
+            /usr/bin/time -f "%e s" build/sim/slop_host_tb_l2_1024 --axi-lat 38:38 --axi-gap 0 --axi-ready 100 -- ${{ matrix.args }} --scrub never \
               --linux --fw build/linux/fw_jump.bin --image build/linux/Image --dtb build/linux/board.dtb \
               --load 0xC80000000=$disk --save 0xC80000000=saved$i.ext4:32M --timeout 14 2>&1 | tee boot$i.log
             bash check.sh saved$i.ext4 | tee -a boot$i.log
