@@ -15,6 +15,7 @@
  *  3. Outside, really executed: no access fault, as the bus has no way to
  *     report one (docs/CORE.md "Memory bus"). Reads give 0 and writes are
  *     lost, so a fetch is an illegal instruction and a walk a page fault.
+ *     The FPGA bridge records the first one behind the RAM (--expect-err).
  *
  * MAILBOX: end of the RAM, 0 = 128 MiB. Bit 0: leave out 3.
  * Prints "RAM RANGE PASS" or "RAM RANGE FAIL". */
@@ -207,7 +208,9 @@ static void inside(uint64_t end) {
 }
 
 static void outside(uint64_t end) {
-  const uint64_t edge[] = {end, BASE - 1};
+  /* Below the RAM first: it belongs to the device port, so the bridge must
+   * record end as the first error. */
+  const uint64_t edge[] = {BASE - 1, end};
   const uint64_t code[] = {end, BASE - 2};
   uint64_t n, v;
   store(end - 1, 0x3C);

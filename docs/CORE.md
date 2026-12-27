@@ -489,7 +489,7 @@ program did nothing wrong (#276). The windows of our builds, all from
 |---|---|---|
 | F2 (`cl_slop.sv`) | 80 GiB: DDR4 and HBM | the same, `RAM_SIZE` of `slop_fpga_top` |
 | `fpga_top_tb*`, `fpga_ocl_tb` | 128 MiB (`_f2`: 80 GiB) | the same, `RAM_SIZE` |
-| `soc_rtl_tb*`, `soc_trace_tb`, `soc_tb` | 128 MiB | the same, `SOC_RAM` in `sim/Makefile` |
+| `soc_rtl_tb*`, `oops_soc_rtl_tb*`, `soc_trace_tb`, `soc_tb` | 128 MiB | the same, `SOC_RAM` in `sim/Makefile` |
 | `core_tb` | every address, made on first use | 2 GiB |
 | ASIC flows | none | 2 GiB, the default |
 
@@ -519,11 +519,13 @@ always waiting), `rsp_rdata`, `rsp_last`. Line transfers are
 `LINE_BYTES/8` incrementing 64-bit beats from the line base.
 This maps 1:1 onto AXI4 (AR/R; AW+W/B with RREADY=BREADY=1) or
 directly onto a BRAM controller; there is no error response
-yet (no bus-fault pin on the core, as before). So an access to an
-address without memory does not trap: it reads 0, or the write is lost.
+yet (no bus-fault pin on the core, as before). So below 2^56 an access to
+an address without memory does not trap: it reads 0, or the write is lost.
 A fetch there is an illegal instruction (0), a page walk a page fault
-(PTE 0). On the FPGA the bridge records it for the host
-(`docs/FPGA_F2.md`, `ERR_ADDR`).
+(PTE 0). An access fault comes only from the PMP and from 2^56 upwards
+(`pa56_trap_directed`). On the FPGA the bridge records an access behind
+the RAM for the host (`docs/FPGA_F2.md`, `ERR_ADDR`). Holes below
+`0x8000_0000` belong to the device port and leave no record.
 
 ### SoC integration
 
