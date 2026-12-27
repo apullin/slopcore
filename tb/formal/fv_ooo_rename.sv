@@ -456,17 +456,15 @@ module fv_ooo_rename import slop_ooo_pkg::*; #(
 
   // ---- Promises ----
   // In the cycle in which something goes in.
-  logic room_ok, wait_ok, group_ok, first_goes;
+  logic room_ok, wait_ok, group_ok;
+  logic [LANES-1:0] can_go;                      // has all it needs, and so have those before it
   always_comb begin
     logic   any_waits;
-    logic   room;                                // for lane 0 in its queue
     count_t n;
-    store_t s_used;
     any_waits = waits_q != '0;
     room_ok = 1'b1;
     wait_ok = 1'b1;
     group_ok = 1'b1;
-    s_used = s_give_q - s_left_q;
     for (int l = 0; l < LANES; l++)
       if (go[l]) begin
         // A place is free in the cycle after its commit, not in it.
@@ -486,24 +484,43 @@ module fv_ooo_rename import slop_ooo_pkg::*; #(
       for (int l = 0; l < LANES; l++) n += count_t'(to[l][q]);
       if (n > size_of(q)) room_ok = 1'b0;
     end
-    // Nothing gets stuck: lane 0 goes as soon as it has all it needs.
-    room = 1'b1;
-    for (int q = 0; q < QUEUES; q++) begin
-      logic full;
-      full = in_q[q] + count_t'(left_q[q]) >= size_of(q);
-      case (d[0].unit)
-        U_ALU: if (q == 0) room = !full; else if (q < LANES) room |= !full;
-        U_BRANCH: if ((q == 0) && full) room = 1'b0;
-        U_LOAD, U_STORE: if ((q == LANES) && full) room = 1'b0;
-        U_SLOW: if ((q == LANES + 1) && full) room = 1'b0;
-        U_HEAD, U_STOP: if ((q == LANES + 2) && full) room = 1'b0;
-        default: ;
-      endcase
+  end
+  // Nobody waits without a reason. An ALU queue takes one per cycle, and only
+  // one f register is given out.
+  always_comb begin
+    logic bars;                                  // loads wait
+    bars = waits_q != '0;
+    for (int l = 0; l < LANES; l++) begin
+      logic room;                                // in its queue
+      room = 1'b1;
+      for (int q = 0; q < QUEUES; q++) begin
+        logic   full;
+        count_t n;
+        full = 1'b0;
+        n = in_q[q] + count_t'(left_q[q]);
+        for (int m = 0; m < l; m++) begin
+          full |= to[m][q] && (q < LANES);
+          n += count_t'(to[m][q]);
+        end
+        full |= n >= size_of(q);
+        case (d[l].unit)
+          U_ALU: if (q == 0) room = !full; else if (q < LANES) room |= !full;
+          U_BRANCH: if ((q == 0) && full) room = 1'b0;
+          U_LOAD, U_STORE: if ((q == LANES) && full) room = 1'b0;
+          U_SLOW: if ((q == LANES + 1) && full) room = 1'b0;
+          U_HEAD, U_STOP: if ((q == LANES + 2) && full) room = 1'b0;
+          default: ;
+        endcase
+      end
+      can_go[l] = dec[l].valid && dut.fill_q[5] && room && !flush_i && !wrong_q &&
+                  !(stop_q && (count != '0)) && (place_t'(count + place_t'(l)) < place_t'(PLACES)) &&
+                  !((d[l].unit == U_STORE) && (store_t'(s_at[l] - s_left_q) == store_t'(NUM_STORES))) &&
+                  !((d[l].unit == U_LOAD) && bars);
+      for (int m = 0; m < l; m++)
+        if (!can_go[m] || marker || (d[m].unit == U_STOP) ||
+            (d[m].writes && d[m].fpd && d[l].writes && d[l].fpd)) can_go[l] = 1'b0;
+      bars |= d[l].bars;
     end
-    first_goes = dec[0].valid && dut.fill_q[5] && room && !flush_i && !wrong_q &&
-                 !(stop_q && (count != '0)) && (count != place_t'(PLACES)) &&
-                 !((d[0].unit == U_STORE) && (s_used == store_t'(NUM_STORES))) &&
-                 !((d[0].unit == U_LOAD) && (waits_q != '0));
   end
   // At the outputs.
   uop_t  [LANES-1:0]      want_q;                // dst and src: only what is watched, below
@@ -566,7 +583,7 @@ module fv_ooo_rename import slop_ooo_pkg::*; #(
     a_room:   assert (room_ok);
     a_wait:   assert (wait_ok);
     a_group:  assert (group_ok);
-    a_goes:   assert (go[0] == first_goes);
+    a_goes:   assert (go == can_go);
     a_empty:  assert (empty == empty_q);
     c_nested: cover (flush_i && wrong_q && com_x[0] && (rd_x[0] == reg_n) && (count > place_t'(3)) &&
                      (now_x[0] != u_regs_x.done_q));

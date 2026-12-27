@@ -246,6 +246,8 @@ const vector<Proof> kProofs = {
       {"something goes in behind a wrong branch", "flush_i.valid || wrong_q ||", "flush_i.valid ||", true},
       {"a load goes in together with the access that it has to wait for",
        "(d[m].bars && (d[l].unit == U_LOAD)) ||", "", true},
+      {"the second lane never takes a multiply", "if (to[l][q] && (left == '0)) go[l] = 1'b0;",
+       "if (to[l][q] && ((left == '0) || ((l == 1) && (q == Q_SLOW)))) go[l] = 1'b0;", true},
       {"after a wrong branch the next load goes to the head", "first_q <= flush_i.steer && flush_i.to_head;",
        "first_q <= flush_i.to_head;", true}},
      {"-G PLACES=32"},
