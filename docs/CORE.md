@@ -714,8 +714,12 @@ bring. The model ([`tools/core-model/jpred.h`](../tools/core-model/jpred.h))
 is the same predictor in C++. `make -C sim jpred` compares it with the RTL in
 every cycle.
 
-**Size.** The ASIC builds have no memory macro for the tables and leave them
-out (`JPRED_IW` in `slop_cache_pkg.sv`); they only have the return stack.
+**Size.** 216 LUTs, 231 registers and three block RAMs, by Yosys for the
+F2's FPGA family. The core grows by 182 LUTs (0.3%) and has 29 registers fewer,
+because the old return stack was made of registers. From the predictor's
+registers to the next `pc_q` it is 7 LUT levels. The ASIC
+builds have no memory macro for the tables and leave them out (`JPRED_IW` in
+`slop_cache_pkg.sv`); they only have the return stack.
 
 Tests: `jpred_tb.cpp`; `return_stack_directed.S` (calls 8 deep without one
 wrong guess, deeper calls, functions left without a return) and

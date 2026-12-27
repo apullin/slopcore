@@ -400,7 +400,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
        fetch_instr[30:21], 1'b0} :
       {{51{fetch_instr[31]}}, fetch_instr[31], fetch_instr[7], fetch_instr[30:25],
        fetch_instr[11:8], 1'b0};
-  assign bp_target = bp_ret ? jp_ret : bp_jalr ? jp_ind : (pc_q + bp_imm);
+  assign bp_target = bp_jalr ? (bp_ret ? jp_ret : jp_ind) : (pc_q + bp_imm);
 
   // The instruction after it (#58), handed over in the same cycle if
   // its bytes are buffered, in the same page, and that page is allowed
@@ -453,7 +453,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
     assign imm = jal ?
         {{43{ins[31]}}, ins[31], ins[19:12], ins[20], ins[30:21], 1'b0} :
         {{51{ins[31]}}, ins[31], ins[7], ins[30:25], ins[11:8], 1'b0};
-    assign f2c_target[c] = f2c_ret[c] ? jp_ret : f2c_ind[c] ? jp_ind : (f2c_pc[c] + imm);
+    assign f2c_target[c] = jalr ? (f2c_ret[c] ? jp_ret : jp_ind) : (f2c_pc[c] + imm);
   end
   assign f2_v = Dual && !straddle_q && !fetch_fault && !fetch_stall && pg_ok &&
                 !straddle_enter && !bp_taken && !bp_jalr && f2c_ok[parcel_long];
