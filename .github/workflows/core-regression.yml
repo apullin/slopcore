@@ -110,7 +110,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y verilator ccache gcc-riscv64-unknown-elf \
-            g++-14-riscv64-linux-gnu qemu-user build-essential python3
+            g++-14-riscv64-linux-gnu qemu-user build-essential python3 \
+            python3-cryptography
 
       - name: Cache compiled C++
         uses: actions/cache@v4
@@ -124,9 +125,9 @@ jobs:
         run: |
           set -o pipefail
           make -C sim ../build/sim/soc_rtl_tb
-          make -C sim -j4 --output-sync=target examples socrtl crypto-header \
+          make -C sim -j4 --output-sync=target examples socrtl crypto-header crypto-lib \
             2>&1 | tee build-ci-sdk.log
-          grep -E "EXAMPLE|SOC RTL TB PASS|crypto_header" build-ci-sdk.log >> "$GITHUB_STEP_SUMMARY"
+          grep -E "EXAMPLE|SOC RTL TB PASS|crypto_" build-ci-sdk.log >> "$GITHUB_STEP_SUMMARY"
 
       # GCC 14 is what the Debian image has, and the CPU has the extensions
       # that scripts/qemu_slop_boot.sh gives it.
@@ -140,6 +141,28 @@ jobs:
               sw/examples/crypto_instr/crypto_instr.c -o build/crypto_instr
             qemu-riscv64 -cpu "$CPU" build/crypto_instr
           done
+
+      # Many more random cases than on the simulator, at every optimisation
+      # level, and once with a trap on undefined behaviour in C.
+      - name: Crypto library on Linux, against OpenSSL (run by QEMU)
+        run: |
+          CPU=rv64
+          eval "$(grep '^CPU+=,z[bk]' scripts/qemu_slop_boot.sh)"
+          test=sw/sdk/tests/crypto_lib
+          python3 $test/cases.py 5000 build/cases.bin
+          cc="riscv64-linux-gnu-gcc-14 -Wall -Wextra -Wconversion -Wshadow -pedantic -Werror"
+          cc+=" -march=rv64gc_zkn -Isw/sdk/include"
+          for opt in -O0 -O1 -O2 -O3 -Os "-O2 -fsanitize=undefined -fsanitize-trap=undefined"; do
+            echo "$opt"
+            $cc $opt -c sw/sdk/lib/slop_crypto_lib.c -o build/crypto_lib.o
+            # With linker relaxation, GCC 16 with -Os would not link.
+            if riscv64-linux-gnu-objdump -r build/crypto_lib.o | grep RELAX; then exit 1; fi
+            $cc $opt -static $test/crypto_lib_test.c build/crypto_lib.o -o build/crypto_lib_test
+            qemu-riscv64 -cpu "$CPU" build/crypto_lib_test build/cases.bin
+          done
+          riscv64-linux-gnu-gcc-14 -O2 -static -march=rv64gc_zkn -Isw/sdk/include \
+            sw/examples/aes/aes.c sw/sdk/lib/slop_crypto_lib.c -o build/aes
+          qemu-riscv64 -cpu "$CPU" build/aes
 
   # The check branch protection requires on main. It keeps this name and
   # passes only if every job above did.
