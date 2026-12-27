@@ -881,8 +881,8 @@ core-mdcomb: $(BUILD)/core_tb_mdcomb $(addprefix $(BUILD)/,$(addsuffix .bin,$(TE
 # caches on, random bus latency) with +verilator+rand+reset+2 at two
 # seeds. Every simulation check must stay quiet until reset, and the
 # core and the test programs must not depend on initial register
-# contents (e.g. a test using sp without setting it). The direction
-# predictor's tables start with random entries too.
+# contents (e.g. a test using sp without setting it). The predictors'
+# tables start with random entries too.
 $(BUILD)/core_tb_xinit: $(ROOT)/tb/cpp/core_tb.cpp $(ROOT)/tb/cpp/mbus_model.h $(CPU_RTL) $(CPU_INC) | $(BUILD) $(OBJ)
 	$(VERILATOR) $(VFLAGS) $(OBJ)/core_xinit --top-module slop_cpu \
 	  --x-initial unique +define+SLOP_RANDOM_TABLES \

@@ -127,11 +127,13 @@ module slop_jpred #(
     if (put_back)    stack_ram[popped_at_q] <= popped_q;
     else if (call_i) stack_ram[if_q.top + 3'd1] <= after_i;
   end
+`ifndef SLOP_RANDOM_TABLES   // core-xinit
   initial begin
     popped_q = '0;
     popped_at_q = '0;
     for (int i = 0; i < 8; i++) stack_ram[i] = '0;
   end
+`endif
 
   if (IW != 0) begin : g_tables
     // ----------------------------------------------------------
@@ -163,7 +165,9 @@ module slop_jpred #(
     assign look.at = at_q;
     // By number: what the tables said about the jumps on their way to EX.
     (* ram_style = "distributed" *) look_t look_ram [4];
+`ifndef SLOP_RANDOM_TABLES
     initial for (int i = 0; i < 4; i++) look_ram[i] = '0;
+`endif
     always_ff @(posedge clk_i) begin
       if (start_q) begin
         at_q <= at;
@@ -219,7 +223,9 @@ module slop_jpred #(
       // A block RAM has no reset, and a reset may even damage it (#233).
       // That does no harm: whatever an entry holds, it is only a hint.
       (* ram_style = "block" *) logic [TW+37:0] entry_ram [2**IW];
+`ifndef SLOP_RANDOM_TABLES
       initial for (int i = 0; i < 2**IW; i++) entry_ram[i] = '0;
+`endif
       logic [TW+37:0] entry_q;
       assign to[t] = entry_q[37:0];
       assign look.hit[t] = (entry_q[TW+37:38] == at_q.tag[K]);

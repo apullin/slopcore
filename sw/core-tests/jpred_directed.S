@@ -21,13 +21,14 @@
 .equ ROUNDS, 60                      // and while wrong guesses count
 .equ TRAPS, 4                        // exceptions in one round
 .equ JUMPS, 24                       // indirect jumps in one round
-.equ LIMIT, ROUNDS * JUMPS / 20      // 5%
-.equ SWITCH_LIMIT, ROUNDS * 7 / 20
+.equ LIMIT, ROUNDS + ROUNDS * JUMPS / 50 // VCALL, and 2% of all
+.equ SWITCH_LIMIT, ROUNDS * 7 / 50   // 2%
 
 .equ ADD, 0                          // the next byte
 .equ TIMES3, 8
 .equ CALL, 16
-.equ VCALL, 24                       // one of two functions, in turns
+.equ VCALL, 24                       // one of two functions, in turns: the last
+                                     // turn is too long ago to guess this one
 .equ FAULT, 32
 .equ ILLEGAL, 40
 .equ FENCEI, 48
