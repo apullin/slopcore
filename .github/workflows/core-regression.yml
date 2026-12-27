@@ -2,7 +2,7 @@ name: In-house core regression
 
 # Issue #28: exercise the in-house core in CI.
 #   Pull requests: unit tests, every directed test program (interrupt
-#     sweeps thinned to six offsets), 40 random programs compared between
+#     sweeps thinned to six offsets), 60 random programs compared between
 #     three builds of the core, the SDK examples and a riscv-tests subset.
 #     Minutes.
 #   Every merge to main, weekly and by hand: the whole directed suite, with
@@ -131,7 +131,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          make -C sim random-programs JOBS=4 2>&1 | tee build-ci-random.log
+          make -C sim -j2 random-programs JOBS=4 2>&1 | tee build-ci-random.log
           grep "^random programs" build-ci-random.log >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload the programs that failed
