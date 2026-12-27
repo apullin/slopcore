@@ -13,6 +13,7 @@ the gates are listed in [`../AGENTS.md`](../AGENTS.md) (`make test`,
 | ACT (riscv-arch-test) | signatures vs the Sail reference, per extension | `scripts/build_act4_core.sh`, `sim/run_act_core_par.sh` |
 | Linux boot | OpenSBI and Linux 6.12 to user space on the RTL SoC, no kernel error or warning and no failed driver in the log | `sim/run_linux_boot.sh` |
 | **Full regression** | Linux boot, all of ACT and the whole directed suites with the caches on and off, on the default core and on the FPGA version | CI on demand: `.github/workflows/full-regression.yml` (next section) |
+| **Formal proofs** | single units, for every input and any length of time | `make -C sim formal` (this page); CI `.github/workflows/formal.yml` when one of them changes |
 | TestFloat | the FPU against SoftFloat | `scripts/build_testfloat.sh` |
 | **riscv-dv vs Spike** | random programs; every retired instruction compared with Spike | `make -C sim riscv-dv` (this page); nightly/manual CI `.github/workflows/riscv-dv.yml` |
 
@@ -39,6 +40,61 @@ one more extension, add it there. The generated ELFs are cached until
 the list, the core's ACT configuration or a tool version changes. A cache
 made on `main` serves every branch, so after such a change run the
 workflow once on `main`.
+
+## Formal proofs
+
+A test tries some inputs; a proof covers all of them. That is worth the
+work for small units whose mistakes need a rare order of events: queues,
+arbiters, the store path. Each unit has a harness `tb/formal/fv_<unit>.sv`
+that says what must hold, and `tb/formal/run.cpp` has Yosys turn both into
+formulas for a solver (no SymbiYosys, no Python):
+
+```sh
+scripts/install_formal.sh            # once, in the main checkout: pinned Yosys,
+                                     # ABC, Bitwuzla, Yices; 0.7 GB download
+make -C sim formal                   # everything
+make -C sim formal PROOFS="dcache"   # one unit; JOBS=4 for more at a time
+```
+
+| Unit | Proven for every input sequence |
+|---|---|
+| `slop_fifo` | every byte comes out once, in order; count and flags are right |
+| `slop_bus_arb` | transactions of the two caches never mix; every answer goes to the cache that asked |
+| `slop_dcache` | a load gets what the last store before it wrote, through store buffer, look-ahead, misses and write-backs; FENCE.I leaves memory up to date; a device access reaches the bus exactly once, in order |
+| `slop_bpred` | a branch keeps its number from IF to MEM; every lookup uses exactly the directions before it, also after a wrong guess or a trap; training changes only what was read for that branch |
+
+Three steps for each unit, and the run is green only if all of them are:
+
+1. **Prove** every promise (`a_*`) by induction. It holds after the reset,
+   and from any state in which the promises and the facts about the inside
+   (`h_*`) hold, one more cycle leads to a state in which they all hold. So
+   the facts are proven too.
+2. **Cover**: every situation the harness names (`c_*`: a store still in the
+   buffer when its line is written back, ...) can happen.
+3. **Bugs**: each planted bug (the list is in `run.cpp`) breaks a promise
+   within a few cycles after the reset. The facts do not count here. For the
+   two bugs that need many cycles, the search starts in any state in which
+   all promises and facts hold.
+
+Steps 2 and 3 are there because a proof can be green and worthless. An
+assumption that is too strong rules out the very case that goes wrong. So:
+
+- assumptions (`m_*`, or inputs gated in the harness) restrict inputs only,
+  never a state of the unit, and the head of each harness lists all of them;
+- a new promise comes with a planted bug that breaks it;
+- `run.cpp` stops if a planted bug no longer fits the RTL, if a harness has
+  no promise or no cover, or if `formal.yml` would not run when one of the
+  files changes.
+
+If a proof fails, it names the promises and facts that do not hold, after
+the reset (`base`) or one cycle later (`step`). In the second case the state
+may be one the unit never reaches: then a fact is missing.
+
+What the proofs do not say: they hold for the sizes in `run.cpp` (the cache
+has 2 sets, 2 ways and 16-byte lines there; the predictor has its real size,
+the FIFO up to 1,024 entries), and only simulation checks that the neighbours keep to the
+assumptions. The cache variant with registered SRAM outputs
+(`SLOP_SRAM_OREG`) has no proof.
 
 ## riscv-dv random-instruction regression vs Spike (issue #8)
 

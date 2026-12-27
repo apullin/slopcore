@@ -132,6 +132,16 @@ riscv-dv: $(BUILD)/core_tb
 	bash $(ROOT)/scripts/riscv_dv_regress.sh $(if $(RDV_TESTS),--tests $(RDV_TESTS)) \
 	  $(if $(SEEDS),--seeds $(SEEDS)) $(if $(JOBS),--jobs $(JOBS)) $(RDV_ARGS)
 
+## ---- Formal proofs of single units (#193) -----------------------------
+# Not part of `all`: needs scripts/install_formal.sh. PROOFS="dcache bpred"
+# picks units, JOBS=N runs N steps at a time; docs/VERIFICATION.md.
+FORMAL_TOOLS ?= $(ROOT)/deps/oss-cad-suite
+.PHONY: formal
+formal: $(BUILD)/formal
+	$(BUILD)/formal $(ROOT) $(FORMAL_TOOLS) $(BUILD)/../formal $(or $(JOBS),2) $(PROOFS)
+$(BUILD)/formal: $(ROOT)/tb/formal/run.cpp | $(BUILD)
+	$(CXX) -std=c++17 -O1 -Wall -Wextra -pthread $< -o $@
+
 $(BUILD) $(OBJ):
 	mkdir -p $@
 
