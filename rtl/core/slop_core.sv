@@ -1887,6 +1887,9 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
       .pmp_priv_b_i  (eff_priv_data),
       .pmp_wide_b_i  (pmp_wide_data),
       .pmp_allow_b_o (pmp_allow_data),
+      /* verilator lint_off PINCONNECTEMPTY */
+      .pmp_page_b_o  (),
+      /* verilator lint_on PINCONNECTEMPTY */
       .pmp_addr_c_i  (walk_addr),
       .pmp_acc_c_i   (walk_acc),
       .pmp_priv_c_i  (2'b01),  // implicit PTE accesses check as S
