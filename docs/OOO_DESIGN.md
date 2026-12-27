@@ -351,23 +351,25 @@ branches.
 
 ## Size and longest paths
 
-LUTs as Yosys counts them for the F2's FPGA. "Study" circuits only measure size.
+LUTs as Yosys counts them for the F2's FPGA (`make -C sim ooo-levels`). Registers without
+those that only the test puts around a block.
 
 | Part | LUTs + as RAM | Registers | Levels |
 |---|---:|---:|---:|
-| Two ALUs, branches, bypass, x and f registers | 4,869 + 1,680 | 1,369 | 8 |
-| ALU queues, with constants; with the early wakeup | 2,207 + 184; 2,605 + 184 | 1,226; 1,552 | 5; 6 |
-| Memory queue, order of the store data, load pipe, small TLB | 1,742 + 176 | 1,133 | 7 |
-| Store queue, with its search | 633 + 184 | 484 | 6 |
+| Two ALUs, branches, bypass, x and f registers | 4,853 + 1,680 | 880 | 8 |
+| ALU queues, with constants; with the early wakeup | 2,207 + 184; 2,605 + 184 | 730; 1,042 | 5; 6 |
+| Memory queue, order of the store data, load pipe, small TLB | 1,734 + 176 | 1,133 | 7 |
+| Store queue, with its search | 633 + 184 | 335 | 6 |
 | Reorder buffer | 1,401 + 96 | 211 | 6 |
-| Decode, with two decoders like today's (about 1,200) and three groups that wait | 2,641 | 1,716 | 7 |
+| Decode, with three groups that wait. About 1,200 of it are the two decoders, which today's core has as well | 2,618 | 1,716 | 7 |
 | Rename for x and f, and all places. Registers: 672 of them are the two `uop_t` | 811 + 280 | 800 | 6 |
-| Today's multiplier, divider, crypto unit with the slow queue. The queue alone, about 1,250 (e), belongs to the next line | 6,677 | 1,860 | 10 |
+| Today's multiplier, divider, crypto unit with the slow queue. The queue alone, about 1,250 (e), belongs to the next line | 6,677 | 1,411 | 10 |
 | Slow and head queue, commit, head, rest of load pipe and front end (e) | about 2,900 | | |
 | Parts of today's pipeline that go away (e) | about -5,500 | | |
 
-**The core grows from 53,139 LUTs to about 62,000 (e, 58,000 to 66,000),** LUTs used as
-RAM not counted. Vector unit, FPU, CSRs and MMU stay and are 34,000 of them (m).
+**The core grows from 53,139 LUTs to about 64,000 (e, 60,000 to 68,000),** LUTs used as
+RAM not counted, and the two decoders only once. Vector unit, FPU, CSRs and MMU stay and
+are 34,000 of them (m).
 
 | Longest path | Levels | Way out if it does not fit |
 |---|---|---|
