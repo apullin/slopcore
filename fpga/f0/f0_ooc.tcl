@@ -9,10 +9,10 @@
 #                    implementation directives;
 #   base           - the flow of the #51/#53 baselines up to 2026-10-22:
 #                    clock defined after synthesis, default directives;
-#   closure        - iter synthesis, then ExploreWithRemap / ExtraTimingOpt
-#                    (0.5 ns setup uncertainty while placing) /
-#                    AggressiveExplore phys_opt and route, post-route
-#                    phys_opt, and a u_cpu pblock (CLOCKREGION_X1Y9:X3Y10).
+#   closure        - iter synthesis, then ExploreWithRemap /
+#                    AltSpreadLogic_high (0.15 ns setup uncertainty while
+#                    placing) / multi-pass phys_opt / Explore route and
+#                    post-route AggressiveExplore phys_opt.
 # Run from the repo root. SRAMs use the behavioural models (no ASIC macro
 # defines), so Vivado infers BRAM/LUTRAM.
 set out    [lindex $argv 0]
@@ -21,9 +21,11 @@ set defines [concat SYNTHESIS [lrange $argv 2 end]]
 # Part of the F2 Small Shell, aws-fpga HDK v2.3.5 (shell 0x10212415).
 set part   xcvu47p-fsvh2892-2-e
 set strategy [expr {[info exists ::env(F0_STRATEGY)] ? $::env(F0_STRATEGY) : "iter"}]
-if {$strategy ni {base iter closure}} { error "F0_STRATEGY must be base, iter or closure" }
+if {$strategy ni {base iter fast_pblock closure}} { error "F0_STRATEGY must be base, iter, fast_pblock or closure" }
 file mkdir $out
-set_param general.maxThreads 8
+set threads [expr {[info exists ::env(F0_THREADS)] ? int($::env(F0_THREADS)) : 8}]
+set_param general.maxThreads $threads
+catch {set_param synth.maxThreads [expr {$threads > 8 ? 8 : $threads}]}
 
 # File list shared with the ORFS flows (packages first).
 set fh [open rtl/slop_soc_files.mk r]; set mk [read $fh]; close $fh
@@ -50,16 +52,22 @@ report_timing_summary -file $out/synth_timing.rpt
 write_checkpoint -force $out/post_synth.dcp
 
 if {$strategy eq "closure"} {
+  opt_design -directive ExploreWithRemap
+  set_clock_uncertainty -setup 0.15 [get_clocks core_clock]
+  place_design -directive AltSpreadLogic_high
+  phys_opt_design -fanout_opt -placement_opt -restruct_opt -critical_cell_opt -dsp_register_opt -bram_register_opt
+  phys_opt_design -directive AggressiveExplore
+  set_clock_uncertainty -setup 0.0 [get_clocks core_clock]
+  route_design -directive Explore
+  phys_opt_design -directive AggressiveExplore
+} elseif {$strategy eq "fast_pblock"} {
   create_pblock pb_cpu
   add_cells_to_pblock [get_pblocks pb_cpu] [get_cells u_cpu]
   resize_pblock [get_pblocks pb_cpu] -add {CLOCKREGION_X1Y9:CLOCKREGION_X3Y10}
   opt_design -directive ExploreWithRemap
-  set_clock_uncertainty -setup 0.5 [get_clocks core_clock]
   place_design -directive ExtraTimingOpt
-  phys_opt_design -directive AggressiveExplore
-  set_clock_uncertainty -setup 0.0 [get_clocks core_clock]
-  route_design -directive AggressiveExplore
-  phys_opt_design -directive AggressiveExplore
+  phys_opt_design -directive Explore
+  route_design -directive Explore
 } else {
   opt_design
   place_design

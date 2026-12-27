@@ -84,7 +84,7 @@ module slop_muldiv_mc #(
     typedef enum logic [2:0] {
       // S_IDLE must stay 0: slop_core's sim-only in-flight
       // check tests the state for nonzero.
-      S_IDLE = 3'd0, S_MUL1, S_MUL2, S_PREP, S_ITER, S_FIX
+      S_IDLE = 3'd0, S_MUL1, S_MUL1B, S_MUL2, S_PREP, S_ITER, S_FIX
     } state_e;
 
     // Leading-zero count, log-depth tree: 4-bit leaves, then four
@@ -169,10 +169,16 @@ module slop_muldiv_mc #(
     logic signed [32:0] a_hi, b_hi;
     logic        [31:0] a_lo, b_lo;
     logic [65:0]        p_ll, p_lh, p_hl, p_hh;
-    assign a_lo = x_q[31:0];
-    assign b_lo = y_q[31:0];
-    assign a_hi = x_q[64:32];
-    assign b_hi = y_q[64:32];
+    // Dedicated un-reset multiply pipeline registers so FPGA synthesis
+    // packs AREG=1, BREG=1, MREG=1, PREG=1 directly into DSP48E2 slices
+    // instead of muxing with the divider working state.
+    logic [64:0] mul_a_q, mul_b_q;
+    logic [65:0] p_ll_m, p_lh_m, p_hl_m, p_hh_m;
+    logic [65:0] p_ll_p, p_lh_p, p_hl_p, p_hh_p;
+    assign a_lo = mul_a_q[31:0];
+    assign b_lo = mul_b_q[31:0];
+    assign a_hi = mul_a_q[64:32];
+    assign b_hi = mul_b_q[64:32];
     // 33x33 signed -> 66-bit products (operands widen in the
     // assignment context, so each product is exact).
     /* verilator lint_off WIDTHEXPAND */
@@ -185,10 +191,10 @@ module slop_muldiv_mc #(
     // ---------------- MUL2: sum and select ----------------------
     logic [127:0] prod;
     logic [63:0]  mul_res;
-    assign prod = {64'd0, w0_q} +
-                  {{30{x_q[65]}}, x_q, 32'd0} +
-                  {{30{y_q[65]}}, y_q, 32'd0} +
-                  {w1_q[63:0], 64'd0};
+    assign prod = {64'd0, p_ll_p[63:0]} +
+                  {{30{p_lh_p[65]}}, p_lh_p, 32'd0} +
+                  {{30{p_hl_p[65]}}, p_hl_p, 32'd0} +
+                  {p_hh_p[63:0], 64'd0};
     always_comb begin
       if (word_q)                    mul_res = {{32{prod[31]}}, prod[31:0]};
       else if (f3_q[1:0] == 2'b00)   mul_res = prod[63:0];
@@ -256,7 +262,12 @@ module slop_muldiv_mc #(
       end else begin
         unique case (state_q)
           S_IDLE:  if (req_i) state_d = is_mul ? S_MUL1 : S_PREP;
+`ifdef SLOP_FPGA_TIMING
+          S_MUL1:  state_d = S_MUL1B;
+          S_MUL1B: state_d = S_MUL2;
+`else
           S_MUL1:  state_d = S_MUL2;
+`endif
           S_PREP:  state_d = (n_steps == 6'd0) ? S_FIX : S_ITER;
           S_ITER:  if (cnt_q == 5'd0) state_d = S_FIX;
           // S_MUL2/S_FIX always complete (done_o above).
@@ -272,6 +283,33 @@ module slop_muldiv_mc #(
       else         state_q <= state_d;
     end
 
+    always_ff @(posedge clk_i) begin
+      if ((state_q == S_IDLE) && req_i) begin
+        mul_a_q <= {a_sx, a_i};
+        mul_b_q <= {b_sx, b_i};
+      end
+      if (state_q == S_MUL1) begin
+        p_ll_m <= p_ll;
+        p_lh_m <= p_lh;
+        p_hl_m <= p_hl;
+        p_hh_m <= p_hh;
+      end
+`ifdef SLOP_FPGA_TIMING
+      if (state_q == S_MUL1B) begin
+        p_ll_p <= p_ll_m;
+        p_lh_p <= p_lh_m;
+        p_hl_p <= p_hl_m;
+        p_hh_p <= p_hh_m;
+      end
+`endif
+    end
+`ifndef SLOP_FPGA_TIMING
+    assign p_ll_p = p_ll_m;
+    assign p_lh_p = p_lh_m;
+    assign p_hl_p = p_hl_m;
+    assign p_hh_p = p_hh_m;
+`endif
+
     // Datapath registers: no reset, each is written before the
     // state that reads it. Nothing is written in a done state, so
     // result_o is stable while waiting for ack.
@@ -284,19 +322,10 @@ module slop_muldiv_mc #(
           neg_r_q   <= sgn && a_val[63];
           special_q <= div0 || ovf;
           w0_q      <= spec;
-          if (is_mul) begin
-            x_q <= {a_sx, a_sx, a_i};
-            y_q <= {b_sx, b_sx, b_i};
-          end else begin
+          if (!is_mul) begin
             x_q <= {2'b00, a_mag};
             y_q <= {2'b00, b_mag};
           end
-        end
-        S_MUL1: begin
-          w0_q <= p_ll[63:0];
-          x_q  <= p_lh;
-          y_q  <= p_hl;
-          w1_q <= p_hh;
         end
         S_PREP: if (!special_q) begin
           w0_q  <= norm[127:64];
@@ -319,7 +348,8 @@ module slop_muldiv_mc #(
     // (the new partial remainder is below the divisor).
     /* verilator lint_off UNUSEDSIGNAL */
     logic unused_mc;
-    assign unused_mc = ^{p_ll[65:64], w1_q[65:64], dq[0],
+    assign unused_mc = ^{p_ll_p[65:64], p_hh_p[65:64], w1_q[65:64],
+                         x_q[65:64], y_q[65:64], dq[0],
                          s1[65:64], s2[65:64], s3[65:64]};
     /* verilator lint_on UNUSEDSIGNAL */
 

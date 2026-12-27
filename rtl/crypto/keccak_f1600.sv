@@ -120,14 +120,20 @@ module keccak_f1600 (
     end
   end
 
+  // st is overwritten on every start && !busy before busy asserts;
+  // keeping it free of async reset removes 1,600 FDCE reset pins.
+  always_ff @(posedge clk) begin
+    if (start && !busy) st <= state_in;
+    else if (busy)      st <= nxt;
+  end
+
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
       busy <= 1'b0; done <= 1'b0; state_out <= '0;
-      st <= '0; round <= '0;
+      round <= '0;
     end else if (start && !busy) begin
-      busy <= 1'b1; done <= 1'b0; st <= state_in; round <= '0;
+      busy <= 1'b1; done <= 1'b0; round <= '0;
     end else if (busy) begin
-      st <= nxt;
       if (round == 5'd23) begin
         busy <= 1'b0; done <= 1'b1; state_out <= nxt;
       end

@@ -384,16 +384,49 @@
   endfunction
 
   // Leading-zero normalise a sum into round-and-pack form.
-  function automatic fp_rnd_t fp_norm(input fp_sum_t s);
+  typedef struct packed {
+    logic               sign;
+    logic               zero;
+    logic signed [15:0] exp;
+    logic [127:0]       x;
+    logic [2:0]         lz_hi;
+  } fp_nrm1_t;
+
+  function automatic fp_nrm1_t fp_norm_s1(input fp_sum_t s);
+    fp_nrm1_t o;
+    logic [127:0] x;
+    x = s.mag;
+    o.sign  = s.sign;
+    o.zero  = (s.mag == 128'd0);
+    o.exp   = s.exp;
+    o.lz_hi = 3'd0;
+    if (x[127:64] == 64'd0)  begin x = {x[63:0], 64'd0};  o.lz_hi[2] = 1'b1; end
+    if (x[127:96] == 32'd0)  begin x = {x[95:0], 32'd0};  o.lz_hi[1] = 1'b1; end
+    if (x[127:112] == 16'd0) begin x = {x[111:0], 16'd0}; o.lz_hi[0] = 1'b1; end
+    o.x = x;
+    return o;
+  endfunction
+
+  function automatic fp_rnd_t fp_norm_s2(input fp_nrm1_t i);
     fp_rnd_t r;
-    fp_norm128_t n;
-    n = norm128(s.mag);
-    r.sign = s.sign;
-    r.zero = (s.mag == 128'd0);
-    r.exp = s.exp + 16'sd2 - $signed({9'd0, n.lz});
-    r.sig = n.v[127:64];
-    r.sticky = (n.v[63:0] != 64'd0);
+    logic [127:0] x;
+    logic [3:0]   lz_lo;
+    x = i.x;
+    lz_lo = 4'd0;
+    if (x[127:120] == 8'd0) begin x = {x[119:0], 8'd0}; lz_lo[3] = 1'b1; end
+    if (x[127:124] == 4'd0) begin x = {x[123:0], 4'd0}; lz_lo[2] = 1'b1; end
+    if (x[127:126] == 2'd0) begin x = {x[125:0], 2'd0}; lz_lo[1] = 1'b1; end
+    if (x[127] == 1'b0)     begin x = {x[126:0], 1'b0}; lz_lo[0] = 1'b1; end
+    r.sign   = i.sign;
+    r.zero   = i.zero;
+    r.exp    = i.exp + 16'sd2 - $signed({9'd0, i.lz_hi, lz_lo});
+    r.sig    = x[127:64];
+    r.sticky = (x[63:0] != 64'd0);
     return r;
+  endfunction
+
+  function automatic fp_rnd_t fp_norm(input fp_sum_t s);
+    return fp_norm_s2(fp_norm_s1(s));
   endfunction
 
   // ---------------------------------------------------------
@@ -562,33 +595,39 @@
   // 5 ROD (vfncvt.rod); 6/7 never reach here from the core
   // and behave as RTZ.
   // ---------------------------------------------------------
-  function automatic fp_eval_result_t fp_round(input fp_rnd_t ri, input logic d,
-                                               input logic [2:0] rm);
-    fp_eval_result_t r;
-    logic signed [15:0] emin, emax, bias, e, efield;
+  typedef struct packed {
+    logic               zero;
+    logic               sign;
+    logic               is_sub_in;
+    logic signed [15:0] exp;
+    logic [53:0]        kept_pre;
+    logic               round_up;
+    logic               inexact;
+    logic               uf;
+  } fp_rnd2_t;
+
+  function automatic fp_rnd2_t fp_round_s1(input fp_rnd_t ri, input logic d,
+                                           input logic [2:0] rm);
+    fp_rnd2_t o;
+    logic signed [15:0] emin, e;
     logic [15:0] total;
     logic [63:0] kept, sig_b, inc_b, sum_b, mask;
-    logic is_sub_in, carry_binade, is_norm_out;
-    logic guard, sticky, inexact, round_up, rtz, uf_carry_ok;
-    emax = d ? 16'sd1023 : 16'sd127;
+    logic guard, sticky, uf_carry_ok;
     emin = d ? -16'sd1022 : -16'sd126;
-    bias = emax;
-    r.flags = 5'd0;
-    rtz = (rm == 3'b001) || (rm == 3'b101) || (rm[2:1] == 2'b11);
-    if (ri.zero) begin
-      r.result = fp_zero(d, ri.sign);
-    end else begin
+    o = '0;
+    o.zero = ri.zero;
+    o.sign = ri.sign;
+    o.exp  = ri.exp;
+    if (!ri.zero) begin
       e = ri.exp;
-      is_sub_in = (e < emin);
-      // (64 - p) + (emin - e) = (-1011 - e) for D, (-86 - e) for S: one subtractor.
-      total = is_sub_in ? 16'((d ? -16'sd1011 : -16'sd86) - e)
-                        : (d ? 16'd11 : 16'd40);
+      o.is_sub_in = (e < emin);
+      total = o.is_sub_in ? 16'((d ? -16'sd1011 : -16'sd86) - e)
+                          : (d ? 16'd11 : 16'd40);
       if (total > 16'd64) begin
         kept = 64'd0;
         guard = 1'b0;
-        sticky = 1'b1;                     // sig is never zero here
+        sticky = 1'b1;
       end else if (total == 16'd64) begin
-        // everything drops; the MSB is the guard (half-ulp) bit
         kept = 64'd0;
         guard = ri.sig[63];
         sticky = (ri.sig[62:0] != 63'd0) | ri.sticky;
@@ -600,17 +639,16 @@
         mask = ~(~64'd0 << gpos);
         sticky = ri.sticky | ((ri.sig & mask) != 64'd0);
       end
-      inexact = guard | sticky;
+      o.kept_pre = kept[53:0];
+      o.inexact = guard | sticky;
       unique case (rm)
-        3'b000:  round_up = guard & (sticky | kept[0]);   // RNE
-        3'b010:  round_up = ri.sign & inexact;            // RDN
-        3'b011:  round_up = ~ri.sign & inexact;           // RUP
-        3'b100:  round_up = guard;                        // RMM
-        3'b101:  round_up = inexact & ~kept[0];           // ROD
-        default: round_up = 1'b0;                         // RTZ
+        3'b000:  o.round_up = guard & (sticky | kept[0]);   // RNE
+        3'b010:  o.round_up = ri.sign & o.inexact;          // RDN
+        3'b011:  o.round_up = ~ri.sign & o.inexact;         // RUP
+        3'b100:  o.round_up = guard;                        // RMM
+        3'b101:  o.round_up = o.inexact & ~kept[0];         // ROD
+        default: o.round_up = 1'b0;                         // RTZ
       endcase
-      // Tininess, Berkeley-style "after rounding" (matches Sail):
-      // p + xb = 63 (D) or 31 (S), so shifts are fixed wire slices!
       sig_b = d ? {1'b0, ri.sig[63:2], ri.sig[1] | ri.sig[0] | ri.sticky}
                 : {33'd0, ri.sig[63:34], (|ri.sig[33:0]) | ri.sticky};
       unique case (rm)
@@ -621,22 +659,41 @@
       endcase
       sum_b = sig_b + inc_b;
       uf_carry_ok = d ? ~sum_b[63] : ~sum_b[31];
-      if (inexact && is_sub_in && ((e < (emin - 16'sd1)) || uf_carry_ok))
-        r.flags[1] = 1'b1;                                 // UF
-      kept = kept + {63'd0, round_up};
-      // kept <= 2^p: carry into bit p or p-1 is a single bit check!
+      if (o.inexact && o.is_sub_in && ((e < (emin - 16'sd1)) || uf_carry_ok))
+        o.uf = 1'b1;
+    end
+    return o;
+  endfunction
+
+  function automatic fp_eval_result_t fp_round_s2(input fp_rnd2_t ri, input logic d,
+                                                  input logic [2:0] rm);
+    fp_eval_result_t r;
+    logic signed [15:0] emin, emax, bias, e, efield;
+    logic [53:0] kept;
+    logic carry_binade, is_norm_out, rtz;
+    emax = d ? 16'sd1023 : 16'sd127;
+    emin = d ? -16'sd1022 : -16'sd126;
+    bias = emax;
+    r.flags = 5'd0;
+    rtz = (rm == 3'b001) || (rm == 3'b101) || (rm[2:1] == 2'b11);
+    if (ri.zero) begin
+      r.result = fp_zero(d, ri.sign);
+    end else begin
+      e = ri.exp;
+      r.flags[1] = ri.uf;
+      r.flags[0] = ri.inexact;
+      kept = ri.kept_pre + {53'd0, ri.round_up};
       carry_binade = d ? kept[53] : kept[24];
       if (carry_binade) begin
         kept = kept >> 1;
         e = e + 16'sd1;
-      end else if (is_sub_in && (d ? kept[52] : kept[23])) begin
-        e = emin;   // promoted from subnormal to min normal
+      end else if (ri.is_sub_in && (d ? kept[52] : kept[23])) begin
+        e = emin;
       end
       is_norm_out = d ? kept[52] : kept[23];
-      r.flags[0] = inexact;                                // NX
       if (e > emax) begin
-        r.flags[2] = 1'b1;                                 // OF
-        r.flags[0] = 1'b1;                                 // NX
+        r.flags[2] = 1'b1;
+        r.flags[0] = 1'b1;
         r.result = (rtz || ((rm == 3'b010) && !ri.sign) ||
                     ((rm == 3'b011) && ri.sign))
                        ? fp_maxfin(d, ri.sign) : fp_inf(d, ri.sign);
@@ -650,5 +707,10 @@
       end
     end
     return r;
+  endfunction
+
+  function automatic fp_eval_result_t fp_round(input fp_rnd_t ri, input logic d,
+                                               input logic [2:0] rm);
+    return fp_round_s2(fp_round_s1(ri, d, rm), d, rm);
   endfunction
 

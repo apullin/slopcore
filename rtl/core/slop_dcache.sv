@@ -152,26 +152,44 @@ module slop_dcache import slop_cache_pkg::*; #(
   end
 
   // ---- Lookup ----
-  logic [WAYS-1:0]  hit_vec;
+  // r_valid_q captures valid_q[*][idx] on the exact clock edge that
+  // tag_rdata[*] samples tag SRAM, removing four 64:1 MUXF7/MUXF8
+  // trees from S_LOOKUP. hit_data uses a parallel one-hot AND-OR mux
+  // instead of waiting on the hit_way priority encoder.
+  logic [WAYS-1:0]  r_valid_q, hit_vec;
   logic             hit;
   logic [WAY_W-1:0] hit_way, victim;
   logic             any_invalid;
+  logic [63:0]      hit_data;
   always_comb begin
     hit_way = '0;
     victim = rr_q;
     any_invalid = 1'b0;
+    hit_data = 64'd0;
     for (int w = 0; w < int'(WAYS); w++) begin
-      hit_vec[w] = valid_q[w][r_idx] && (tag_rdata[w] == f_tag(r_addr_q));
+      hit_vec[w] = r_valid_q[w] && (tag_rdata[w] == f_tag(r_addr_q));
+      hit_data  |= {64{hit_vec[w]}} & data_rdata[w];
     end
     for (int w = int'(WAYS) - 1; w >= 0; w--) begin
       if (hit_vec[w]) hit_way = WAY_W'(w);
-      if (!valid_q[w][r_idx]) begin
+      if (!r_valid_q[w]) begin
         victim = WAY_W'(w);
         any_invalid = 1'b1;
       end
     end
   end
   assign hit = |hit_vec;
+`ifndef SYNTHESIS
+  logic hit_chk_live_q;
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) hit_chk_live_q <= 1'b0;
+    else begin
+      hit_chk_live_q <= 1'b1;
+      if (hit_chk_live_q && (state_q == S_LOOKUP) && !$onehot0(hit_vec))
+        $error("slop_dcache: multi-way hit_vec=%b", hit_vec);
+    end
+  end
+`endif
 
   // Dirty-bitmap priority encoders for fast DOP_CLEAN (FENCE.I):
   // skips clean sets and clean ways instead of scanning SETS x WAYS.
@@ -211,7 +229,7 @@ module slop_dcache import slop_cache_pkg::*; #(
                        (state_q == S_UNC_DONE) ||
                        (state_q == S_CLEAN_DONE);
   assign rsp_rdata_o = (state_q == S_UNC_DONE) ? unc_rdata_q
-                                              : data_rdata[hit_way];
+                                              : hit_data;
   always_comb begin
     req_ready_o = 1'b0;
     tag_en = '0;
@@ -308,6 +326,7 @@ module slop_dcache import slop_cache_pkg::*; #(
         valid_q[w] <= '0;
         dirty_q[w] <= '0;
       end
+      r_valid_q <= '0;
       victim_q <= '0;
       rr_q <= '0;
       vtag_q <= '0;
@@ -326,6 +345,8 @@ module slop_dcache import slop_cache_pkg::*; #(
             r_wdata_q <= req_wdata_i;
             r_be_q <= req_be_i;
             sc_set_q <= first_dirty_set;
+            for (int w = 0; w < int'(WAYS); w++)
+              r_valid_q[w] <= valid_q[w][f_idx(req_addr_i)];
           end
           if (req_valid_i) begin
             if (req_op_i == DOP_CLEAN)
@@ -343,7 +364,7 @@ module slop_dcache import slop_cache_pkg::*; #(
             vtag_q <= tag_rdata[victim];
             if (!any_invalid) rr_q <= (rr_q == WAY_W'(WAYS - 1)) ? '0 : rr_q + 1'b1;
             cnt_q <= '0;
-            state_q <= (valid_q[victim][r_idx] && dirty_q[victim][r_idx])
+            state_q <= (r_valid_q[victim] && dirty_q[victim][r_idx])
                        ? S_WB_RD : S_FILL_REQ;
           end
         end
@@ -391,7 +412,11 @@ module slop_dcache import slop_cache_pkg::*; #(
             end
           end
         end
-        S_REPLAY: state_q <= S_RD_NEXT;
+        S_REPLAY: begin
+          for (int w = 0; w < int'(WAYS); w++)
+            r_valid_q[w] <= valid_q[w][r_idx];
+          state_q <= S_RD_NEXT;
+        end
         S_RD: state_q <= S_LOOKUP;
         S_UNC_REQ: if (bus_req_ready_i) state_q <= S_UNC_RSP;
         S_UNC_RSP: begin

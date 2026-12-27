@@ -18,7 +18,8 @@ module ec_field (
 );
   logic [255:0] res, aa, bb, mm;
   logic signed [258:0] aa_m1, aa_m2;
-  logic         prep_q;
+  logic [256:0] sum_q, diff_q;
+  logic         prep_q, addsub_q, sub_op_q;
   logic [8:0]   cnt;
 
   // Parallel candidate sums: (2*res), (2*res - m), (2*res + a),
@@ -44,19 +45,38 @@ module ec_field (
     if (!rst_n) begin
       busy <= 1'b0; done <= 1'b0; result <= '0; res <= '0;
       aa <= '0; bb <= '0; mm <= '0; aa_m1 <= '0; aa_m2 <= '0;
-      prep_q <= 1'b0; cnt <= '0;
+      sum_q <= '0; diff_q <= '0;
+      prep_q <= 1'b0; addsub_q <= 1'b0; sub_op_q <= 1'b0; cnt <= '0;
     end else if (start && !busy) begin
       aa <= a; bb <= b; mm <= mod; done <= 1'b0;
       if (op == 2'd2) begin
         busy <= 1'b1; prep_q <= 1'b1; res <= '0; cnt <= '0;
-      end else if (op == 2'd0) begin
-        // add: compute directly against the input modulus
-        result <= (({1'b0, a} + {1'b0, b}) >= {1'b0, mod}) ?
-                  (a + b - mod) : (a + b);
-        done <= 1'b1;
       end else begin
-        result <= (a >= b) ? (a - b) : (a + mod - b);
+`ifdef SLOP_FPGA_TIMING
+        busy     <= 1'b1;
+        addsub_q <= 1'b1;
+        sub_op_q <= (op != 2'd0);
+        sum_q    <= {1'b0, a} + {1'b0, b};
+        diff_q   <= {1'b0, a} - {1'b0, b};
+`else
+        if (op == 2'd0) begin
+          // add: compute directly against the input modulus
+          result <= (({1'b0, a} + {1'b0, b}) >= {1'b0, mod}) ?
+                    (a + b - mod) : (a + b);
+        end else begin
+          result <= (a >= b) ? (a - b) : (a + mod - b);
+        end
         done <= 1'b1;
+`endif
+      end
+    end else if (busy && addsub_q) begin
+      addsub_q <= 1'b0;
+      busy     <= 1'b0;
+      done     <= 1'b1;
+      if (!sub_op_q) begin
+        result <= (sum_q >= {1'b0, mm}) ? 256'(sum_q - {1'b0, mm}) : sum_q[255:0];
+      end else begin
+        result <= !diff_q[256] ? diff_q[255:0] : 256'(diff_q + {1'b0, mm});
       end
     end else if (busy && prep_q) begin
       prep_q <= 1'b0;

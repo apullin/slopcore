@@ -20,8 +20,10 @@ module slop_crypto_bridge (
     output wire [63:0] rdata_o,
     output wire        stall_o
 );
-  typedef enum logic [1:0] {IDLE, RD, WR} state_t;
-  state_t state_q;
+  typedef enum logic [2:0] {IDLE, REQ_RD, REQ_WR, RD, WR} state_t;
+  state_t      state_q;
+  logic [7:0]  addr_q;
+  logic [31:0] wdata_q;
 
   logic [31:0] axi_rdata;
   logic [1:0]  axi_bresp, axi_rresp;
@@ -39,25 +41,27 @@ module slop_crypto_bridge (
   logic rd_done, wr_done;
   assign rd_done = (state_q == RD) && axi_rvalid;
   assign wr_done = (state_q == WR) && axi_bvalid;
-  assign stall_o = (state_q == IDLE && (req_rd || req_wr)) ||
-                   (state_q == RD && !axi_rvalid) ||
-                   (state_q == WR && !axi_bvalid);
-  assign rdata_o = addr_i[2] ? {axi_rdata, 32'd0}
-                              : {32'd0, axi_rdata};
+  assign stall_o = ((state_q == IDLE) && (req_rd || req_wr)) ||
+                   (state_q == REQ_RD) ||
+                   (state_q == REQ_WR) ||
+                   ((state_q == RD) && !axi_rvalid) ||
+                   ((state_q == WR) && !axi_bvalid);
+  assign rdata_o = addr_q[2] ? {axi_rdata, 32'd0}
+                             : {32'd0, axi_rdata};
 
   slop_crypto_top u_crypto (
       .clk(clk_i), .rst_n(rst_ni),
-      .s_axi_awaddr(addr_i),
-      .s_axi_awvalid(state_q == IDLE && req_wr),
+      .s_axi_awaddr(addr_q),
+      .s_axi_awvalid(state_q == REQ_WR),
       .s_axi_awready(axi_awready),
-      .s_axi_wdata(addr_i[2] ? wdata_i[63:32] : wdata_i[31:0]),
-      .s_axi_wvalid(state_q == IDLE && req_wr),
+      .s_axi_wdata(wdata_q),
+      .s_axi_wvalid(state_q == REQ_WR),
       .s_axi_wready(axi_wready),
       .s_axi_bresp(axi_bresp),
       .s_axi_bvalid(axi_bvalid),
       .s_axi_bready(state_q == WR),
-      .s_axi_araddr(addr_i),
-      .s_axi_arvalid(state_q == IDLE && req_rd),
+      .s_axi_araddr(addr_q),
+      .s_axi_arvalid(state_q == REQ_RD),
       .s_axi_arready(axi_arready),
       .s_axi_rdata(axi_rdata),
       .s_axi_rresp(axi_rresp),
@@ -72,12 +76,22 @@ module slop_crypto_bridge (
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       state_q <= IDLE;
+      addr_q  <= 8'd0;
+      wdata_q <= 32'd0;
     end else begin
       unique case (state_q)
         IDLE: begin
-          if (req_rd && axi_arready) state_q <= RD;
-          else if (req_wr && axi_awready) state_q <= WR;
+          if (req_rd) begin
+            addr_q  <= addr_i;
+            state_q <= REQ_RD;
+          end else if (req_wr) begin
+            addr_q  <= addr_i;
+            wdata_q <= addr_i[2] ? wdata_i[63:32] : wdata_i[31:0];
+            state_q <= REQ_WR;
+          end
         end
+        REQ_RD: if (axi_arready) state_q <= RD;
+        REQ_WR: if (axi_awready) state_q <= WR;
         RD: if (rd_done) state_q <= IDLE;
         WR: if (wr_done) state_q <= IDLE;
         default: state_q <= IDLE;

@@ -94,6 +94,25 @@ module slop_cpu import slop_cache_pkg::*; #(
   logic [1:0]  dreq_op;
   logic [7:0]  dreq_be;
 
+  logic irq_m_ext_in, irq_s_ext_in;
+  if (FPGA_TIMING) begin : g_ext_irq_reg
+    logic irq_m_ext_q, irq_s_ext_q;
+    always_ff @(posedge clk_i or negedge rst_ni) begin
+      if (!rst_ni) begin
+        irq_m_ext_q <= 1'b0;
+        irq_s_ext_q <= 1'b0;
+      end else begin
+        irq_m_ext_q <= irq_m_ext_i;
+        irq_s_ext_q <= irq_s_ext_i;
+      end
+    end
+    assign irq_m_ext_in = irq_m_ext_q;
+    assign irq_s_ext_in = irq_s_ext_q;
+  end else begin : g_ext_irq_comb
+    assign irq_m_ext_in = irq_m_ext_i;
+    assign irq_s_ext_in = irq_s_ext_i;
+  end
+
   slop_core u_core (
       .clk_i          (clk_i),
       .rst_ni         (rst_ni),
@@ -120,9 +139,9 @@ module slop_cpu import slop_cache_pkg::*; #(
       .trap_halt_i    (trap_halt_i),
       .irq_m_timer_i  (irq_m_timer_i),
       .irq_m_soft_i   (irq_m_soft_i),
-      .irq_m_ext_i    (irq_m_ext_i),
+      .irq_m_ext_i    (irq_m_ext_in),
       .irq_s_timer_i  (irq_s_timer_i),
-      .irq_s_ext_i    (irq_s_ext_i)
+      .irq_s_ext_i    (irq_s_ext_in)
   );
 
   assign dbg_st_valid_o = dreq_valid && dreq_ready && (dreq_op == DOP_STORE);

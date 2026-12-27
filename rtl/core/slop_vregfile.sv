@@ -179,10 +179,20 @@ module slop_vregfile import slop_cache_pkg::VRF_OREG; (
   logic [63:0] byp_data_q [3];
 
   for (genvar p = 0; p < 3; p++) begin : g_port
+    logic bank_re;
     assign coll[p] = re[p] && we_i && (waddr_i == raddr[p]);
+`ifdef SLOP_SRAM_FAKERAM45
+    assign bank_re = re[p] && !coll[p];
+`elsif SLOP_SRAM_SKY130
+    assign bank_re = re[p] && !coll[p];
+`else
+    // Behavioural / FPGA BRAM: a full-word write collision is overridden
+    // by byp_q, so ENARDEN does not need to wait on we_i && addr match.
+    assign bank_re = re[p];
+`endif
     slop_vrf_bank u_bank (
         .clk_i   (clk_i),
-        .re_i    (re[p] && !coll[p]),
+        .re_i    (bank_re),
         .raddr_i (raddr[p]),
         .rdata_o (ram_q[p]),
         .we_i    (we_i),
@@ -207,32 +217,34 @@ module slop_vregfile import slop_cache_pkg::VRF_OREG; (
 `endif
   end
 
-  // Replica output with the full-word bypass applied (the read
-  // data in the cycle after the read).
-  logic [63:0] rd1 [3];
-  for (genvar p = 0; p < 3; p++) begin : g_rd1
-    assign rd1[p] = byp_q[p] ? byp_data_q[p] : ram_q[p];
-  end
   if (VRF_OREG) begin : g_oreg
-    logic [2:0]  ld;
-    logic [63:0] out_q [3];
+    // Register ram_q directly into ram_out_q (no pre-mux) so FPGA
+    // synthesis merges ram_out_q into RAMB36E2 DOA_REG/DOB_REG, and
+    // pipeline byp_q/byp_data_q in parallel under the same ld enable.
+    logic [2:0]  ld, byp2_q;
+    logic [63:0] ram_out_q [3];
+    logic [63:0] byp2_data_q [3];
     assign ld = {ld_c_i, ld_b_i, ld_a_i};
     always_ff @(posedge clk_i) begin
       for (int p = 0; p < 3; p++) begin
-        if (ld[p]) out_q[p] <= rd1[p];
+        if (ld[p]) begin
+          ram_out_q[p]   <= ram_q[p];
+          byp2_q[p]      <= byp_q[p];
+          byp2_data_q[p] <= byp_data_q[p];
+        end
       end
     end
-    assign rdata_a_o = out_q[0];
-    assign rdata_b_o = out_q[1];
-    assign rdata_c_o = out_q[2];
+    assign rdata_a_o = byp2_q[0] ? byp2_data_q[0] : ram_out_q[0];
+    assign rdata_b_o = byp2_q[1] ? byp2_data_q[1] : ram_out_q[1];
+    assign rdata_c_o = byp2_q[2] ? byp2_data_q[2] : ram_out_q[2];
   end else begin : g_noreg
     /* verilator lint_off UNUSEDSIGNAL */
     logic unused_ld;
     assign unused_ld = ld_a_i ^ ld_b_i ^ ld_c_i;
     /* verilator lint_on UNUSEDSIGNAL */
-    assign rdata_a_o = rd1[0];
-    assign rdata_b_o = rd1[1];
-    assign rdata_c_o = rd1[2];
+    assign rdata_a_o = byp_q[0] ? byp_data_q[0] : ram_q[0];
+    assign rdata_b_o = byp_q[1] ? byp_data_q[1] : ram_q[1];
+    assign rdata_c_o = byp_q[2] ? byp_data_q[2] : ram_q[2];
   end
 
   // v0 shadow (register 0 = words 0..7).

@@ -107,7 +107,11 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   logic        trap_fire, trap_take;
   logic [63:0] trap_target;
   logic [1:0]  trap_priv_unused;
-  logic        pmp_allow_fetch, pmp_allow_data, pmp_allow_walk;
+  logic        pmp_raw_fetch, pmp_raw_fpa, pmp_raw_data, pmp_raw_walk;
+  logic        pmp_unif_a, pmp_unif_b, pmp_unif_c;
+  logic        pmp_allow_fetch, fpa_allow, pmp_allow_data, pmp_allow_walk;
+  logic        if_pmp_wait, fpa_pmp_wait, mem_pmp_wait, walk_pmp_wait;
+  logic        boot_hold, if_redirect, if_consume;
 
   // MMU (instantiated after MEM; signals declared here for IF)
   logic [63:0] mmu_if_pa, mmu_d_pa;
@@ -158,7 +162,8 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   // (ASIC libraries have no async-load D flop).
   logic [63:0] pc_r;
   logic        boot_q;
-  assign pc_q = boot_q ? boot_pc_i : pc_r;
+  assign boot_hold = FPGA_TIMING && boot_q;
+  assign pc_q = FPGA_TIMING ? pc_r : (boot_q ? boot_pc_i : pc_r);
   logic        stall, lu_stall, csr_stall;  // ID waits: load-use, CSR write
   logic        flush;
   logic [63:0] redirect_pc;
@@ -177,8 +182,9 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   // independently, with tval naming the second half's address.
   logic        straddle_q;
   logic [15:0] straddle_lo_q;
+  logic [63:0] straddle_va_q;
   logic [63:0] fetch_va;
-  assign fetch_va = straddle_q ? (pc_q + 64'd2)
+  assign fetch_va = straddle_q ? straddle_va_q
                                : {pc_q[63:2], 2'b00};
   // Physical addresses are 56 bits: an untranslated (M-mode /
   // Bare) address at or above 2^56 access-faults. Translated
@@ -186,11 +192,12 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   // mmu_if_ok: while a walk is in flight if_pa_o still carries
   // the raw VA, which may be a high canonical address.
   logic fetch_pa_illegal;
-  assign fetch_pa_illegal = mmu_if_ok && |mmu_if_pa[63:56];
+  assign fetch_pa_illegal = !boot_hold && mmu_if_ok && |mmu_if_pa[63:56];
   // IALIGN=16 (C extension): only translation and PMP faults
   // remain at fetch.
-  assign fetch_fault = mmu_if_fault || fetch_pa_illegal ||
-                       (mmu_if_ok && !pmp_allow_fetch);
+  assign fetch_fault = !boot_hold &&
+                       (mmu_if_fault || fetch_pa_illegal ||
+                        (mmu_if_ok && !if_pmp_wait && !pmp_allow_fetch));
   assign fetch_cause = mmu_if_fault ?
       (mmu_if_fault_guest ? 64'd20 :
        mmu_if_fault_page ? 64'd12 : 64'd1) : 64'd1;
@@ -230,38 +237,44 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   logic [31:0] fetch_word;
   assign need_slot = straddle_q && pc_q[2];
   assign need_w1 = straddle_q ? !pc_q[2] : pc_q[2];
-  assign fetch_word_ok = fb_v[need_slot][need_w1];
+  assign fetch_word_ok = FPGA_TIMING ? need_held : fb_v[need_slot][need_w1];
   assign need_held = fb_v_q[need_slot][need_w1];
-  assign fetch_word = need_w1 ? fb_d[need_slot][63:32] : fb_d[need_slot][31:0];
+  assign fetch_word = FPGA_TIMING
+      ? (need_w1 ? fb_q[need_slot][63:32] : fb_q[need_slot][31:0])
+      : (need_w1 ? fb_d[need_slot][63:32] : fb_d[need_slot][31:0]);
   assign same_page = (pc_q[11:3] != 9'h1FF);
   // A translation miss, or a translated (non-faulting) fetch
   // whose word has not arrived yet.
-  assign fetch_stall = !fetch_fault && !(mmu_if_ok && fetch_word_ok);
+  assign fetch_stall = boot_hold ||
+                       (!fetch_fault && !(mmu_if_ok && !if_pmp_wait && fetch_word_ok));
 
   // PMP verdict for the whole doubleword of each slot, from a
   // registered address: slot 0 first, then slot 1. A verdict is
   // usable in the cycle it is computed and then kept.
   logic [60:0] fpa_q;
-  logic        fpa_v_q, fpa_slot_q, fpa_allow;
+  logic        fpa_v_q, fpa_slot_q;
   logic [1:0]  fp_known_q, fp_ok_q, fp_known, fp_ok;
   logic        fpa_set, fpa_slot;
   always_comb begin
     fp_known = fp_known_q;
     fp_ok = fp_ok_q;
-    if (fpa_v_q) begin
+    if (fpa_v_q && !fpa_pmp_wait) begin
       fp_known[fpa_slot_q] = 1'b1;
       fp_ok[fpa_slot_q] = fpa_allow;
     end
   end
   assign fpa_slot = fp_known[0];
-  assign fpa_set = mmu_if_ok && !fetch_fault && !straddle_q &&
+  assign fpa_set = !boot_hold && mmu_if_ok && !if_pmp_wait && !fpa_pmp_wait &&
+                   !fetch_fault && !straddle_q &&
                    (!fp_known[0] || (!fp_known[1] && same_page));
 
   logic ifq_demand, ifq_ahead, bp_taken;
-  assign ifq_demand = mmu_if_ok && !fetch_fault && !need_held;
-  assign ifq_ahead = mmu_if_ok && !fetch_fault && need_held && !straddle_q &&
+  assign ifq_demand = !boot_hold && mmu_if_ok && !if_pmp_wait && !fetch_fault && !need_held;
+  assign ifq_ahead = !boot_hold && mmu_if_ok && !if_pmp_wait && !fetch_fault &&
+                     need_held && !straddle_q &&
                      (fb_v_q[1] == 2'b00) && fb_wide_q && same_page &&
-                     fp_known[1] && fp_ok[1] && !(fetch_word_ok && bp_taken);
+                     fp_known[1] && fp_ok[1] &&
+                     (FPGA_TIMING ? 1'b1 : !(fetch_word_ok && bp_taken));
   assign ireq_valid_o = (ifq_demand || ifq_ahead) && !ifq_pend_q && !fencei_block;
   assign ireq_addr_o = need_held ? {mmu_if_pa[63:12], pc_q[11:3] + 9'd1, 3'b000}
                                  : mmu_if_pa;
@@ -280,9 +293,12 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   // page), with the PMP allowing that whole doubleword.
   logic        split_ok;
   logic [15:0] split_hi;
-  assign split_ok = pc_q[2] ? (fb_v[1][0] && same_page && fp_known[1] && fp_ok[1])
-                            : (fb_v[0][1] && fp_known[0] && fp_ok[0]);
-  assign split_hi = pc_q[2] ? fb_d[1][15:0] : fb_d[0][47:32];
+  assign split_ok = pc_q[2]
+      ? ((FPGA_TIMING ? fb_v_q[1][0] : fb_v[1][0]) && same_page && fp_known[1] && fp_ok[1])
+      : ((FPGA_TIMING ? fb_v_q[0][1] : fb_v[0][1]) && fp_known[0] && fp_ok[0]);
+  assign split_hi = pc_q[2]
+      ? (FPGA_TIMING ? fb_q[1][15:0] : fb_d[1][15:0])
+      : (FPGA_TIMING ? fb_q[0][47:32] : fb_d[0][47:32]);
   assign straddle_enter = !straddle_q && parcel_long && pc_q[1] &&
                           !split_ok && !fetch_fault && !fetch_stall;
   slop_rvc u_rvc (
@@ -302,7 +318,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
       fetch_rvc = 1'b0;
     end
   end
-  assign fetch_tval = straddle_q ? (pc_q + 64'd2) : pc_q;
+  assign fetch_tval = straddle_q ? straddle_va_q : pc_q;
 
   // Branch prediction (#57), on the instruction IF is about to hand to
   // ID: a conditional branch by a table of 64 two-bit counters, a JAL
@@ -438,6 +454,13 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   logic        idex_rvc_q;
   logic        idex_pred_q;
   logic [63:0] idex_ptgt_q;
+  logic [63:0] idex_link_q;
+  logic        idex_fwd_m1_q, idex_fwd_w1_q, idex_fwd_m2_q, idex_fwd_w2_q;
+  logic        idex_ffwd_m1_q, idex_ffwd_w1_q;
+  logic        idex_ffwd_m2_q, idex_ffwd_w2_q;
+  logic        idex_ffwd_m3_q, idex_ffwd_w3_q;
+  logic [63:0] ifid_link;
+  assign ifid_link = ifid_pc_q + (ifid_rvc_q ? 64'd2 : 64'd4);
 
   // FP sources of the ID instruction (from the decoder ctrl).
   logic [4:0] id_rs3;
@@ -446,8 +469,26 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   // are its privilege level; user CSRs cannot change an interrupt).
   assign csr_stall = ifid_valid_q && ex_csr_write && (idex_imm_q[9:8] != 2'b00) &&
                      !csr_fetch_ctx;
+  logic fast_uses_rs2, fast_fp_rs1, fast_fp_rs2, fast_fp_rs3, lu_stall_orig;
+  assign fast_uses_rs2 = (id_opcode == 7'b0110011) ||  // OP
+                         (id_opcode == 7'b0111011) ||  // OP-32
+                         (id_opcode == 7'b0100011) ||  // STORE
+                         (id_opcode == 7'b1100011) ||  // BRANCH
+                         (id_opcode == 7'b0101111) ||  // AMO/SC
+                         ((id_opcode == 7'b1110011) && (ifid_instr_q[14:12] == 3'b100)) ||  // HLV/HSV
+                         (((id_opcode == 7'b0000111) || (id_opcode == 7'b0100111)) &&
+                          (ifid_instr_q[27:26] == 2'b10)) ||  // strided VLS
+                         ((id_opcode == 7'b1010111) && (ifid_instr_q[14:12] == 3'b111) &&
+                          (ifid_instr_q[31:30] == 2'b10));    // vsetvl
+  assign fast_fp_rs3   = (id_opcode[6:4] == 3'b100) && (id_opcode[1:0] == 2'b11);  // MADD..NMADD
+  assign fast_fp_rs1   = (id_opcode == 7'b1010011) ||  // OP-FP
+                         fast_fp_rs3 ||
+                         ((id_opcode == 7'b1010111) && (ifid_instr_q[14:12] == 3'b101));  // OPFVF
+  assign fast_fp_rs2   = (id_opcode == 7'b1010011) ||  // OP-FP
+                         fast_fp_rs3 ||
+                         ((id_opcode == 7'b0100111) && (ifid_instr_q[14:13] == 2'b01));   // FSW/FSD
   assign stall = lu_stall || csr_stall;
-  assign lu_stall = idex_valid_q && idex_ctrl_q.mem_read &&
+  assign lu_stall_orig = idex_valid_q && idex_ctrl_q.mem_read &&
                  !idex_exc_q && ifid_valid_q && !ifid_exc_q &&
                  ((!idex_ctrl_q.fp_rd && (idex_rd_q != 5'd0) &&
                    ((id_uses_rs1 && (idex_rd_q == id_rs1)) ||
@@ -458,6 +499,22 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
                     (id_ctrl.fp_op && id_ctrl.fpu_op >= 5'd12 &&
                      id_ctrl.fpu_op <= 5'd15 &&
                      (idex_rd_q == id_rs3)))));
+  assign lu_stall = FPGA_TIMING
+      ? (idex_valid_q && idex_ctrl_q.mem_read &&
+         !idex_exc_q && ifid_valid_q && !ifid_exc_q &&
+         ((!idex_ctrl_q.fp_rd && (idex_rd_q != 5'd0) &&
+           ((id_uses_rs1 && (idex_rd_q == id_rs1)) ||
+            (fast_uses_rs2 && (idex_rd_q == id_rs2)))) ||
+          (idex_ctrl_q.fp_rd &&
+           ((fast_fp_rs1 && (idex_rd_q == id_rs1)) ||
+            (fast_fp_rs2 && (idex_rd_q == id_rs2)) ||
+            (fast_fp_rs3 && (idex_rd_q == id_rs3))))))
+      : lu_stall_orig;
+`ifdef SYNTHESIS
+  /* verilator lint_off UNUSEDSIGNAL */
+  wire unused_lu_orig = lu_stall_orig;
+  /* verilator lint_on UNUSEDSIGNAL */
+`endif
 
   // ------------------------------------------------------------
   // EX stage
@@ -484,6 +541,9 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   logic [4:0]    exmem_vs2_q;       // index group register (indexed LS)
   logic [63:0]   exmem_vec_stride_q; // stride scalar (strided LS)
   logic [2:0]    exmem_vec_nf_q;    // nf field (whole-register LS)
+  logic [2:0]    exmem_vls_eew_q;
+  logic          exmem_mem_op_q, exmem_vls_op_q, exmem_vls_idx_q, exmem_vls_nidx_q;
+  logic          exmem_mem_sz8_q, exmem_vls_whole8_q;
   logic [4:0]  exmem_rd_q;
   logic        exmem_exc_q, exmem_gva_q;
   logic [63:0] exmem_cause_q, exmem_tval_q, exmem_gpa_q;
@@ -549,30 +609,12 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
 
   logic [63:0] ex_frs1, ex_frs2, ex_frs3;
   always_comb begin
-    if (exmem_valid_q && exmem_ctrl_q.fp_rd &&
-        !exmem_ctrl_q.mem_read && !exmem_exc_q &&
-        (exmem_rd_q == idex_rs1_addr_q))
-      ex_frs1 = exmem_result_q;
-    else if (wb_fp_write && (memwb_rd_q == idex_rs1_addr_q))
-      ex_frs1 = memwb_result_q;
-    else
-      ex_frs1 = idex_frs1_q;
-    if (exmem_valid_q && exmem_ctrl_q.fp_rd &&
-        !exmem_ctrl_q.mem_read && !exmem_exc_q &&
-        (exmem_rd_q == idex_rs2_addr_q))
-      ex_frs2 = exmem_result_q;
-    else if (wb_fp_write && (memwb_rd_q == idex_rs2_addr_q))
-      ex_frs2 = memwb_result_q;
-    else
-      ex_frs2 = idex_frs2_q;
-    if (exmem_valid_q && exmem_ctrl_q.fp_rd &&
-        !exmem_ctrl_q.mem_read && !exmem_exc_q &&
-        (exmem_rd_q == idex_rs3_addr_q))
-      ex_frs3 = exmem_result_q;
-    else if (wb_fp_write && (memwb_rd_q == idex_rs3_addr_q))
-      ex_frs3 = memwb_result_q;
-    else
-      ex_frs3 = idex_frs3_q;
+    ex_frs1 = (idex_ffwd_m1_q && !exmem_exc_q) ? exmem_result_q :
+              (idex_ffwd_w1_q && !memwb_exc_q) ? memwb_result_q : idex_frs1_q;
+    ex_frs2 = (idex_ffwd_m2_q && !exmem_exc_q) ? exmem_result_q :
+              (idex_ffwd_w2_q && !memwb_exc_q) ? memwb_result_q : idex_frs2_q;
+    ex_frs3 = (idex_ffwd_m3_q && !exmem_exc_q) ? exmem_result_q :
+              (idex_ffwd_w3_q && !memwb_exc_q) ? memwb_result_q : idex_frs3_q;
   end
 
   assign id_rs1_val = (wb_write && (memwb_rd_q != 5'd0) &&
@@ -580,27 +622,56 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   assign id_rs2_val = (wb_write && (memwb_rd_q != 5'd0) &&
                        (memwb_rd_q == id_rs2)) ? memwb_result_q : rf_rs2;
 
+`ifndef SYNTHESIS
+  logic [63:0] ref_rs1, ref_rs2, ref_frs1, ref_frs2, ref_frs3;
   always_comb begin
     if (exmem_valid_q && exmem_ctrl_q.reg_write && !exmem_ctrl_q.mem_read &&
-        !exmem_exc_q && (exmem_rd_q != 5'd0) &&
-        (exmem_rd_q == idex_rs1_addr_q)) begin
-      ex_rs1 = exmem_result_q;
-    end else if (wb_write && (memwb_rd_q != 5'd0) &&
-                 (memwb_rd_q == idex_rs1_addr_q)) begin
-      ex_rs1 = memwb_result_q;
-    end else begin
-      ex_rs1 = idex_rs1_q;
-    end
+        !exmem_exc_q && (exmem_rd_q != 5'd0) && (exmem_rd_q == idex_rs1_addr_q))
+      ref_rs1 = exmem_result_q;
+    else if (wb_write && (memwb_rd_q != 5'd0) && (memwb_rd_q == idex_rs1_addr_q))
+      ref_rs1 = memwb_result_q;
+    else
+      ref_rs1 = idex_rs1_q;
+
     if (exmem_valid_q && exmem_ctrl_q.reg_write && !exmem_ctrl_q.mem_read &&
-        !exmem_exc_q && (exmem_rd_q != 5'd0) &&
-        (exmem_rd_q == idex_rs2_addr_q)) begin
-      ex_rs2 = exmem_result_q;
-    end else if (wb_write && (memwb_rd_q != 5'd0) &&
-                 (memwb_rd_q == idex_rs2_addr_q)) begin
-      ex_rs2 = memwb_result_q;
-    end else begin
-      ex_rs2 = idex_rs2_q;
-    end
+        !exmem_exc_q && (exmem_rd_q != 5'd0) && (exmem_rd_q == idex_rs2_addr_q))
+      ref_rs2 = exmem_result_q;
+    else if (wb_write && (memwb_rd_q != 5'd0) && (memwb_rd_q == idex_rs2_addr_q))
+      ref_rs2 = memwb_result_q;
+    else
+      ref_rs2 = idex_rs2_q;
+
+    if (exmem_valid_q && exmem_ctrl_q.fp_rd && !exmem_ctrl_q.mem_read &&
+        !exmem_exc_q && (exmem_rd_q == idex_rs1_addr_q))
+      ref_frs1 = exmem_result_q;
+    else if (wb_fp_write && (memwb_rd_q == idex_rs1_addr_q))
+      ref_frs1 = memwb_result_q;
+    else
+      ref_frs1 = idex_frs1_q;
+
+    if (exmem_valid_q && exmem_ctrl_q.fp_rd && !exmem_ctrl_q.mem_read &&
+        !exmem_exc_q && (exmem_rd_q == idex_rs2_addr_q))
+      ref_frs2 = exmem_result_q;
+    else if (wb_fp_write && (memwb_rd_q == idex_rs2_addr_q))
+      ref_frs2 = memwb_result_q;
+    else
+      ref_frs2 = idex_frs2_q;
+
+    if (exmem_valid_q && exmem_ctrl_q.fp_rd && !exmem_ctrl_q.mem_read &&
+        !exmem_exc_q && (exmem_rd_q == idex_rs3_addr_q))
+      ref_frs3 = exmem_result_q;
+    else if (wb_fp_write && (memwb_rd_q == idex_rs3_addr_q))
+      ref_frs3 = memwb_result_q;
+    else
+      ref_frs3 = idex_frs3_q;
+  end
+`endif
+
+  always_comb begin
+    ex_rs1 = (idex_fwd_m1_q && !exmem_exc_q) ? exmem_result_q :
+             (idex_fwd_w1_q && !memwb_exc_q) ? memwb_result_q : idex_rs1_q;
+    ex_rs2 = (idex_fwd_m2_q && !exmem_exc_q) ? exmem_result_q :
+             (idex_fwd_w2_q && !memwb_exc_q) ? memwb_result_q : idex_rs2_q;
   end
 
   assign alu_a = idex_ctrl_q.alu_a_pc ? idex_pc_q : ex_rs1;
@@ -636,11 +707,15 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   // vector, FP and M decode classes are disjoint), but the netlist
   // form also carries the CSR checks and, through them, MEM's
   // exception/stall verdict into the FPU and M unit.
+  logic bext_req, bext_done_q;
+  logic [63:0] bext_raw;
+  assign bext_req = FPGA_TIMING && idex_valid_q && idex_ctrl_q.bext && !idex_exc_q;
   assign fpu_req = idex_valid_q && idex_ctrl_q.fp_op && !idex_exc_q &&
                    !fp_illegal;
   assign muldiv_req = idex_valid_q && idex_ctrl_q.muldiv && !idex_exc_q;
   assign ex_mc_busy = (fpu_req && !fpu_done) ||
-                      (muldiv_req && !muldiv_done);
+                      (muldiv_req && !muldiv_done) ||
+                      (bext_req && !bext_done_q);
   // EX holds for a busy multi-cycle unit or the vector unit.
   // The vector unit keeps its own start/ack handshake. It and
   // a scalar FP op only ever serve the instruction in EX
@@ -653,7 +728,11 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
                       ((idex_imm_q[11:0] == 12'hB02) || (idex_imm_q[11:0] == 12'hC02) ||
                        (idex_imm_q[11:0] == 12'h320)) &&
                       (exmem_valid_q || memwb_valid_q);
-  assign ex_hold = vec_ex_stall || ex_mc_busy || ex_ir_wait;
+  logic ex_fence_wait;
+  assign ex_fence_wait = FPGA_TIMING && idex_valid_q &&
+                         (idex_ctrl_q.sfence || idex_ctrl_q.hfence) &&
+                         !idex_exc_q && (exmem_valid_q || memwb_valid_q);
+  assign ex_hold = vec_ex_stall || ex_mc_busy || ex_ir_wait || ex_fence_wait;
   // EX contents move to EX/MEM this cycle.
   assign ex_advance = !trap_take && !freeze && !mem_stall && !ex_hold;
 
@@ -667,7 +746,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   logic [63:0] vfpu_a, vfpu_b, vfpu_c;
   logic [1:0]  vfpu_aux;
   logic        vec_busy;
-  slop_fpu u_fpu (
+  slop_fpu #(.FPGA_TIMING(FPGA_TIMING)) u_fpu (
       .clk_i     (clk_i),
       .rst_ni    (rst_ni),
       .req_i     (vec_busy ? vfpu_req : fpu_req),
@@ -732,7 +811,8 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   /* verilator lint_on UNUSEDSIGNAL */
   logic [63:0]   csr_vl, csr_vstart, csr_vset_vl;
   logic [63:0]   vec_scalar;
-  logic          vec_illegal, vec_align_bad;
+  logic          vec_illegal, vec_illegal_raw, vec_align_bad;
+  logic          vec_leg_req, vec_leg_done_q, vec_ill_q;
   logic          ex_vstart0_op;  // illegal when vstart != 0
   logic [2:0]    vec_wlmul;
   logic [63:0]   vset_avl, vset_vtype_raw, vec_vlmax;
@@ -741,25 +821,37 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   logic [4:0]    vec_fflags;
   logic          vec_unit_op, vec_done, vec_start, vec_commit;
   logic          vls_is;  // MEM holds a vector load/store
+  assign vec_leg_req = FPGA_TIMING && idex_valid_q && !idex_exc_q &&
+                       idex_ctrl_q.vec && !idex_ctrl_q.vset;
+  if (FPGA_TIMING) begin : g_vec_leg
+    always_ff @(posedge clk_i or negedge rst_ni) begin
+      if (!rst_ni) begin
+        vec_leg_done_q <= 1'b0;
+        vec_ill_q      <= 1'b0;
+      end else if (trap_take || !vec_leg_req || (vec_leg_done_q && ex_advance)) begin
+        vec_leg_done_q <= 1'b0;
+      end else if (!vec_leg_done_q && !vls_is) begin
+        vec_leg_done_q <= 1'b1;
+        vec_ill_q      <= vec_illegal_raw;
+      end
+    end
+  end else begin : g_vec_leg_off
+    assign vec_leg_done_q = 1'b1;
+    assign vec_ill_q      = 1'b0;
+  end
   // EX holds an instruction the vector unit executes.
   assign vec_unit_op = idex_valid_q && idex_ctrl_q.vec &&
                        !idex_ctrl_q.vset &&
                        !idex_ctrl_q.mem_read && !idex_ctrl_q.mem_write &&
-                       !idex_exc_q && !vec_illegal;
+                       !idex_exc_q && (!FPGA_TIMING || vec_leg_done_q) &&
+                       !vec_illegal;
   assign vec_start = vec_unit_op && !vec_busy && !trap_fire &&
                      !mem_exc && !mem_stall && !vls_is;
-  // A CSR access or vset in EX is held for as long as a
-  // vector load/store occupies MEM (the whole pipeline is
-  // frozen by mem_stall until its last cycle anyway; this
-  // adds that last cycle), so it observes the vstart/vl
-  // updates that commit on the load/store's final edge. So is
-  // an op whose legality depends on vstart (ex_vstart0_op): a
-  // legal one waits for vec_start anyway, but one judged
-  // illegal on the old vstart must not trap on it.
-  assign vec_ex_stall = (vec_unit_op && !vec_done) ||
+  assign vec_ex_stall = (vec_leg_req && !vec_leg_done_q) ||
+                        (vec_unit_op && !vec_done) ||
                         (idex_valid_q && !idex_exc_q && vls_is &&
                          (idex_ctrl_q.csr || idex_ctrl_q.vset ||
-                          (idex_ctrl_q.vec && ex_vstart0_op)));
+                          (!FPGA_TIMING && idex_ctrl_q.vec && ex_vstart0_op)));
   assign vec_commit = vec_unit_op && vec_done && !trap_fire &&
                       !mem_exc && !mem_stall;
 `ifndef SYNTHESIS
@@ -789,19 +881,25 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
     // Unit state (hierarchical, simulation only): a non-idle
     // unit means an operation is in flight or its result held.
     // The vector unit drives the FPU only while busy.
-    if ((u_fpu.state_q != u_fpu.S_IDLE) && muldiv_req)
+    if (!u_fpu.fpu_is_idle && muldiv_req)
       $error("slop_core: FPU in flight with the M unit");
     if (vfpu_req && !vec_busy)
       $error("slop_core: vector FPU request while the unit is idle");
     // The FPU is shared: a vector op starts only on an idle FPU,
     // the vector unit always takes its results (never HOLD), and
     // hands the FPU back idle when it finishes.
-    if (vec_start && (u_fpu.state_q != u_fpu.S_IDLE))
+    if (vec_start && !u_fpu.fpu_is_idle)
       $error("slop_core: vector op starts with the FPU busy");
-    if (vec_busy && (u_fpu.state_q == u_fpu.S_HOLD))
+    if (vec_busy && u_fpu.fpu_is_hold)
       $error("slop_core: FPU parked in HOLD while the vector unit is busy");
-    if (vec_busy_q && !vec_busy && (u_fpu.state_q != u_fpu.S_IDLE))
+    if (vec_busy_q && !vec_busy && !u_fpu.fpu_is_idle)
       $error("slop_core: vector unit finished with the FPU not idle");
+    if (idex_valid_q && !idex_exc_q &&
+        ((ex_rs1 != ref_rs1) || (ex_rs2 != ref_rs2) ||
+         (ex_frs1 != ref_frs1) || (ex_frs2 != ref_frs2) || (ex_frs3 != ref_frs3)))
+      $error("slop_core: registered EX forwarding disagrees with combinational ref");
+    if (lu_stall_orig && id_ctrl.valid && !lu_stall)
+      $error("slop_core: fast lu_stall missed a true load-use hazard");
   end
   // The multi-cycle M unit's state exists only with COMB = 0 (the
   // legacy single-cycle mode has none). S_IDLE is encoding 0 (the
@@ -810,7 +908,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   if (MuldivComb == 0) begin : g_md_inflight_chk
     always_ff @(posedge clk_i) begin
       if (chk_armed && (|u_muldiv.g_mc.state_q) &&
-          (fpu_req || vec_busy || (u_fpu.state_q != u_fpu.S_IDLE)))
+          (fpu_req || vec_busy || !u_fpu.fpu_is_idle))
         $error("slop_core: M unit in flight with the FPU/vector unit");
     end
   end
@@ -1100,9 +1198,20 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   end
   always_comb begin
     logic signed [3:0] whole_log2;
-    whole_log2 = (idex_instr_q[31:29] == 3'd1) ? 4'sd1 :
-                 (idex_instr_q[31:29] == 3'd3) ? 4'sd2 :
-                 (idex_instr_q[31:29] == 3'd7) ? 4'sd3 : 4'sd0;
+    logic [2:0]        seg_emul_sh, idx_emul_sh;
+    logic [6:0]        seg_span, idx_span, vd_end, vs2_end;
+    logic              idx_seg_ovl;
+    whole_log2  = (idex_instr_q[31:29] == 3'd1) ? 4'sd1 :
+                  (idex_instr_q[31:29] == 3'd3) ? 4'sd2 :
+                  (idex_instr_q[31:29] == 3'd7) ? 4'sd3 : 4'sd0;
+    seg_emul_sh = (ex_emul_log2 < 0) ? 3'd0 : ex_emul_log2[2:0];
+    idx_emul_sh = (ex_idx_emul_log2 < 0) ? 3'd0 : ex_idx_emul_log2[2:0];
+    seg_span    = ({3'b0, idex_instr_q[31:29]} + 7'd1) << seg_emul_sh;
+    idx_span    = 7'd1 << idx_emul_sh;
+    vd_end      = {2'b0, idex_rd_q} + seg_span;
+    vs2_end     = {2'b0, idex_instr_q[24:20]} + idx_span;
+    idx_seg_ovl = ({2'b0, idex_rd_q} < vs2_end) &&
+                  ({2'b0, idex_instr_q[24:20]} < vd_end);
     if (idex_ctrl_q.bext_op == VLS_MASK) begin
       ex_vls_bad = !idex_instr_q[25];  // vlm/vsm are unmasked-only
     end else if (idex_ctrl_q.bext_op == VLS_WHOLE) begin
@@ -1111,21 +1220,20 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
     end else begin
       ex_vls_bad = (ex_emul_log2 > 4'sd3) ||
           (ex_emul_log2 < -4'sd3) ||
-          // Segment span NFIELDS*EMUL must not exceed 8 regs.
+          // Segment span NFIELDS*EMUL must not exceed 8 regs or wrap v31->v0.
           ((idex_instr_q[31:29] != 3'd0) &&
-           (({1'b0, idex_instr_q[31:29]} + 4'd1) <<
-            ((ex_emul_log2 < 0) ? 3'd0 : ex_emul_log2[2:0])) > 5'd8) ||
+           ((seg_span > 7'd8) || (vd_end > 7'd32))) ||
           align_bad(idex_rd_q, ex_emul_log2) ||
           ((idex_ctrl_q.bext_op == VLS_INDEXED) &&
            ((ex_idx_emul_log2 > 4'sd3) ||
             (ex_idx_emul_log2 < -4'sd3) ||
-            align_bad(idex_instr_q[24:20], ex_idx_emul_log2))) ||
+            align_bad(idex_instr_q[24:20], ex_idx_emul_log2) ||
+            (idex_ctrl_q.mem_read && (idex_instr_q[31:29] != 3'd0) && idx_seg_ovl))) ||
           (idex_ctrl_q.mem_read && !idex_instr_q[25] &&
-           (idex_rd_q < (5'd1 << ((ex_emul_log2 < 0) ? 3'd0
-                                                     : ex_emul_log2[2:0]))));
+           (idex_rd_q < (5'd1 << seg_emul_sh)));
     end
   end
-  assign vec_illegal = idex_ctrl_q.vec &&
+  assign vec_illegal_raw = idex_ctrl_q.vec &&
       ((csr_vec_vs == 2'b00) ||
        // vmv<nr>r.v and whole-register transfers are legal
        // even with vill set.
@@ -1138,6 +1246,10 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
        (!idex_ctrl_q.vset && ex_iota_overlap) ||
        (!idex_ctrl_q.vset && ex_vstart0_op && (csr_vstart != 64'd0)) ||
        ((idex_ctrl_q.mem_read || idex_ctrl_q.mem_write) && ex_vls_bad));
+  assign vec_illegal = FPGA_TIMING
+      ? (idex_ctrl_q.vset ? (idex_ctrl_q.vec && (csr_vec_vs == 2'b00))
+                          : (idex_ctrl_q.vec && vec_ill_q))
+      : vec_illegal_raw;
   assign vset_avl = (idex_ctrl_q.fpu_aux == 2'd1)
       ? {59'd0, idex_instr_q[19:15]} : ex_rs1;
   assign vset_vtype_raw = (idex_ctrl_q.fpu_aux == 2'd0)
@@ -1259,12 +1371,42 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
       .fpu_flags_i  (fpu_flags)
   );
 
-  logic [63:0] bext_result;
+  logic [63:0] bext_result, bext_a_in, bext_b_in;
+  if (FPGA_TIMING) begin : g_bext_mc
+    logic [1:0]  bext_st_q;
+    logic [63:0] bext_a_q, bext_b_q, bext_res_q;
+    always_ff @(posedge clk_i or negedge rst_ni) begin
+      if (!rst_ni) begin
+        bext_st_q  <= 2'd0;
+        bext_a_q   <= 64'd0;
+        bext_b_q   <= 64'd0;
+        bext_res_q <= 64'd0;
+      end else if (trap_take || !bext_req || ((bext_st_q == 2'd2) && ex_advance)) begin
+        bext_st_q <= 2'd0;
+      end else if (bext_st_q == 2'd0) begin
+        bext_st_q <= 2'd1;
+        bext_a_q  <= ex_rs1;
+        bext_b_q  <= idex_ctrl_q.alu_src_imm ? idex_imm_q : ex_rs2;
+      end else if (bext_st_q == 2'd1) begin
+        bext_st_q  <= 2'd2;
+        bext_res_q <= bext_raw;
+      end
+    end
+    assign bext_a_in   = bext_a_q;
+    assign bext_b_in   = bext_b_q;
+    assign bext_done_q = (bext_st_q == 2'd2);
+    assign bext_result = bext_res_q;
+  end else begin : g_bext_comb
+    assign bext_a_in   = ex_rs1;
+    assign bext_b_in   = idex_ctrl_q.alu_src_imm ? idex_imm_q : ex_rs2;
+    assign bext_done_q = 1'b0;
+    assign bext_result = bext_raw;
+  end
   slop_bext u_bext (
       .op_i      (idex_ctrl_q.bext_op[5:0]),
-      .a_i       (ex_rs1),
-      .b_i       (idex_ctrl_q.alu_src_imm ? idex_imm_q : ex_rs2),
-      .result_o  (bext_result)
+      .a_i       (bext_a_in),
+      .b_i       (bext_b_in),
+      .result_o  (bext_raw)
   );
 
   // Multi-cycle M unit on the generic EX handshake (see
@@ -1304,7 +1446,8 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
                         csr_wr_intent;
   assign sfence_fire = idex_valid_q &&
                        (idex_ctrl_q.sfence || idex_ctrl_q.hfence) &&
-                       !idex_exc_q && !sys_illegal && !mem_stall;
+                       !idex_exc_q && !sys_illegal &&
+                       (FPGA_TIMING ? !(exmem_valid_q || memwb_valid_q) : !mem_stall);
   assign sys_op = idex_ctrl_q.mret   ? 3'd1 :
                   idex_ctrl_q.sret   ? 3'd2 :
                   idex_ctrl_q.wfi    ? 3'd3 :
@@ -1338,7 +1481,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
                       fp_illegal || vec_illegal;
 
   always_comb begin
-    if (idex_ctrl_q.jal || idex_ctrl_q.jalr) ex_result = idex_pc_q + (idex_rvc_q ? 64'd2 : 64'd4);
+    if (idex_ctrl_q.jal || idex_ctrl_q.jalr) ex_result = idex_link_q;
     else if (idex_ctrl_q.vset)               ex_result = csr_vset_vl;
     else if (idex_ctrl_q.vec)                ex_result = vec_scalar;
     else if (idex_ctrl_q.csr)                ex_result = csr_rdata;
@@ -1383,13 +1526,15 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   always_comb begin
     if (ex_ret)                  redirect_pc = xret_pc;
     else if (idex_ctrl_q.sfence || idex_ctrl_q.hfence || ex_fencei || idex_ctrl_q.csr)
-                                 redirect_pc = idex_pc_q + (idex_rvc_q ? 64'd2 : 64'd4);
+                                 redirect_pc = idex_link_q;
     else if (idex_ctrl_q.jalr)   redirect_pc = jalr_target;
     else if (idex_ctrl_q.branch && !branch_taken)   // predicted taken
-                                 redirect_pc = idex_pc_q + (idex_rvc_q ? 64'd2 : 64'd4);
+                                 redirect_pc = idex_link_q;
     else                         redirect_pc = idex_pc_q + idex_imm_q;
   end
 
+  logic [2:0] ex_agu_low3;
+  assign ex_agu_low3 = ex_rs1[2:0] + idex_imm_q[2:0];
   always_comb begin
     ex_misalign = 1'b0;
     // Vector LS alignment is checked per element in MEM
@@ -1397,9 +1542,9 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
     if ((idex_ctrl_q.mem_read || idex_ctrl_q.mem_write) &&
         !idex_ctrl_q.vec) begin
       unique case (idex_ctrl_q.funct3[1:0])
-        2'b01:   ex_misalign = alu_result[0];
-        2'b10:   ex_misalign = |alu_result[1:0];
-        2'b11:   ex_misalign = |alu_result[2:0];
+        2'b01:   ex_misalign = ex_agu_low3[0];
+        2'b10:   ex_misalign = |ex_agu_low3[1:0];
+        2'b11:   ex_misalign = |ex_agu_low3[2:0];
         default: ex_misalign = 1'b0;
       endcase
     end
@@ -1488,17 +1633,16 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   logic        vls_whole, vls_strided, vls_indexed, vls_ff, vls_maskls;
   logic        vls_started_q;
   logic [2:0]  vls_ph_q, vls_ph;
-  logic [9:0]  vls_i_q, vls_i, vls_vl10, vls_vl10_q, vls_start10;
+  logic [9:0]  vls_i_q, vls_i, vls_vl10, vls_vl10_q, vls_start10, vls_start10_q;
   logic [2:0]  vls_f_q, vls_f;
   logic [63:0] vls_ea_q, vls_ea, vls_fva_q, vls_fva, vls_idx_va_q;
-  logic [63:0] vls_cur, vls_addr, vls_index, vls_sdata, vls_step;
+  logic [63:0] vls_cur, vls_index, vls_sdata, vls_step;
   logic [63:0] vls_vl_eff, vls_start_eff;
   logic        vls_vm_eff, vls_misalign, vls_ff_trim;
   logic        vls_in_range, vls_act, vls_last_field;
   logic [2:0]  vls_eew_code, vls_idx_eew;
   logic [63:0] vls_seg_q [8];
-  assign vls_is = exmem_valid_q && !exmem_exc_q && exmem_ctrl_q.vec &&
-                  (exmem_ctrl_q.mem_read || exmem_ctrl_q.mem_write);
+  assign vls_is = exmem_valid_q && !exmem_exc_q && exmem_vls_op_q;
   assign vls_whole = exmem_ctrl_q.bext_op == VLS_WHOLE;
   assign vls_strided = exmem_ctrl_q.bext_op == VLS_STRIDED;
   assign vls_indexed = exmem_ctrl_q.bext_op == VLS_INDEXED;
@@ -1508,8 +1652,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
                        (exmem_ctrl_q.funct3 == 3'b101) ? 3'd1 :
                        (exmem_ctrl_q.funct3 == 3'b110) ? 3'd2 : 3'd3;
   // Data EEW: bytes for whole-register, SEW for indexed.
-  assign vls_eew_code = vls_whole ? 3'd0 :
-                        vls_indexed ? csr_vtype[5:3] : vls_idx_eew;
+  assign vls_eew_code = exmem_vls_eew_q;
   assign vls_vl_eff = vls_whole
       ? {54'd0, ({1'b0, exmem_vec_nf_q} + 4'd1), 6'd0}
       : vls_maskls ? ((csr_vl + 64'd7) >> 3) : csr_vl;
@@ -1529,27 +1672,41 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   assign vls_ea = vls_started_q ? vls_ea_q : exmem_addr_q;
   assign vls_fva = vls_started_q ? vls_fva_q : exmem_addr_q;
   assign vls_cur = {54'd0, vls_i};
-  logic [63:0] ex_vl_next, ex_vls_vl_eff;
-  logic [9:0]  ex_vls_vl10;
+  logic [63:0] ex_vl_next, ex_vls_vl_eff, ex_vstart_next, ex_vls_start_eff;
+  logic [9:0]  ex_vls_vl10, ex_vls_start10;
+  logic [2:0]  ex_vls_idx_eew, ex_vls_eew_code;
+  assign ex_vls_idx_eew = (idex_ctrl_q.funct3 == 3'b000) ? 3'd0 :
+                          (idex_ctrl_q.funct3 == 3'b101) ? 3'd1 :
+                          (idex_ctrl_q.funct3 == 3'b110) ? 3'd2 : 3'd3;
+  assign ex_vls_eew_code = (idex_ctrl_q.bext_op == VLS_WHOLE) ? 3'd0 :
+                           (idex_ctrl_q.bext_op == VLS_INDEXED) ? csr_vtype[5:3] :
+                           ex_vls_idx_eew;
   assign ex_vl_next = (vls_ff_trim && !trap_fire) ? vls_cur : csr_vl;
   assign ex_vls_vl_eff = (idex_ctrl_q.bext_op == VLS_WHOLE)
       ? {54'd0, ({1'b0, idex_instr_q[31:29]} + 4'd1), 6'd0}
       : (idex_ctrl_q.bext_op == VLS_MASK) ? ((ex_vl_next + 64'd7) >> 3) : ex_vl_next;
   assign ex_vls_vl10 = (ex_vls_vl_eff > 64'd512) ? 10'd512 : ex_vls_vl_eff[9:0];
+  assign ex_vstart_next = vls_is ? 64'd0 : csr_vstart;
+  assign ex_vls_start_eff = (idex_ctrl_q.bext_op != VLS_WHOLE) ? ex_vstart_next :
+      (ex_vstart_next >= 64'd512) ? 64'd512 : (ex_vstart_next << ex_vls_idx_eew);
+  assign ex_vls_start10 = (ex_vls_start_eff > 64'd512) ? 10'd512 : ex_vls_start_eff[9:0];
 `ifndef SYNTHESIS
   /* verilator lint_off UNUSEDSIGNAL */
-  wire unused_vls_vl10 = ^vls_vl10;
+  wire unused_vls_vl10 = ^vls_vl10 ^ (^vls_start10);
   /* verilator lint_on UNUSEDSIGNAL */
   a_vls_vl10: assert property (@(posedge clk_i) disable iff (!chk_armed)
       vls_is |-> (vls_vl10_q == vls_vl10))
     else $error("slop_core: registered vls_vl10_q disagrees with vls_vl10");
+  a_vls_start10: assert property (@(posedge clk_i) disable iff (!chk_armed)
+      (vls_is && !trap_fire) |-> (vls_start10_q == vls_start10))
+    else $error("slop_core: registered vls_start10_q disagrees with vls_start10");
 `else
   /* verilator lint_off UNUSEDSIGNAL */
-  wire unused_vls_vl10 = ^vls_vl10;
+  wire unused_vls_vl10 = ^vls_vl10 ^ (^vls_start10);
   /* verilator lint_on UNUSEDSIGNAL */
 `endif
   assign vls_in_range = vls_i < vls_vl10_q;
-  assign vls_act = vls_in_range && (vls_i >= vls_start10) &&
+  assign vls_act = vls_in_range && (vls_i >= vls_start10_q) &&
                    (vls_vm_eff || vec_v0[vls_i[8:0]]);
   // Segments (nf>0, non-whole classes) iterate fields inside
   // each element; field f of element i lives in memory right
@@ -1617,17 +1774,17 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   // Registered element+field VA: vls_fva_q tracks vls_ea + (vls_f << eew)
   // for non-indexed VLS, and vls_idx_va_q latches exmem_addr_q + vls_index
   // + (vls_f << eew) in VLS_RW so mem_va / dl_va is a pure flop mux.
-  assign vls_addr = vls_indexed ? vls_idx_va_q : vls_fva;
   logic [63:0] mem_va;
   logic        vls_acc;
   assign vls_acc = vls_is && (vls_ph == VLS_ACC);
-  assign mem_va = vls_is ? vls_addr : exmem_addr_q;
+  assign mem_va = exmem_vls_idx_q ? vls_idx_va_q :
+                  exmem_vls_nidx_q ? vls_fva : exmem_addr_q;
   assign vls_misalign = vls_acc &&
-      (((vls_eew_code == 3'd1) && vls_addr[0]) ||
-       ((vls_eew_code == 3'd2) && |vls_addr[1:0]) ||
-       ((vls_eew_code == 3'd3) && |vls_addr[2:0]));
+      (((vls_eew_code == 3'd1) && mem_va[0]) ||
+       ((vls_eew_code == 3'd2) && |mem_va[1:0]) ||
+       ((vls_eew_code == 3'd3) && |mem_va[2:0]));
   assign vls_elem_done = vls_acc && !vls_misalign &&
-                         mmu_d_ok && pmp_allow_data &&
+                         mmu_d_ok && !mem_pmp_wait && pmp_allow_data &&
                          !(|mmu_d_pa[63:56]) && mem_port_done;
   // Fault-only-first: a fault after at least one completed
   // element trims vl to the faulting index, no trap.
@@ -1650,12 +1807,12 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   always_comb begin
     logic [63:0] wd;
     vls_vrf_we = 1'b0;
-    wd = vls_ld_el;
+    wd = FPGA_TIMING ? vls_seg_q[vls_f] : vls_ld_el;
     if (vls_is && exmem_ctrl_q.mem_read && !trap_fire) begin
       if (vls_ph == VLS_WO) begin
         vls_vrf_we = 1'b1;
         wd = vls_seg_q[vls_f];
-      end else if (vls_elem_done && !vls_seg) begin
+      end else if (!FPGA_TIMING && vls_elem_done && !vls_seg) begin
         vls_vrf_we = 1'b1;
       end
     end
@@ -1719,7 +1876,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
               vls_f_q <= vls_f + 3'd1;
               vls_fva_q <= vls_fva + (64'd1 << vls_eew_code);
               vls_ph_q <= VLS_RD;
-            end else if (vls_seg && exmem_ctrl_q.mem_read) begin
+            end else if ((FPGA_TIMING || vls_seg) && exmem_ctrl_q.mem_read) begin
               vls_f_q <= 3'd0;
               vls_fva_q <= vls_ea + vls_step;
               vls_ph_q <= VLS_WO;
@@ -1753,17 +1910,16 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
       endcase
     end
   end
-  // Segment field buffer (no reset needed: written before read).
+  // Segment / FPGA load buffer (no reset needed: written before read).
   always_ff @(posedge clk_i) begin
-    if (vls_elem_done && vls_seg && exmem_ctrl_q.mem_read) begin
+    if (vls_elem_done && (FPGA_TIMING || vls_seg) && exmem_ctrl_q.mem_read) begin
       vls_seg_q[vls_f] <= vls_ld_el;
     end
   end
 
   // A translation miss parks the access in MEM (pipeline hold);
   // a translation fault or a PMP denial on the PA excepts it.
-  assign data_access = exmem_valid_q && !exmem_exc_q &&
-                       (exmem_ctrl_q.mem_read || exmem_ctrl_q.mem_write) &&
+  assign data_access = exmem_valid_q && !exmem_exc_q && exmem_mem_op_q &&
                        (!vls_is || vls_acc);
   // Accesses that need their translation. A misaligned vector element
   // traps without it (misaligned ranks above page and access faults):
@@ -1774,9 +1930,9 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   assign mem_trans_fault = data_access && mmu_d_fault;
   // PMP denial, or a physical address outside the 56-bit map.
   assign mem_pmp_fault = data_access && mmu_d_ok &&
-                         (!pmp_allow_data || |mmu_d_pa[63:56]);
-  assign mem_uses_port = data_access && mmu_d_ok && !mem_pmp_fault &&
-                         !vls_misalign;
+                         ((|mmu_d_pa[63:56]) || (!mem_pmp_wait && !pmp_allow_data));
+  assign mem_uses_port = data_access && mmu_d_ok && !mem_pmp_wait &&
+                         !mem_pmp_fault && !vls_misalign;
 
   // ---- Data-port controller ----
   // One request in flight, owned by MEM or by the page-table
@@ -1795,8 +1951,10 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   // performs no access. FENCE.I issues a CLEAN (D$ write-back) and
   // invalidates the I$ on its response.
   logic        dq_pend_q, dq_walk_q, dq_drop_q;
-  logic        amo_wr_q;        // AMO read phase done; write next
-  logic [63:0] amo_rdata_q;
+  logic        amo_wr_q, amo_calc_q;        // AMO read phase done; calc/write next
+  logic [63:0] amo_rdata_q, amo_wdata_q, amo_comb_val;
+  logic        walk_rsp_raw, walk_rsp_q;
+  logic [63:0] walk_rdata_q;
   logic        exmem_fencei_q;
   logic        mem_fencei, mem_needs_port, mem_issue, mem_rsp;
   logic        mem_write_phase, walk_issue, walk_skip, walk_rsp;
@@ -1807,25 +1965,11 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
                           mem_fencei;
   assign mem_write_phase = exmem_ctrl_q.mem_write &&
                            (!exmem_ctrl_q.amo || amo_wr_q);
-  assign mem_issue = mem_needs_port && !walk_lock && !dq_pend_q &&
-                     !trap_fire && !freeze;
+  assign mem_issue = mem_needs_port && !amo_calc_q && !walk_rsp_q &&
+                     !walk_lock && !dq_pend_q && !trap_fire && !freeze;
   assign mem_rsp = drsp_valid_i && dq_pend_q && !dq_walk_q;
   // The final (or only) phase of MEM's access responds.
   assign mem_port_done = mem_rsp && (!exmem_ctrl_q.amo || amo_wr_q);
-  // Walker: PMP-denied PTE accesses complete at once with no
-  // memory access (the MMU turns them into access faults).
-  // The data-port payload is MEM's when MEM issues. FPGA_TIMING (#53)
-  // step 6: it is MEM's whenever MEM holds a translated data access
-  // or FENCE.I (from flops), so the request address no longer waits
-  // for MEM's PMP verdict and port arbitration; the walker then waits
-  // a cycle while MEM holds an access it does not issue (PMP denial,
-  // misaligned element, failing SC), which leaves MEM that cycle.
-  // The walker's A/D lock (walk_lock, from MMU state flops) overrides
-  // it: MEM waits for the write-back (mem_issue), so the payload is
-  // the walker's for the whole lock and the walker never waits on MEM.
-  // Unmasked, a FENCE.I in MEM during the lock hangs the core (a
-  // translated access leaves the walker the replay cycle after each
-  // grant; FENCE.I has no translation): ptw_lock_fencei_directed.
   logic mem_port_sel;
   if (FPGA_TIMING) begin : g_port_sel
     assign mem_port_sel = ((data_access && mmu_d_ok) || mem_fencei) &&
@@ -1833,12 +1977,16 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   end else begin : g_port_sel_off
     assign mem_port_sel = mem_issue;
   end
-  assign walk_issue = walk_req && pmp_allow_walk && !dq_pend_q &&
-                      (!mem_needs_port || walk_lock) && !trap_fire && !freeze &&
-                      !(FPGA_TIMING && mem_port_sel);
-  assign walk_skip = walk_req && !pmp_allow_walk && !dq_pend_q &&
-                     (!mem_needs_port || walk_lock) && !trap_fire && !freeze;
-  assign walk_rsp = drsp_valid_i && dq_pend_q && dq_walk_q && !dq_drop_q;
+  assign walk_issue = walk_req && !walk_pmp_wait && !walk_rsp_q && pmp_allow_walk &&
+                      !dq_pend_q && (!mem_needs_port || walk_lock) &&
+                      !trap_fire && !freeze && !(FPGA_TIMING && mem_port_sel);
+  assign walk_skip = walk_req && !walk_pmp_wait && !walk_rsp_q && !pmp_allow_walk &&
+                     !dq_pend_q && (!mem_needs_port || walk_lock) &&
+                     !trap_fire && !freeze;
+  assign walk_rsp_raw = drsp_valid_i && dq_pend_q && dq_walk_q && !dq_drop_q;
+  assign walk_rsp = FPGA_TIMING
+      ? (walk_rsp_q && !(sfence_fire || trap_take || walk_abandon))
+      : walk_rsp_raw;
   assign walk_grant = walk_skip || walk_rsp;
   assign dreq_valid_o = mem_issue || walk_issue;
   assign fencei_block = mem_fencei;
@@ -1847,6 +1995,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   // MEM stalls on a translation miss, on its own port access
   // until the final response, and while a vector LS sequences.
   assign mem_stall = (data_xlate && !mmu_d_ok && !mmu_d_fault) ||
+                     mem_pmp_wait ||
                      (mem_needs_port && !vls_is && !mem_port_done) ||
                      (vls_is && !vls_done && !vls_fault);
 
@@ -1856,8 +2005,20 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
       dq_walk_q <= 1'b0;
       dq_drop_q <= 1'b0;
       amo_wr_q <= 1'b0;
+      amo_calc_q <= 1'b0;
       amo_rdata_q <= 64'd0;
+      amo_wdata_q <= 64'd0;
+      walk_rsp_q <= 1'b0;
+      walk_rdata_q <= 64'd0;
     end else begin
+      if (FPGA_TIMING) begin
+        if (walk_rsp_raw && !(sfence_fire || trap_take || walk_abandon)) begin
+          walk_rsp_q <= 1'b1;
+          walk_rdata_q <= drsp_rdata_i;
+        end else begin
+          walk_rsp_q <= 1'b0;
+        end
+      end
       if (drsp_valid_i) begin
         dq_pend_q <= 1'b0;
         dq_drop_q <= 1'b0;
@@ -1867,20 +2028,18 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
         dq_walk_q <= !mem_issue;
         dq_drop_q <= 1'b0;
       end
-      // MMU flush/abort kills the walk that owns the port, and the
-      // MMU abandons a walk itself (walk_abandon) when a data miss
-      // preempts a fetch walk or a G-stage GPA is too wide. A
-      // walker read in flight, or issued in this cycle (the data
-      // miss frees the port in the cycle it preempts), then belongs
-      // to no walk: dropping it keeps the next walk (the preempting
-      // data walk) from taking it as its own PTE.
       if ((sfence_fire || trap_take || walk_abandon) &&
           ((dq_pend_q && dq_walk_q && !drsp_valid_i) ||
            (walk_issue && dreq_ready_i))) begin
         dq_drop_q <= 1'b1;
       end
-      if (mem_rsp && exmem_ctrl_q.amo && !amo_wr_q) begin
+      if (amo_calc_q) begin
+        amo_calc_q <= 1'b0;
         amo_wr_q <= 1'b1;
+        amo_wdata_q <= amo_comb_val;
+      end else if (mem_rsp && exmem_ctrl_q.amo && !amo_wr_q) begin
+        if (FPGA_TIMING) amo_calc_q <= 1'b1;
+        else             amo_wr_q <= 1'b1;
         amo_rdata_q <= drsp_rdata_i;
       end else if (mem_port_done) begin
         amo_wr_q <= 1'b0;
@@ -1944,7 +2103,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
     else $error("core: walker left a live PTE request without dropping it");
   // The A/D lock never splits an AMO's read and write.
   a_walk_lock_amo: assert property (@(posedge clk_i) disable iff (!chk_live_q)
-      walk_lock |-> !amo_wr_q)
+      walk_lock |-> !(amo_wr_q || amo_calc_q))
     else $error("core: walker A/D lock inside an AMO");
 `endif
 
@@ -1952,7 +2111,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   logic        res_valid_q;
   logic [63:0] res_pa_q;
   logic        res_is_d_q;  // reserved access size: 1 = 8B, 0 = 4B
-  assign mem_rdata = amo_wr_q ? amo_rdata_q : drsp_rdata_i;
+  assign mem_rdata = (amo_wr_q || amo_calc_q) ? amo_rdata_q : drsp_rdata_i;
   assign load_shifted = mem_rdata >> {mem_va[2:0], 3'b000};
 
   // AMO read-modify-write in MEM: the write phase combines the
@@ -2006,8 +2165,9 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
         r64 = exmem_store_data_q;
       end
     endcase
+    amo_comb_val = (exmem_ctrl_q.funct3 == 3'b010) ? {32'd0, r32} : r64;
     eff_store_data = exmem_ctrl_q.amo
-        ? ((exmem_ctrl_q.funct3 == 3'b010) ? {32'd0, r32} : r64)
+        ? (FPGA_TIMING ? amo_wdata_q : amo_comb_val)
         : exmem_store_data_q;
     if (vls_is) begin
       // Vector store element read from the VRF in RD.
@@ -2046,9 +2206,8 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   end else begin : g_pmp_wide_off
     assign pmp_el_off0 = (mem_va[2:0] == 3'd0);
   end
-  assign pmp_wide_data = (mem_size_code == 2'b11) ||
-      (vls_is && vls_whole && (vls_idx_eew == 3'd3) &&
-       (exmem_addr_q[2:0] == 3'd0) && pmp_el_off0);
+  assign pmp_wide_data = exmem_mem_sz8_q ||
+                         (vls_is && exmem_vls_whole8_q && pmp_el_off0);
 
   // Data-port request payload. be names the accessed lanes for
   // loads too (an uncached I/O load sees its exact width).
@@ -2140,21 +2299,23 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
       end
     end
   end
+  logic vls_can_trim;
+  assign vls_can_trim = vls_is && vls_ff && (vls_i != 10'd0);
+  assign mem_exc = (exmem_valid_q && exmem_exc_q) ||
+                   (!exmem_exc_q && !vls_can_trim &&
+                    (vls_misalign || mem_trans_fault || mem_pmp_fault));
   always_comb begin
     if (exmem_exc_q) begin
-      mem_exc = exmem_valid_q;
       mem_gva = exmem_gva_q;
       mem_cause = exmem_cause_q;
       mem_tval = exmem_tval_q;
       mem_gpa = exmem_gpa_q;
-    end else if (vls_misalign && !vls_ff_trim) begin
-      mem_exc = 1'b1;
+    end else if (vls_misalign && !vls_can_trim) begin
       mem_gva = 1'b0;
       mem_cause = exmem_ctrl_q.mem_write ? 64'd6 : 64'd4;
       mem_tval = mem_va;
       mem_gpa = 64'd0;
-    end else if (mem_trans_fault && !vls_ff_trim) begin
-      mem_exc = 1'b1;
+    end else if (mem_trans_fault && !vls_can_trim) begin
       mem_gva = exmem_ctrl_q.hlv;
       mem_cause = exmem_ctrl_q.mem_write
           ? (mmu_d_fault_guest ? 64'd23 :
@@ -2163,14 +2324,12 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
              mmu_d_fault_page ? 64'd13 : 64'd5);
       mem_tval = mem_va;  // faulting VA (element addr for VLS)
       mem_gpa = mmu_d_fault_gpa;
-    end else if (mem_pmp_fault && !vls_ff_trim) begin
-      mem_exc = 1'b1;
+    end else if (mem_pmp_fault && !vls_can_trim) begin
       mem_gva = exmem_ctrl_q.hlv;
       mem_cause = exmem_ctrl_q.mem_write ? 64'd7 : 64'd5;
       mem_tval = mem_va;
       mem_gpa = 64'd0;
     end else begin
-      mem_exc = 1'b0;
       mem_gva = 1'b0;
       mem_cause = 64'd0;
       mem_tval = 64'd0;
@@ -2181,7 +2340,15 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   // ------------------------------------------------------------
   // CSR / privileged unit
   // ------------------------------------------------------------
-  slop_csr #(.FPGA_TIMING(FPGA_TIMING)) u_csr (
+  logic        csr_adue_dis, csr_vs_adue_dis;
+  logic [63:0] pmp_sh_addr;
+  logic [1:0]  pmp_sh_acc, pmp_sh_priv;
+  logic        pmp_sh_wide, pmp_sh_allow, pmp_sh_unif;
+  slop_csr #(
+      .FPGA_TIMING (FPGA_TIMING),
+      .LOCAL_RMW   (1'b1),
+      .ONE_PMP_PORT(FPGA_TIMING)
+  ) u_csr (
       .clk_i         (clk_i),
       .rst_ni        (rst_ni),
       .addr_i        (csr_addr),
@@ -2190,6 +2357,8 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
       .illegal_o     (csr_illegal),
       .wr_en_i       (csr_we),  // module itself suppresses illegal writes
       .wr_intent_i   (csr_wr_intent),
+      .csr_op_i      (idex_ctrl_q.funct3[1:0]),
+      .raw_src_i     (csr_src),
       .frm_o         (csr_frm),
       .fs_o          (csr_fs),
       .fflags_we_i   (csr_fflags_we || vec_fflags_we),
@@ -2264,27 +2433,258 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
       .vs_sum_o      (csr_vs_sum),
       .vs_mxr_o      (csr_vs_mxr),
       .hgatp_o       (csr_hgatp),
+      .adue_dis_o    (csr_adue_dis),
+      .vs_adue_dis_o (csr_vs_adue_dis),
       .mstatus_o     (csr_mstatus),
       .xret_pc_o     (xret_pc),
       .retire_i      (memwb_valid_q && !memwb_exc_q && !mem_stall),
       .pmp_addr_a_i  (mmu_if_pa),
       .pmp_acc_a_i   (2'd2),
       .pmp_priv_a_i  (priv),
-      .pmp_allow_a_o (pmp_allow_fetch),
+      .pmp_allow_a_o (pmp_raw_fetch),
       .pmp_addr_d_i  ({fpa_q, 3'b000}),
-      .pmp_allow_d_o (fpa_allow),
+      .pmp_allow_d_o (pmp_raw_fpa),
       .pmp_addr_b_i  (mmu_d_pa),
       .pmp_acc_b_i   (exmem_ctrl_q.hlvx ? 2'd3 :
                       exmem_ctrl_q.mem_write ? 2'd1 : 2'd0),
       .pmp_priv_b_i  (eff_priv_mem),
       .pmp_wide_b_i  (pmp_wide_data),
-      .pmp_allow_b_o (pmp_allow_data),
+      .pmp_allow_b_o (pmp_raw_data),
       .pmp_addr_c_i  (walk_addr),
       .pmp_acc_c_i   (walk_acc),
       .pmp_priv_c_i  (2'b01),  // implicit PTE accesses check as S
       .pmp_wide_c_i  (1'b1),   // 8-byte PTE read / A/D write-back
-      .pmp_allow_c_o (pmp_allow_walk)
+      .pmp_allow_c_o (pmp_raw_walk),
+      .pmp_unif_a_o   (pmp_unif_a),
+      .pmp_unif_b_o   (pmp_unif_b),
+      .pmp_unif_c_o   (pmp_unif_c),
+      .pmp_sh_addr_i  (pmp_sh_addr),
+      .pmp_sh_acc_i   (pmp_sh_acc),
+      .pmp_sh_priv_i  (pmp_sh_priv),
+      .pmp_sh_wide_i  (pmp_sh_wide),
+      .pmp_sh_allow_o (pmp_sh_allow),
+      .pmp_sh_unif_o  (pmp_sh_unif)
   );
+
+  if (FPGA_TIMING) begin : g_pmp_cache
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire unused_pmp_multi = pmp_unif_a ^ pmp_unif_b ^ pmp_unif_c ^
+                            pmp_raw_fetch ^ pmp_raw_fpa ^ pmp_raw_data ^ pmp_raw_walk;
+    /* verilator lint_on UNUSEDSIGNAL */
+    logic        csr_pmp_wr;
+    logic [1:0]  pmp_acc_b;
+    logic        ipmp_v_q, ipmp_res_v_q, ipmp_res_ok_q, ipmp_res_hit;
+    logic        ipmp_hit_a, ipmp_hit_d;
+    logic [43:0] ipmp_ppn_q;
+    logic [1:0]  ipmp_priv_q, ipmp_res_priv_q;
+    logic [55:2] ipmp_res_pa_q;
+    logic        fpa_res_v_q, fpa_res_ok_q, fpa_res_hit;
+    logic [52:0] fpa_res_pa_q;
+    logic [1:0]  fpa_res_priv_q;
+    logic        dpmp_v_q, dpmp_res_v_q, dpmp_res_ok_q, dpmp_res_hit, dpmp_hit;
+    logic [43:0] dpmp_ppn_q;
+    logic [1:0]  dpmp_priv_q, dpmp_acc_q;
+    logic [55:0] dpmp_res_pa_q;
+    logic [1:0]  dpmp_res_priv_q, dpmp_res_acc_q;
+    logic        dpmp_res_wide_q;
+    logic        wpmp_v_q, wpmp_res_v_q, wpmp_res_ok_q, wpmp_res_hit, wpmp_hit;
+    logic [43:0] wpmp_ppn_q;
+    logic [1:0]  wpmp_acc_q;
+    logic [55:0] wpmp_res_pa_q;
+    logic [1:0]  wpmp_res_acc_q;
+
+    // Single registered PMP miss engine: arbitrates among cache misses
+    // (0=data, 1=walk, 2=fetch, 3=prefetch), latches the winning request,
+    // and evaluates ONE 16-entry PMP + page-uniformity check in u_csr.
+    logic        pmp_req_v_q, pmp_req_wide_q;
+    logic [1:0]  pmp_req_port_q, pmp_req_acc_q, pmp_req_priv_q;
+    logic [63:0] pmp_req_addr_q;
+
+    assign pmp_sh_addr = pmp_req_addr_q;
+    assign pmp_sh_acc  = pmp_req_acc_q;
+    assign pmp_sh_priv = pmp_req_priv_q;
+    assign pmp_sh_wide = pmp_req_wide_q;
+
+    assign csr_pmp_wr = csr_we && (csr_addr >= 12'h3A0) && (csr_addr <= 12'h3BF);
+    assign pmp_acc_b  = exmem_ctrl_q.hlvx ? 2'd3 : exmem_ctrl_q.mem_write ? 2'd1 : 2'd0;
+
+    assign ipmp_hit_a      = ipmp_v_q && (mmu_if_pa[55:12] == ipmp_ppn_q) && (priv == ipmp_priv_q);
+    assign ipmp_res_hit    = ipmp_res_v_q && (mmu_if_pa[55:2] == ipmp_res_pa_q) &&
+                             (priv == ipmp_res_priv_q);
+    assign pmp_allow_fetch = ipmp_hit_a ? 1'b1 : ipmp_res_ok_q;
+    assign if_pmp_wait     = !boot_hold && mmu_if_ok && !(|mmu_if_pa[63:56]) &&
+                             !ipmp_hit_a && !ipmp_res_hit;
+
+    assign ipmp_hit_d   = ipmp_v_q && (fpa_q[52:9] == ipmp_ppn_q) && (priv == ipmp_priv_q);
+    assign fpa_res_hit  = fpa_res_v_q && (fpa_q[52:0] == fpa_res_pa_q) &&
+                          (priv == fpa_res_priv_q);
+    assign fpa_allow    = ipmp_hit_d ? 1'b1 : fpa_res_ok_q;
+    assign fpa_pmp_wait = fpa_v_q && !ipmp_hit_d && !fpa_res_hit;
+
+    assign dpmp_hit       = dpmp_v_q && (mmu_d_pa[55:12] == dpmp_ppn_q) &&
+                            (eff_priv_mem == dpmp_priv_q) && (pmp_acc_b == dpmp_acc_q);
+    assign dpmp_res_hit   = dpmp_res_v_q && (mmu_d_pa[55:0] == dpmp_res_pa_q) &&
+                            (eff_priv_mem == dpmp_res_priv_q) &&
+                            (pmp_acc_b == dpmp_res_acc_q) &&
+                            (pmp_wide_data == dpmp_res_wide_q);
+    assign pmp_allow_data = dpmp_hit ? 1'b1 : dpmp_res_ok_q;
+    assign mem_pmp_wait   = data_access && mmu_d_ok && !vls_misalign &&
+                            !(|mmu_d_pa[63:56]) && !dpmp_hit && !dpmp_res_hit;
+
+    assign wpmp_hit       = wpmp_v_q && (walk_addr[55:12] == wpmp_ppn_q) &&
+                            (walk_acc == wpmp_acc_q);
+    assign wpmp_res_hit   = wpmp_res_v_q && (walk_addr[55:0] == wpmp_res_pa_q) &&
+                            (walk_acc == wpmp_res_acc_q);
+    assign pmp_allow_walk = wpmp_hit ? 1'b1 : wpmp_res_ok_q;
+    assign walk_pmp_wait  = walk_req && !wpmp_hit && !wpmp_res_hit;
+
+    logic ipmp_commit, fpa_commit, dpmp_commit, wpmp_commit;
+    assign dpmp_commit = !csr_pmp_wr && pmp_req_v_q && (pmp_req_port_q == 2'd0);
+    assign wpmp_commit = !csr_pmp_wr && pmp_req_v_q && (pmp_req_port_q == 2'd1);
+    assign ipmp_commit = !csr_pmp_wr && pmp_req_v_q && (pmp_req_port_q == 2'd2);
+    assign fpa_commit  = !csr_pmp_wr && pmp_req_v_q && (pmp_req_port_q == 2'd3);
+
+    always_ff @(posedge clk_i or negedge rst_ni) begin
+      if (!rst_ni) begin
+        pmp_req_v_q <= 1'b0;
+        ipmp_v_q <= 1'b0; ipmp_res_v_q <= 1'b0; ipmp_res_ok_q <= 1'b0;
+        fpa_res_v_q <= 1'b0; fpa_res_ok_q <= 1'b0;
+        dpmp_v_q <= 1'b0; dpmp_res_v_q <= 1'b0; dpmp_res_ok_q <= 1'b0;
+        wpmp_v_q <= 1'b0; wpmp_res_v_q <= 1'b0; wpmp_res_ok_q <= 1'b0;
+      end else if (csr_pmp_wr) begin
+        pmp_req_v_q <= 1'b0;
+        ipmp_v_q <= 1'b0; ipmp_res_v_q <= 1'b0; fpa_res_v_q <= 1'b0;
+        dpmp_v_q <= 1'b0; dpmp_res_v_q <= 1'b0;
+        wpmp_v_q <= 1'b0; wpmp_res_v_q <= 1'b0;
+      end else begin
+        if (pmp_req_v_q) begin
+          pmp_req_v_q <= 1'b0;
+        end else if (mem_pmp_wait || walk_pmp_wait || if_pmp_wait || fpa_pmp_wait) begin
+          pmp_req_v_q <= 1'b1;
+        end
+
+        if (ipmp_commit) begin
+          ipmp_res_v_q  <= !if_redirect;
+          ipmp_res_ok_q <= pmp_sh_allow;
+          ipmp_v_q      <= pmp_sh_allow && pmp_sh_unif;
+        end else if (if_consume || if_redirect || !mmu_if_ok) begin
+          ipmp_res_v_q <= 1'b0;
+        end
+
+        if (fpa_commit) begin
+          fpa_res_v_q  <= !fb_kill;
+          fpa_res_ok_q <= pmp_sh_allow;
+        end else if (fb_kill || !fpa_v_q || !fpa_pmp_wait) begin
+          fpa_res_v_q <= 1'b0;
+        end
+
+        if (dpmp_commit) begin
+          dpmp_res_v_q  <= !trap_fire;
+          dpmp_res_ok_q <= pmp_sh_allow;
+          dpmp_v_q      <= pmp_sh_allow && pmp_sh_unif;
+        end else if (!mem_stall || vls_elem_done || trap_fire || !mmu_d_ok) begin
+          dpmp_res_v_q <= 1'b0;
+        end
+
+        if (wpmp_commit) begin
+          wpmp_res_v_q  <= !(walk_abandon || sfence_fire || trap_take);
+          wpmp_res_ok_q <= pmp_sh_allow;
+          wpmp_v_q      <= pmp_sh_allow && pmp_sh_unif;
+        end else if (walk_grant || walk_abandon || sfence_fire || trap_take || !walk_req) begin
+          wpmp_res_v_q <= 1'b0;
+        end
+      end
+    end
+
+    // Un-reset PMP request & cache payload registers: all cache tags
+    // load directly from pmp_req_*_q (the exact inputs evaluated by
+    // pmp_sh_*), making tag/verdict updates 100% atomic.
+    always_ff @(posedge clk_i) begin
+      if (!pmp_req_v_q) begin
+        if (mem_pmp_wait) begin
+          pmp_req_port_q <= 2'd0;
+          pmp_req_addr_q <= mmu_d_pa;
+          pmp_req_acc_q  <= pmp_acc_b;
+          pmp_req_priv_q <= eff_priv_mem;
+          pmp_req_wide_q <= pmp_wide_data;
+        end else if (walk_pmp_wait) begin
+          pmp_req_port_q <= 2'd1;
+          pmp_req_addr_q <= walk_addr;
+          pmp_req_acc_q  <= walk_acc;
+          pmp_req_priv_q <= 2'b01;
+          pmp_req_wide_q <= 1'b1;
+        end else if (if_pmp_wait) begin
+          pmp_req_port_q <= 2'd2;
+          pmp_req_addr_q <= mmu_if_pa;
+          pmp_req_acc_q  <= 2'd2;
+          pmp_req_priv_q <= priv;
+          pmp_req_wide_q <= 1'b0;
+        end else if (fpa_pmp_wait) begin
+          pmp_req_port_q <= 2'd3;
+          pmp_req_addr_q <= {fpa_q, 3'b000};
+          pmp_req_acc_q  <= 2'd2;
+          pmp_req_priv_q <= priv;
+          pmp_req_wide_q <= 1'b1;
+        end
+      end
+      if (ipmp_commit) begin
+        ipmp_ppn_q      <= pmp_req_addr_q[55:12];
+        ipmp_priv_q     <= pmp_req_priv_q;
+        ipmp_res_pa_q   <= pmp_req_addr_q[55:2];
+        ipmp_res_priv_q <= pmp_req_priv_q;
+      end
+      if (fpa_commit) begin
+        fpa_res_pa_q   <= pmp_req_addr_q[55:3];
+        fpa_res_priv_q <= pmp_req_priv_q;
+      end
+      if (dpmp_commit) begin
+        dpmp_ppn_q      <= pmp_req_addr_q[55:12];
+        dpmp_priv_q     <= pmp_req_priv_q;
+        dpmp_acc_q      <= pmp_req_acc_q;
+        dpmp_res_pa_q   <= pmp_req_addr_q[55:0];
+        dpmp_res_priv_q <= pmp_req_priv_q;
+        dpmp_res_acc_q  <= pmp_req_acc_q;
+        dpmp_res_wide_q <= pmp_req_wide_q;
+      end
+      if (wpmp_commit) begin
+        wpmp_ppn_q     <= pmp_req_addr_q[55:12];
+        wpmp_acc_q     <= pmp_req_acc_q;
+        wpmp_res_pa_q  <= pmp_req_addr_q[55:0];
+        wpmp_res_acc_q <= pmp_req_acc_q;
+      end
+    end
+`ifndef SYNTHESIS
+    always_ff @(posedge clk_i) if (chk_armed) begin
+      if (!boot_hold && mmu_if_ok && !(|mmu_if_pa[63:56]) && !if_pmp_wait &&
+          (pmp_allow_fetch != pmp_raw_fetch))
+        $error("slop_core: cached fetch PMP disagrees with pmp_raw_fetch");
+      if (fpa_v_q && !fpa_pmp_wait && (fpa_allow != pmp_raw_fpa))
+        $error("slop_core: cached prefetch PMP disagrees with pmp_raw_fpa");
+      if (data_access && mmu_d_ok && !vls_misalign && !(|mmu_d_pa[63:56]) &&
+          !mem_pmp_wait && (pmp_allow_data != pmp_raw_data))
+        $error("slop_core: cached data PMP disagrees with pmp_raw_data");
+      if (walk_req && !walk_pmp_wait && (pmp_allow_walk != pmp_raw_walk))
+        $error("slop_core: cached walk PMP disagrees with pmp_raw_walk");
+    end
+`endif
+  end else begin : g_pmp_comb
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire unused_pmp_unif = pmp_unif_a ^ pmp_unif_b ^ pmp_unif_c ^
+                           pmp_sh_allow ^ pmp_sh_unif;
+    /* verilator lint_on UNUSEDSIGNAL */
+    assign pmp_sh_addr = 64'd0;
+    assign pmp_sh_acc  = 2'd0;
+    assign pmp_sh_priv = 2'd0;
+    assign pmp_sh_wide = 1'b0;
+    assign pmp_allow_fetch = pmp_raw_fetch;
+    assign fpa_allow       = pmp_raw_fpa;
+    assign pmp_allow_data  = pmp_raw_data;
+    assign pmp_allow_walk  = pmp_raw_walk;
+    assign if_pmp_wait     = 1'b0;
+    assign fpa_pmp_wait    = 1'b0;
+    assign mem_pmp_wait    = 1'b0;
+    assign walk_pmp_wait   = 1'b0;
+  end
 
   // ------------------------------------------------------------
   // MMU (Sv39 + Svnapot TLB and walker)
@@ -2311,8 +2711,15 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   // capture is never lost.
   if (FPGA_TIMING) begin : g_dl
     logic        dl_hlv;
+`ifdef SYNTHESIS
+    (* keep = "true" *) logic [63:0] ex_rs1_agu;
+`else
+    logic [63:0] ex_rs1_agu;
+`endif
     logic [63:0] agu;
-    assign agu = ex_rs1 + idex_imm_q;
+    assign ex_rs1_agu = (idex_fwd_m1_q && !exmem_exc_q) ? exmem_result_q :
+                        (idex_fwd_w1_q && !memwb_exc_q) ? memwb_result_q : idex_rs1_q;
+    assign agu = ex_rs1_agu + idex_imm_q;
     assign dl_mem = (data_xlate && !mmu_d_ok && !mmu_d_fault) ||
                     (vls_is && (((vls_ph == VLS_RD) && vls_in_range) ||
                                 (vls_ph == VLS_RW) || (vls_ph == VLS_IDX)));
@@ -2403,8 +2810,10 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
       .walk_wdata_o     (walk_wdata),
       .walk_acc_o       (walk_acc),
       .walk_grant_i     (walk_grant),
-      .walk_rdata_i     (drsp_rdata_i),
-      .walk_pmp_allow_i (pmp_allow_walk)
+      .walk_rdata_i     (FPGA_TIMING ? walk_rdata_q : drsp_rdata_i),
+      .walk_pmp_allow_i (pmp_allow_walk),
+      .adue_dis_i       (csr_adue_dis),
+      .vs_adue_dis_i    (csr_vs_adue_dis)
   );
 
   // ------------------------------------------------------------
@@ -2424,7 +2833,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   // trap its pointer restarts from EX's, which only counts calls and
   // returns that were really executed.
   logic       ex_done, ex_link_rd, ex_link_rs1, ex_call, ex_ret_jalr;
-  logic       if_redirect, if_consume, if_jump, ifq_issue, ifq_left;
+  logic       if_jump, ifq_issue, ifq_left;
   logic [1:0] ras_arch_d;
   assign ex_done = idex_valid_q && !idex_exc_q && !ex_illegal && !trap_take &&
                    !freeze && !mem_stall && !ex_hold;
@@ -2481,7 +2890,8 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
   assign if_redirect = trap_take || (flush && !freeze && !mem_stall);
   assign if_consume = !trap_take && !freeze && !mem_stall && !flush &&
                       !stall && !fetch_stall && !ex_hold;
-  assign if_shift = if_consume && !straddle_enter && !bp_taken && (pc_d[3] != pc_q[3]);
+  assign if_shift = if_consume && !straddle_enter && !bp_taken &&
+                    pc_q[2] && (pc_q[1] || !fetch_rvc || fetch_fault);
   // A predicted jump leaves the buffer like a flush does.
   assign if_jump = if_consume && !straddle_enter && bp_taken;
   // An uncacheable fetch may have side effects, so it is only made
@@ -2533,9 +2943,14 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
         else ifq_drop_q <= 1'b1;
       end
       // PMP verdicts.
-      fpa_v_q <= fpa_set && (!if_shift || fpa_slot);
-      fpa_slot_q <= fpa_slot && !if_shift;
-      if (fpa_set) fpa_q <= {mmu_if_pa[63:12], fpa_slot ? pc_q[11:3] + 9'd1 : pc_q[11:3]};
+      if (fpa_pmp_wait) begin
+        fpa_v_q <= !if_shift || fpa_slot_q;
+        fpa_slot_q <= fpa_slot_q && !if_shift;
+      end else begin
+        fpa_v_q <= fpa_set && (!if_shift || fpa_slot);
+        fpa_slot_q <= fpa_slot && !if_shift;
+        if (fpa_set) fpa_q <= {mmu_if_pa[63:12], fpa_slot ? pc_q[11:3] + 9'd1 : pc_q[11:3]};
+      end
       fp_known_q <= if_shift ? {1'b0, fp_known[1]} : fp_known;
       fp_ok_q <= if_shift ? {1'b0, fp_ok[1]} : fp_ok;
       if (fb_kill) begin
@@ -2570,10 +2985,22 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
       ifid_gpa_q <= 64'd0;
       straddle_q <= 1'b0;
       straddle_lo_q <= 16'd0;
+      straddle_va_q <= 64'd0;
       idex_rvc_q <= 1'b0;
       idex_pc_q <= 64'd0;
       idex_pred_q <= 1'b0;
       idex_ptgt_q <= 64'd0;
+      idex_link_q <= 64'd0;
+      idex_fwd_m1_q <= 1'b0;
+      idex_fwd_w1_q <= 1'b0;
+      idex_fwd_m2_q <= 1'b0;
+      idex_fwd_w2_q <= 1'b0;
+      idex_ffwd_m1_q <= 1'b0;
+      idex_ffwd_w1_q <= 1'b0;
+      idex_ffwd_m2_q <= 1'b0;
+      idex_ffwd_w2_q <= 1'b0;
+      idex_ffwd_m3_q <= 1'b0;
+      idex_ffwd_w3_q <= 1'b0;
       idex_ctrl_q <= '0;
       idex_imm_q <= 64'd0;
       idex_instr_q <= 32'd0;
@@ -2597,7 +3024,15 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
       exmem_cause_q <= 64'd0;
       exmem_tval_q <= 64'd0;
       exmem_gpa_q <= 64'd0;
+      exmem_vls_eew_q <= 3'd0;
+      exmem_mem_op_q <= 1'b0;
+      exmem_vls_op_q <= 1'b0;
+      exmem_vls_idx_q <= 1'b0;
+      exmem_vls_nidx_q <= 1'b0;
+      exmem_mem_sz8_q <= 1'b0;
+      exmem_vls_whole8_q <= 1'b0;
       vls_vl10_q <= 10'd0;
+      vls_start10_q <= 10'd0;
       memwb_pc_q <= 64'd0;
       memwb_result_q <= 64'd0;
       memwb_rd_q <= 5'd0;
@@ -2622,7 +3057,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
       // (mem_stall holds every pipeline register; the parked
       // MEM access retries once its translation resolves.)
       boot_q <= 1'b0;
-      pc_r <= pc_d;
+      pc_r <= boot_hold ? boot_pc_i : pc_d;
 
       memwb_valid_q <= exmem_valid_q;
       memwb_pc_q <= exmem_pc_q;
@@ -2646,13 +3081,55 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
       exmem_vs2_q <= idex_instr_q[24:20];
       exmem_vec_stride_q <= ex_rs2;
       exmem_vec_nf_q <= idex_instr_q[31:29];
+      exmem_vls_eew_q <= ex_vls_eew_code;
+      exmem_mem_op_q <= (idex_ctrl_q.mem_read || idex_ctrl_q.mem_write);
+      exmem_vls_op_q <= idex_ctrl_q.vec &&
+                        (idex_ctrl_q.mem_read || idex_ctrl_q.mem_write);
+      exmem_vls_idx_q <= idex_valid_q && !ex_hold && !ex_exc && idex_ctrl_q.vec &&
+                         (idex_ctrl_q.mem_read || idex_ctrl_q.mem_write) &&
+                         (idex_ctrl_q.bext_op == VLS_INDEXED);
+      exmem_vls_nidx_q <= idex_valid_q && !ex_hold && !ex_exc && idex_ctrl_q.vec &&
+                          (idex_ctrl_q.mem_read || idex_ctrl_q.mem_write) &&
+                          (idex_ctrl_q.bext_op != VLS_INDEXED);
+      exmem_mem_sz8_q <= idex_ctrl_q.vec ? (ex_vls_eew_code[1:0] == 2'b11)
+                                         : (idex_ctrl_q.funct3[1:0] == 2'b11);
+      exmem_vls_whole8_q <= idex_ctrl_q.vec &&
+                            (idex_ctrl_q.bext_op == VLS_WHOLE) &&
+                            (idex_ctrl_q.funct3 == 3'b111) &&
+                            (ex_agu_low3 == 3'd0);
       vls_vl10_q <= ex_vls_vl10;
+      vls_start10_q <= ex_vls_start10;
       exmem_rd_q <= idex_rd_q;
       exmem_exc_q <= ex_exc;
       exmem_gva_q <= ex_gva;
       exmem_cause_q <= ex_cause;
       exmem_tval_q <= ex_tval;
       exmem_gpa_q <= ex_gpa;
+
+      begin
+        logic       nxt_m_gpr, nxt_w_gpr, nxt_m_fpr, nxt_w_fpr;
+        logic [4:0] nxt_rs1, nxt_rs2, nxt_rs3;
+        nxt_m_gpr = idex_valid_q && !ex_hold && idex_ctrl_q.reg_write &&
+                    !idex_ctrl_q.mem_read && (idex_rd_q != 5'd0);
+        nxt_w_gpr = exmem_valid_q && exmem_ctrl_q.reg_write &&
+                    (exmem_rd_q != 5'd0);
+        nxt_m_fpr = idex_valid_q && !ex_hold && idex_ctrl_q.fp_rd &&
+                    !idex_ctrl_q.mem_read;
+        nxt_w_fpr = exmem_valid_q && exmem_ctrl_q.fp_rd;
+        nxt_rs1   = ex_hold ? idex_rs1_addr_q : id_rs1;
+        nxt_rs2   = ex_hold ? idex_rs2_addr_q : id_rs2;
+        nxt_rs3   = ex_hold ? idex_rs3_addr_q : id_rs3;
+        idex_fwd_m1_q  <= !ex_hold && nxt_m_gpr && (idex_rd_q == nxt_rs1);
+        idex_fwd_w1_q  <= nxt_w_gpr && (exmem_rd_q == nxt_rs1);
+        idex_fwd_m2_q  <= !ex_hold && nxt_m_gpr && (idex_rd_q == nxt_rs2);
+        idex_fwd_w2_q  <= nxt_w_gpr && (exmem_rd_q == nxt_rs2);
+        idex_ffwd_m1_q <= !ex_hold && nxt_m_fpr && (idex_rd_q == nxt_rs1);
+        idex_ffwd_w1_q <= nxt_w_fpr && (exmem_rd_q == nxt_rs1);
+        idex_ffwd_m2_q <= !ex_hold && nxt_m_fpr && (idex_rd_q == nxt_rs2);
+        idex_ffwd_w2_q <= nxt_w_fpr && (exmem_rd_q == nxt_rs2);
+        idex_ffwd_m3_q <= !ex_hold && nxt_m_fpr && (idex_rd_q == nxt_rs3);
+        idex_ffwd_w3_q <= nxt_w_fpr && (exmem_rd_q == nxt_rs3);
+      end
 
       if (ex_hold) begin
         // Hold the EX instruction (a vector op re-executes next
@@ -2672,6 +3149,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
         // point at it so it re-executes after the handler.
         idex_valid_q <= 1'b1;
         idex_pc_q <= ifid_pc_q;
+        idex_link_q <= 64'd0;
         idex_ctrl_q <= '0;
         idex_imm_q <= 64'd0;
         idex_instr_q <= 32'd0;
@@ -2689,6 +3167,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
       end else begin
         idex_valid_q <= ifid_valid_q;
         idex_pc_q <= ifid_pc_q;
+        idex_link_q <= ifid_link;
         idex_ctrl_q <= ifid_exc_q ? '0 : id_ctrl;
         idex_imm_q <= id_imm;
         idex_instr_q <= ifid_rvc_q ? {16'b0, ifid_parcel_q}
@@ -2722,6 +3201,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; (
           ifid_exc_q <= 1'b0;
           straddle_q <= 1'b1;
           straddle_lo_q <= parcel16;
+          straddle_va_q <= pc_q + 64'd2;
         end else begin
           ifid_valid_q <= 1'b1;
           ifid_pc_q <= pc_q;

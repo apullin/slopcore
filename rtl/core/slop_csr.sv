@@ -16,7 +16,9 @@ module slop_csr #(
     // FPGA timing structures (#53, slop_cache_pkg::FPGA_TIMING):
     // read-only check from the write intent, parallel PMP.
     /* verilator lint_off UNUSEDPARAM */
-    parameter bit FPGA_TIMING = 1'b0
+    parameter bit FPGA_TIMING  = 1'b0,
+    parameter bit LOCAL_RMW    = 1'b0,
+    parameter bit ONE_PMP_PORT = 1'b0
     /* verilator lint_on UNUSEDPARAM */
 ) (
     input  wire        clk_i,
@@ -35,6 +37,8 @@ module slop_csr #(
     // wr_en_i without its commit conditions. Read with FPGA_TIMING.
     /* verilator lint_off UNUSEDSIGNAL */
     input  wire        wr_intent_i,
+    input  wire [1:0]  csr_op_i,      // funct3[1:0] for local RMW
+    input  wire [63:0] raw_src_i,     // rs1 or zimm for local RMW
     /* verilator lint_on UNUSEDSIGNAL */
     input  wire [63:0] wdata_i,
     // Privileged-instruction legality helpers (EX)
@@ -76,6 +80,8 @@ module slop_csr #(
     output logic       vs_sum_o,     // vsstatus.SUM (HLV)
     output logic       vs_mxr_o,     // vsstatus.MXR (HLV stage 1)
     output logic [63:0] hgatp_o,
+    output logic        adue_dis_o,
+    output logic        vs_adue_dis_o,
     output logic [63:0] mstatus_o,
     output logic [63:0] xret_pc_o,    // mepc or sepc per sys_op_i
     input  wire        retire_i,      // an instruction retired in WB
@@ -125,7 +131,20 @@ module slop_csr #(
     input  wire [1:0]  pmp_acc_c_i,
     input  wire [1:0]  pmp_priv_c_i,
     input  wire        pmp_wide_c_i,
-    output logic       pmp_allow_c_o
+    output logic       pmp_allow_c_o,
+    output logic       pmp_unif_a_o,
+    output logic       pmp_unif_b_o,
+    output logic       pmp_unif_c_o,
+    // Shared single-port PMP miss engine (ONE_PMP_PORT=1 under FPGA_TIMING):
+    // eliminates 6 of the 7 16-entry 54-bit CARRY8 comparator arrays.
+    /* verilator lint_off UNUSEDSIGNAL */
+    input  wire [63:0] pmp_sh_addr_i,
+    input  wire [1:0]  pmp_sh_acc_i,
+    input  wire [1:0]  pmp_sh_priv_i,
+    input  wire        pmp_sh_wide_i,
+    /* verilator lint_on UNUSEDSIGNAL */
+    output logic       pmp_sh_allow_o,
+    output logic       pmp_sh_unif_o
 );
   localparam logic [1:0] PRIV_U = 2'b00, PRIV_S = 2'b01, PRIV_M = 2'b11;
 
@@ -186,8 +205,22 @@ module slop_csr #(
   assign vs_mxr_o = vs_mxr_q;
   assign hgatp_o = hgatp_q;
   assign sum_o = dvirt_o ? vs_sum_q : mstatus_sum_q;
-  assign mxr_o = dvirt_o ? vs_mxr_q : mstatus_mxr_q;
+  // RISC-V Hypervisor spec: HS mstatus.MXR makes execute-only pages
+  // readable in BOTH VS-stage and G-stage guest translations.
+  assign mxr_o = mstatus_mxr_q || (dvirt_o && vs_mxr_q);
   assign hs_mxr_o = mstatus_mxr_q;
+  assign adue_dis_o = !menvcfg_q[61];
+  assign vs_adue_dis_o = !(menvcfg_q[61] && henvcfg_q[61]);
+
+  function automatic logic [63:0] local_rmw(input logic [63:0] old_v);
+    if (!LOCAL_RMW) return wdata_i;
+    unique case (csr_op_i)
+      2'b01:   return raw_src_i;
+      2'b10:   return old_v | raw_src_i;
+      2'b11:   return old_v & ~raw_src_i;
+      default: return raw_src_i;
+    endcase
+  endfunction
 
   // hstatus / vsstatus compositions.
   logic [63:0] hstatus_val, vsstatus_val;
@@ -381,7 +414,8 @@ module slop_csr #(
       12'h605: csr_rdata = htimedelta_q;                          // htimedelta
       12'h606: csr_rdata = hcounteren_q;                          // hcounteren
       12'h607: csr_rdata = 64'd0;                                 // hgeie
-      12'h60A: csr_rdata = henvcfg_q;                             // henvcfg
+      12'h60A: csr_rdata = {henvcfg_q[63:62], henvcfg_q[61] & menvcfg_q[61],
+                            henvcfg_q[60:0]};                      // henvcfg
       12'h643: csr_rdata = htval_q;                               // htval
       12'h644: csr_rdata = hvip_q & 64'h444;                      // hip
       12'h645: csr_rdata = hvip_q;                                // hvip
@@ -577,7 +611,8 @@ module slop_csr #(
       12'h605: trace_wval = htimedelta_q;                          // htimedelta
       12'h606: trace_wval = hcounteren_q;                          // hcounteren
       12'h607: trace_wval = 64'd0;                                 // hgeie
-      12'h60A: trace_wval = henvcfg_q;                             // henvcfg
+      12'h60A: trace_wval = {henvcfg_q[63:62], henvcfg_q[61] & menvcfg_q[61],
+                             henvcfg_q[60:0]};                     // henvcfg
       12'h643: trace_wval = htval_q;                               // htval
       12'h644: trace_wval = hvip_q & 64'h444;                      // hip
       12'h645: trace_wval = hvip_q;                                // hvip
@@ -926,13 +961,36 @@ module slop_csr #(
   // only) fails, also in M-mode. Proven equal to the serial
   // pmp_check (#78).
   /* verilator lint_off UNUSEDSIGNAL */
+  function automatic logic pmp_pri16(
+      input logic [15:0] h,
+      input logic [15:0] v,
+      input logic        def_val);
+    logic [7:0] ph, pv;
+    logic [3:0] qh, qv;
+    logic [1:0] sh, sv;
+    for (int p = 0; p < 8; p++) begin
+      ph[p] = h[2*p] | h[2*p+1];
+      pv[p] = h[2*p] ? v[2*p] : v[2*p+1];
+    end
+    for (int q = 0; q < 4; q++) begin
+      qh[q] = ph[2*q] | ph[2*q+1];
+      qv[q] = ph[2*q] ? pv[2*q] : pv[2*q+1];
+    end
+    for (int s = 0; s < 2; s++) begin
+      sh[s] = qh[2*s] | qh[2*s+1];
+      sv[s] = qh[2*s] ? qv[2*s] : qv[2*s+1];
+    end
+    return sh[0] ? sv[0] : (sh[1] ? sv[1] : def_val);
+  endfunction
+
   function automatic logic pmp_check_par(
       input logic [63:0] addr,
       input logic [1:0]  acc,
       input logic [1:0]  priv,
       input logic        wide);
     logic [53:0] a54, a54o, enc, napot_mask;
-    logic [15:0] lt, eqo, ge_prev, ge_prev_o, hit, hit_o, any, part, perm, first;
+    logic [15:0] lt, eqo, ge_prev, ge_prev_o, hit, hit_o, any_w, part_w, perm;
+    logic        m_def, ok_n, ok_w;
     a54 = addr[55:2];
     a54o = {addr[55:3], 1'b1};
     for (int i = 0; i < 16; i++) begin
@@ -972,27 +1030,63 @@ module slop_csr #(
       else if (acc == 2'd3) perm[i] = pmpcfg_q[i][0] && pmpcfg_q[i][2];
       else                  perm[i] = pmpcfg_q[i][2];
     end
-    any = hit | (wide ? hit_o : 16'd0);
-    part = wide ? (hit ^ hit_o) : 16'd0;
-    for (int i = 0; i < 16; i++) begin
-      first[i] = any[i] && ((any & ((16'd1 << i) - 16'd1)) == 16'd0);
-    end
-    return ((priv == PRIV_M) && (any == 16'd0)) || |(first & perm & ~part);
+    any_w = hit | hit_o;
+    part_w = hit ^ hit_o;
+    m_def = (priv == PRIV_M);
+    ok_n = pmp_pri16(hit, perm, m_def);
+    ok_w = pmp_pri16(any_w, perm & ~part_w, m_def);
+    return wide ? ok_w : ok_n;
   endfunction
   /* verilator lint_on UNUSEDSIGNAL */
 
-  // Fetch: one 4-byte word per check.
+  function automatic logic pmp_page_unif(input logic [43:0] ppn);
+    logic [15:0] u;
+    logic [53:0] lo, hi;
+    for (int i = 0; i < 16; i++) begin
+      hi = pmpaddr_q[i][53:0];
+      lo = (i == 0) ? 54'd0 : pmpaddr_q[i-1][53:0];
+      unique case (pmpcfg_q[i][4:3])
+        2'b00:   u[i] = 1'b1;  // OFF
+        2'b01:   u[i] = !((ppn == hi[53:10]) && (hi[9:0] != 10'd0)) &&
+                        !((i != 0) && (ppn == lo[53:10]) && (lo[9:0] != 10'd0));
+        2'b10:   u[i] = (ppn != hi[53:10]);  // NA4
+        default: u[i] = (pmp_napot_mask_q[i][9:0] == 10'h3FF) ||
+                        (ppn != hi[53:10]);  // NAPOT
+      endcase
+    end
+    return &u;
+  endfunction
+
+  assign pmp_sh_allow_o = ONE_PMP_PORT
+      ? pmp_check_par(pmp_sh_addr_i, pmp_sh_acc_i, pmp_sh_priv_i, pmp_sh_wide_i)
+      : 1'b0;
+  assign pmp_sh_unif_o  = ONE_PMP_PORT ? pmp_page_unif(pmp_sh_addr_i[55:12]) : 1'b0;
+
+`ifdef SYNTHESIS
+  assign pmp_allow_a_o = ONE_PMP_PORT ? 1'b0 : pmp_check_par(pmp_addr_a_i, pmp_acc_a_i, pmp_priv_a_i, 1'b0);
+  assign pmp_allow_d_o = ONE_PMP_PORT ? 1'b0 : pmp_check_par(pmp_addr_d_i, pmp_acc_a_i, pmp_priv_a_i, 1'b1);
+  assign pmp_allow_b_o = ONE_PMP_PORT ? 1'b0 : pmp_check_par(pmp_addr_b_i, pmp_acc_b_i, pmp_priv_b_i, pmp_wide_b_i);
+  assign pmp_allow_c_o = ONE_PMP_PORT ? 1'b0 : pmp_check_par(pmp_addr_c_i, pmp_acc_c_i, pmp_priv_c_i, pmp_wide_c_i);
+  assign pmp_unif_a_o  = ONE_PMP_PORT ? 1'b0 : pmp_page_unif(pmp_addr_a_i[55:12]);
+  assign pmp_unif_b_o  = ONE_PMP_PORT ? 1'b0 : pmp_page_unif(pmp_addr_b_i[55:12]);
+  assign pmp_unif_c_o  = ONE_PMP_PORT ? 1'b0 : pmp_page_unif(pmp_addr_c_i[55:12]);
+`else
+  // Fetch: one 4-byte word per check (always active in simulation for oracle assertions).
   assign pmp_allow_a_o = pmp_check_par(pmp_addr_a_i, pmp_acc_a_i, pmp_priv_a_i, 1'b0);
   assign pmp_allow_d_o = pmp_check_par(pmp_addr_d_i, pmp_acc_a_i, pmp_priv_a_i, 1'b1);
   assign pmp_allow_b_o = pmp_check_par(pmp_addr_b_i, pmp_acc_b_i, pmp_priv_b_i, pmp_wide_b_i);
   assign pmp_allow_c_o = pmp_check_par(pmp_addr_c_i, pmp_acc_c_i, pmp_priv_c_i, pmp_wide_c_i);
-`ifndef SYNTHESIS
+  assign pmp_unif_a_o  = pmp_page_unif(pmp_addr_a_i[55:12]);
+  assign pmp_unif_b_o  = pmp_page_unif(pmp_addr_b_i[55:12]);
+  assign pmp_unif_c_o  = pmp_page_unif(pmp_addr_c_i[55:12]);
   // Every cycle: the parallel verdict equals main's serial one.
   always_ff @(posedge clk_i) begin
     if ((pmp_allow_a_o != pmp_check(pmp_addr_a_i, pmp_acc_a_i, pmp_priv_a_i, 1'b0)) ||
         (pmp_allow_d_o != pmp_check(pmp_addr_d_i, pmp_acc_a_i, pmp_priv_a_i, 1'b1)) ||
         (pmp_allow_b_o != pmp_check(pmp_addr_b_i, pmp_acc_b_i, pmp_priv_b_i, pmp_wide_b_i)) ||
-        (pmp_allow_c_o != pmp_check(pmp_addr_c_i, pmp_acc_c_i, pmp_priv_c_i, pmp_wide_c_i)))
+        (pmp_allow_c_o != pmp_check(pmp_addr_c_i, pmp_acc_c_i, pmp_priv_c_i, pmp_wide_c_i)) ||
+        (ONE_PMP_PORT &&
+         (pmp_sh_allow_o != pmp_check(pmp_sh_addr_i, pmp_sh_acc_i, pmp_sh_priv_i, pmp_sh_wide_i))))
       $error("slop_csr: parallel PMP verdict differs from pmp_check");
   end
 `endif
@@ -1019,12 +1113,19 @@ module slop_csr #(
 
   // Dedicated counter incrementers so retire_i only gates DFFE enable
   // instead of feeding into a 64-bit Kogge-Stone adder carry chain.
-  logic [63:0] mtime_inc, mcycle_inc, minstret_inc, minstret_wr_val;
+  logic [63:0] mtime_inc, minstret_wr_val;
+`ifdef SYNTHESIS
+  (* keep = "true" *) logic [63:0] mcycle_inc, minstret_inc;
+`else
+  logic [63:0] mcycle_inc, minstret_inc;
+`endif
   logic        mcycle_wr_en, minstret_wr_en;
+  logic [63:0] mcycle_wr_val;
   assign mtime_inc = mtime_q + 64'd1;
   assign mcycle_inc = mcycle_q + 64'd1;
   assign minstret_inc = minstret_q + 64'd1;
-  assign minstret_wr_val = wdata_i - 64'(!mcountinhibit_q[2]);
+  assign mcycle_wr_val = local_rmw(mcycle_q);
+  assign minstret_wr_val = local_rmw(minstret_q) - 64'(!mcountinhibit_q[2]);
   assign mcycle_wr_en = !trap_take_i && !ret_en_i && wr_en_i && !illegal_o &&
                         (addr_i == 12'hB00);
   assign minstret_wr_en = !trap_take_i && !ret_en_i && wr_en_i && !illegal_o &&
@@ -1037,7 +1138,7 @@ module slop_csr #(
       minstret_q <= 64'd0;
     end else begin
       mtime_q <= mtime_inc;
-      if (mcycle_wr_en)             mcycle_q <= wdata_i;
+      if (mcycle_wr_en)             mcycle_q <= mcycle_wr_val;
       else if (!mcountinhibit_q[0]) mcycle_q <= mcycle_inc;
       if (minstret_wr_en)                       minstret_q <= minstret_wr_val;
       else if (retire_i && !mcountinhibit_q[2]) minstret_q <= minstret_inc;
@@ -1084,7 +1185,9 @@ module slop_csr #(
       mip_ssip_q <= 1'b0;
       mip_seip_q <= 1'b0;
       mip_stip_q <= 1'b0;
-      menvcfg_q <= 64'd0;
+      // Svadu ADUE resets to 1 (hardware A/D updates enabled out of reset,
+      // matching docs/VERIFICATION.md; software may clear ADUE to fault).
+      menvcfg_q <= 64'h2000_0000_0000_0000;
       mcountinhibit_q <= 64'd0;
       stvec_q <= 64'd0;
       scounteren_q <= 64'd0;
@@ -1109,7 +1212,7 @@ module slop_csr #(
       hvip_q <= 64'd0;
       htimedelta_q <= 64'd0;
       hcounteren_q <= 64'd0;
-      henvcfg_q <= 64'd0;
+      henvcfg_q <= 64'h2000_0000_0000_0000;
       htval_q <= 64'd0;
       htinst_q <= 64'd0;
       hgatp_q <= 64'd0;
@@ -1250,7 +1353,7 @@ module slop_csr #(
             if (virt_q) vs_fs_q <= 2'b11;
           end
           12'h008: begin
-            vstart_q <= wdata_i;
+            vstart_q <= local_rmw(vstart_q);
             mstatus_vs_q <= 2'b11;
             if (virt_q) vs_vs_q <= 2'b11;
           end
@@ -1319,9 +1422,11 @@ module slop_csr #(
             mip_ssip_q <= wdata_i[1];
           end
           12'h180: begin  // satp MODE is WARL: only Bare/Sv39 stick
-            if ((wdata_i[63:60] == 4'd0) || (wdata_i[63:60] == 4'd8)) begin
-              if (virt_q) vsatp_q <= wdata_i;
-              else satp_q <= wdata_i;
+            logic [63:0] satp_w;
+            satp_w = local_rmw(virt_q ? vsatp_q : satp_q);
+            if ((satp_w[63:60] == 4'd0) || (satp_w[63:60] == 4'd8)) begin
+              if (virt_q) vsatp_q <= satp_w;
+              else satp_q <= satp_w;
             end
           end
           12'h200: begin  // vsstatus
@@ -1345,8 +1450,10 @@ module slop_csr #(
           12'h243: vstval_q <= wdata_i;
           12'h244: if (hideleg_q[2]) hvip_q[2] <= wdata_i[1];
           12'h280: begin  // vsatp
-            if ((wdata_i[63:60] == 4'd0) || (wdata_i[63:60] == 4'd8)) begin
-              vsatp_q <= wdata_i;
+            logic [63:0] vsatp_w;
+            vsatp_w = local_rmw(vsatp_q);
+            if ((vsatp_w[63:60] == 4'd0) || (vsatp_w[63:60] == 4'd8)) begin
+              vsatp_q <= vsatp_w;
             end
           end
           12'h600: begin  // hstatus (VSBE/VGEIN/VSXL read-only here)
@@ -1368,14 +1475,16 @@ module slop_csr #(
           12'h605: htimedelta_q <= wdata_i;
           12'h606: hcounteren_q <= wdata_i & 64'h7;
           12'h607: ;  // hgeie: GEILEN = 0, ignore
-          12'h60A: henvcfg_q <= wdata_i & 64'h2000_0000_0000_0001;  // ADUE|FIOM WARL
+          12'h60A: henvcfg_q <= wdata_i & {2'b00, menvcfg_q[61], 60'd0, 1'b1};  // ADUE|FIOM WARL
           12'h643: htval_q <= wdata_i;
           12'h644: hvip_q[2] <= wdata_i[2];  // hip.VSSIP alias
           12'h645: hvip_q <= wdata_i & 64'h444;
           12'h64A: htinst_q <= wdata_i;
           12'h680: begin  // hgatp MODE WARL: Bare/Sv39x4
-            if ((wdata_i[63:60] == 4'd0) || (wdata_i[63:60] == 4'd8)) begin
-              hgatp_q <= wdata_i;
+            logic [63:0] hgatp_w;
+            hgatp_w = local_rmw(hgatp_q);
+            if ((hgatp_w[63:60] == 4'd0) || (hgatp_w[63:60] == 4'd8)) begin
+              hgatp_q <= hgatp_w;
             end
           end
           12'h300: begin  // mstatus
@@ -1441,8 +1550,10 @@ module slop_csr #(
           default: begin
             if ((addr_i >= 12'h3B0) && (addr_i <= 12'h3BF)) begin
               if (!pmp_locked(int'(addr_i[3:0]))) begin
-                pmpaddr_q[addr_i[3:0]] <= {10'd0, wdata_i[53:0]};
-                pmp_napot_mask_q[addr_i[3:0]] <= wdata_i[53:0] ^ (wdata_i[53:0] + 54'd1);
+                logic [53:0] pmp_w;
+                pmp_w = 54'(local_rmw(pmpaddr_q[addr_i[3:0]]));
+                pmpaddr_q[addr_i[3:0]] <= {10'd0, pmp_w};
+                pmp_napot_mask_q[addr_i[3:0]] <= pmp_w ^ (pmp_w + 54'd1);
               end
             end
             // mhpmcounter/mhpmevent and read-only CSRs: ignored or
