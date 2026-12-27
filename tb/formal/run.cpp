@@ -59,6 +59,8 @@ struct Proof {
                            // faster unless there is a large memory
   vector<Bug> bugs;
   vector<string> large = {};  // more configs, for many minutes: only with LARGE=1
+  bool apart = false;         // in the step one question for each promise and
+                              // fact, if one for all of them takes too long
 };
 
 const vector<Proof> kProofs = {
@@ -464,6 +466,17 @@ Answer prove(const Step& s) {
   bool proven = count(base.asserts, 'a') > 0;
   string open;
   for (auto [q, state, name] : {std::tuple{&base, "s", "base"}, std::tuple{&step, "t", "step"}}) {
+    if (s.proof->apart && q == &step) {
+      string left;
+      for (size_t i = 0; i < q->asserts.size(); i++) {
+        Smt one = *q;
+        one.ask("(not " + q->is("a " + to_string(i), state) + ")");
+        if (bitwuzla(s, one, name) != "unsat\n") left += " " + q->asserts[i];
+      }
+      if (!left.empty()) open += string(" ") + name + ":" + left;
+      proven &= left.empty();
+      continue;
+    }
     Smt all = *q, each = *q;
     all.ask("(not " + q->is("a", state) + ")");
     const string got = bitwuzla(s, all, name);
@@ -525,12 +538,13 @@ Answer bug(const Step& s) {
       string kept = "(and true";
       for (size_t k = 0; k < q.asserts.size(); k++)
         if (q.asserts[k][0] == 'a') kept += " " + q.is("a " + to_string(k), now);
-      q.ask("(not " + kept + "))");
+      // Each cycle alone: the later ones take long, and most bugs need only one.
+      Smt one = q;
+      one.ask("(not " + kept + "))");
+      if (bitwuzla(s, one, "deep") == "sat\n")
+        return {true, "found " + to_string(i) + " cycles after a good state: " + s.bug->what};
     }
-    const vector<string> got = lines_of(bitwuzla(s, q, "deep"));
-    const size_t cycle = size_t(std::find(got.begin(), got.end(), "sat") - got.begin());
-    if (cycle == got.size()) return {false, "NOT FOUND: " + s.bug->what};
-    return {true, "found " + to_string(cycle + 1) + " cycles after a good state: " + s.bug->what};
+    return {false, "NOT FOUND: " + s.bug->what};
   }
   model(s, true);
   const string out = run(tools + "/bin/yosys-abc -c \"read_aiger " + s.dir + "/model.aig; fold; strash; bmc3 -F " +
