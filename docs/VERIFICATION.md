@@ -66,6 +66,7 @@ make -C sim formal LARGE=1           # also the sizes that take many minutes (CI
 | `slop_bus_arb` | transactions of the two caches never mix; every answer goes to the cache that asked |
 | `slop_dcache` | a load gets what the last store before it wrote, through store buffer, look-ahead, misses and the write-back buffer; FENCE.I leaves memory up to date; a device access reaches the bus exactly once, in order, and behind every write-back before it |
 | `slop_bpred` | a branch keeps its number from IF to MEM; every lookup uses exactly the directions before it, also after a wrong guess or a trap; training changes only what was read for that branch |
+| `slop_bpred` with 16 branches | the same when they turn out wrong in any order, one inside the other; a branch that commits trains with its real direction and its own address ([what is assumed](#the-direction-predictor-in-both-cores)) |
 | `slop_ooo_iq` | every instruction that goes in leaves once, started or removed by a flush; the ALUs get what has started and nothing else; not before its operands are there; in each queue the oldest ready one first; whoever waits for what the queues name is ready exactly when the register is there. With and without the early wakeup |
 | `slop_ooo_alu` | each of the 49 one-cycle operations gives the same result as `slop_alu` or `slop_bext` of today's core |
 | `slop_ooo_branch` | a branch is taken as the instruction set says; a JALR goes to the right address; a wrong guess is always noticed, and a right one never called wrong |
@@ -112,6 +113,25 @@ core too, have their real size, but the small TLB of the memory queue has only 2
 pages there), and only simulation checks that the neighbours keep to the
 assumptions. The cache variant with registered
 SRAM outputs (`SLOP_SRAM_OREG`) has no proof.
+
+### The direction predictor in both cores
+
+`fv_bpred.sv` proves `slop_bpred` for today's core, `fv_bpred_16.sv` for the
+out-of-order one (#295). What the first one assumes does not all hold there:
+
+| Assumed for today's core | In the out-of-order core | In `fv_bpred_16.sv` |
+|---|---|---|
+| at most two branches wait in ID, one is in EX, one in MEM | no: up to 16 branches and JALR | up to 16 |
+| they go in order | no: they run in any order, and commit in order | any of the 16 turns out wrong, the oldest commits |
+| a wrong guess restarts fetch in the cycle it is found | yes, unless there is a trap in that cycle, which wins | the same |
+| any other instruction in EX may restart fetch, too | no: the others do it when they commit, as a trap does | only `trap_i` |
+| EX is empty in the cycle after a restart | no: the next wrong guess, of an older branch, may follow at once | not assumed |
+| nothing comes in during a restart or a trap | yes | the same |
+| nothing comes in behind a branch guessed taken in the same cycle | yes, and never two branches in one cycle | at most one branch or JALR |
+
+New assumptions there: a branch runs and commits at the earliest two cycles after fetch
+has handed it over, it turns out wrong at most once and not in the cycle in which
+it commits, and no branch commits together with a trap.
 
 ## riscv-dv random-instruction regression vs Spike (issue #8)
 

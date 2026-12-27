@@ -812,6 +812,44 @@ Tests: `bpred_tb.cpp`, `bpred_directed.S` (branches with traps, interrupts,
 FENCE.I and faults between them; it counts the wrong guesses) and
 `bpred_irq_directed.S` (an interrupt at every place in a run of branches).
 
+### With 16 branches in any order
+
+The out-of-order core ([`OOO_DESIGN.md`](OOO_DESIGN.md)) uses the same
+`slop_bpred`, `slop_jpred` and `slop_fetch` with `ANY_ORDER = 1` (#295). Up to
+16 branches and `jalr` are on their way there (`BRANCHES`), and a wrong guess can
+come to light while older ones are still open. Today's core is built with
+`ANY_ORDER = 0` and does not change.
+
+- **Numbers.** Fetch gives each branch and `jalr` a number from 0 to 15 (`no_o`),
+  at most one per cycle, because rename also takes only one. In the core model that
+  costs nothing. While all 16 are in use, fetch waits.
+- **Going back.** Each number has a row in small LUT RAMs: the history before
+  it, the pointer of the return stack, how many returns and indirect jumps came
+  before it. A wrong guess reads the row of its number, a trap that of the oldest
+  one that has not committed. The one entry that a wrong path has popped first is
+  put back on the return stack.
+- **Direct calls** (`jal` that writes `ra` or `t0`) have no number, but they push,
+  too. A trap can throw away some that no row knows about. So the core reports those that
+  commit (`calls_i`), and after a trap the pointer is the one behind the last
+  instruction that has committed.
+- **Learning** happens when an instruction commits, one per cycle: `commit_i`,
+  and `commit_wrong_i` if the guess was wrong.
+
+| By Yosys, `make -C sim ooo-levels` | Levels | LUTs, with those used as RAM | Registers |
+|---|---:|---:|---:|
+| `slop_bpred` today / with 16 | 5 / 6 | 252 / 298 | 156 / 138 |
+| `slop_jpred` today / with 16 | 3 / 7 | 262 / 331 | 231 / 165 |
+| all of `slop_fetch` today / with 16 | 17 to 18 / 18 | | 723 / 649 |
+
+So the predictors stay within the 8 levels of the design. Fetch as a whole does not,
+today neither: it finds, expands and guesses two instructions in one cycle.
+Four stages (#155) are to change that.
+
+Tests: `make -C sim bpred_16 jpred_16 fetch_ooo`. The first two compare each
+predictor with the C++ model, on random branches, wrong guesses inside wrong guesses and
+traps (`ooo_window.h` plays the core behind fetch). `fetch_ooo` runs random programs
+through all of `slop_fetch` and checks every instruction, number and guess.
+
 ## Jump predictor
 
 `slop_jpred.sv` (#182) guesses where an indirect jump goes, that is a `jalr`:

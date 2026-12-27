@@ -5,10 +5,11 @@
 // Synthesizes with sv2v and Yosys and follows the netlist from register to
 // register. Levels: a LUT and the read of a LUT RAM count one each, a carry
 // chain one whatever its length, the multiplexers behind the LUTs of a
-// slice (MUXF7 to F9) nothing. No placement and no wires: this compares
-// designs, only Vivado (fpga/scripts/ooo_clock.tcl) says what clock they
-// reach. --path prints the longest path, and the levels into other
-// registers. Run it through `make -C sim ooo-levels`.
+// slice (MUXF7 to F9) nothing. Block RAMs begin and end a path, like
+// registers. No placement and no wires: this compares designs, only Vivado
+// (fpga/scripts/ooo_clock.tcl) says what clock they reach. --path prints the
+// longest path, and the levels into other registers. Run it through
+// `make -C sim ooo-levels`.
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -157,6 +158,7 @@ Netlist read_blif(const string& blif) {
 }
 
 bool is_register(const Cell& c) { return starts(c.type, "FD"); }
+bool is_block_ram(const Cell& c) { return starts(c.type, "RAMB"); }
 bool is_ram(const Cell& c) { return starts(c.type, "RAM"); }
 bool is_output(const Pin& p) {
   // O, Q, the carry's CO and O[n], and the data of a RAM: DOA, SPO, DPO.
@@ -173,7 +175,7 @@ string ram_port(const string& pin) {
 
 // Levels from an input to an output of a cell, -1 if there is no way.
 int cost(const Cell& c, const Pin& in, const Pin& out) {
-  if (is_register(c)) return -1;
+  if (is_register(c) || is_block_ram(c)) return -1;   // clocked, a block RAM also to read
   if (is_ram(c)) {         // read address to the data of its port; writes are clocked
     const bool address = starts(in.name, "ADDR") || starts(in.name, "DPRA") || in.name[0] == 'A';
     return address && ram_port(in.name) == ram_port(out.name) ? 1 : -1;
@@ -261,13 +263,14 @@ int main(int argc, char** argv) {
   follow(&n);
 
   // A path ends in a register or a RAM write. into: by the name of the register.
-  int luts = 0, ram = 0, registers = 0;
+  int luts = 0, ram = 0, blocks = 0, registers = 0;
   vector<int> last;
   std::map<string, int> into;
   for (const Cell& c : n.cells) {
     luts += starts(c.type, "LUT");
     registers += is_register(c);
-    if (is_ram(c)) ram += ram_luts(c.type);
+    if (is_block_ram(c)) blocks += starts(c.type, "RAMB36") ? 2 : 1;
+    else if (is_ram(c)) ram += ram_luts(c.type);
     if (!is_register(c) && !is_ram(c)) continue;
     string group = c.type;
     for (const Pin& p : c.pins)
@@ -289,8 +292,10 @@ int main(int argc, char** argv) {
                                    [&](int a) { return n.nets[size_t(a)].level == levels; });
   title = top;
   for (const string& p : params) title += " " + p;
-  std::printf("%s: levels %d (%ld ends), LUTs %d + %d as RAM, registers %d\n", title.c_str(),
+  std::printf("%s: levels %d (%ld ends), LUTs %d + %d as RAM, registers %d", title.c_str(),
               levels, count, luts, ram, registers);
+  if (blocks) std::printf(", block RAMs of 18 Kbit %d", blocks);
+  std::printf("\n");
   if (path) {
     print_path(n, worst);
     vector<std::pair<int, string>> order;
