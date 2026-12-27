@@ -19,6 +19,7 @@ then the logic levels below are the only hint.
 - [Reorder buffer](#reorder-buffer)
 - [Slow units](#slow-units)
 - [Memory queue and load pipe](#memory-queue-and-load-pipe)
+- [Decode](#decode)
 - [Run it](#run-it)
 - [What is left out](#what-is-left-out)
 
@@ -39,6 +40,7 @@ LUT levels / LUTs, from `make -C sim ooo-levels`:
 | Reorder buffer | 32 places | 6 / 1,497 | | | |
 | Slow units, the queue with today's units | queue of 3 | **10** / 6,677 | | | |
 | Memory queue and load pipe | 8 places, 64 pages | 7 / 1,910 | | | |
+| Decode | two groups of two decoded instructions wait | 7 / 2,641 | | | |
 
 LUTs used as RAM are included. The one queue for all lanes and the old store
 queue are gone; commit e0c63a6 has them. The one queue handed through 16 bits per instruction, the new queues also the constants
@@ -253,6 +255,29 @@ instruction: it is done, it tries again later, or the head has to do it.
 - The longest way, 7 levels, goes through the small TLB: read, compare the 21
   bits of the page number, allowed or not.
 
+## Decode
+
+[`slop_ooo_decode.sv`](../rtl/ooo/slop_ooo_decode.sv) (#188, #192) puts two of
+today's decoders to work and turns their answers into `dec_t`: where an
+instruction runs, what it reads and writes, and its constants, ready to use.
+Behind the decoders two groups wait for rename, which takes the oldest two
+instructions, one of them, or none.
+
+What keeps it fast:
+
+- Whether an instruction exists is the longest question, 6 to 7 levels in
+  today's decoder. Where it runs is clear from a few bits of it. So both are
+  worked out side by side, and the answer "no" only makes a stop of it.
+- There is one adder. It adds the PC and the immediate, or the PC and the
+  length of the instruction, for no instruction needs both.
+- The operation of an ALU is chosen behind the registers, in the time of
+  rename. Rename only hands it on.
+- How many instructions rename takes comes late. So what is next is worked out
+  for none, one and two of them, and the answer only picks. It does not go on
+  to fetch: there is room when registers say so.
+
+About 1,200 of the LUTs are the two decoders, which today's core has as well.
+
 ## Run it
 
 ```sh
@@ -264,8 +289,10 @@ Each testbench compares the circuit in every cycle with a simple reference,
 on random input and on the corners: full and empty queues, wrong guesses
 inside wrong guesses, traps, and results that are used in the first possible
 cycle. It counts flushes, traps, forwarded loads and cycles without room, and
-fails if one of them never happened. For the queues, rename, the reorder
-buffer and the store queue there are also [proofs](VERIFICATION.md#formal-proofs).
+fails if one of them never happened. Decode is compared with a list typed from
+the manual, for all short encodings and all long ones, as far as opcode,
+`funct3`, `funct7` and `rs2` go. For the queues, rename, the reorder buffer and
+the store queue there are also [proofs](VERIFICATION.md#formal-proofs).
 
 On a machine with Vivado (costs money on AWS, ask first):
 

@@ -754,12 +754,14 @@ The checks above see a mistake only when a wrong result retires. These
 promises are checked in every cycle of every simulation instead, and name
 the block that broke them. Each block of the core (#185,
 [OOO_DESIGN.md](OOO_DESIGN.md)) brings its own, as assertions in its own file;
-the last column says which ones also get a proof in `tb/formal`. The rename
-stage, the ALU queues, the slow queue, the memory queue, the reorder buffer and
-the store queue have theirs already, the rest comes with each ticket.
+the last column says which ones also get a proof in `tb/formal`. Decode, the
+rename stage, the ALU queues, the slow queue, the memory queue, the reorder
+buffer and the store queue have theirs already, the rest comes with each ticket.
 
 | Promise | Where | Also proven |
 |---|---|---|
+| Rename gets the instructions of one path of the program, in order and each once. After a wrong guess the next one is from the right path | decode (#188) | no |
+| No instruction that is illegal, an AMO, LR or SC, or needs a CSR, the FPU or the vector unit goes into the window: the head does it | decode (#192) | no |
 | Instructions retire in program order, each once, and none that a wrong guess or a trap has removed | reorder buffer (#188) | done, `fv_ooo_rob.sv` |
 | An instruction retires only when it is done, and nothing younger than a trap retires with it | reorder buffer (#188) | done, `fv_ooo_rob.sv` |
 | Nobody is told too early that nothing older can fail any more | reorder buffer (#188) | done, `fv_ooo_rob.sv` |
