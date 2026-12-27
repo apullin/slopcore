@@ -383,12 +383,13 @@ Other useful options:
 | Option | Effect |
 |---|---|
 | `--stdin` | forwards your terminal to the UART receiver (`slop_getc()`) |
-| `--console` | interactive raw terminal (no markers, no timeout); Ctrl-] detaches |
+| `--console` | interactive raw terminal (no markers, no timeout); Ctrl-] detaches (with `--save`: stops the SoC and saves) |
 | `--load 0xADDR=F` | an extra image anywhere in DDR4 or HBM, e.g. input data |
 | `--save 0xADDR=F:SIZE` | after the run, writes SIZE bytes (K/M/G) of memory to a file |
 | `--log F` | also writes the UART stream to a file |
 | `--no-cache` | runs with the L1 caches off |
-| `--keep-running` | leaves the SoC running when the tool exits |
+| `--l2` | switches the second-level cache on, if the image has one (none has yet) |
+| `--keep-running` | leaves the SoC running when the tool exits (not with `--save`) |
 | `--memtest all` | full-range DDR4 + HBM test with the FPGA's memory engine |
 | `-q` | prints only the UART output |
 

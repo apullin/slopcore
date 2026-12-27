@@ -409,7 +409,8 @@ relative path was resolved against. `make -C fpga/host test` (also
 part of `make test`) runs the host flow without an FPGA or the SDK:
 `slop_host.c` against a mock of the SDK and the CL
 (`fpga/host/test/`), the F2 Linux invocation with relative, `../` and
-absolute paths, scrub, loads, release, finisher and `--save`.
+absolute paths, scrub, loads, release, finisher and `--save`, also when the
+SoC takes long to stop or never does.
 
 ```
 sudo ./slop_host --afi agfi-XXXX --bin cpu_soc_test.bin               # baremetal
@@ -508,31 +509,47 @@ ECC, which is why it never showed up there.
   D$ (write-back, no Zicbom). Data the SoC wrote is in DDR4/HBM only once
   the line is evicted or `FENCE.I` (cleans every dirty D$ line) ran, so
   power-off / reboot paths that must preserve memory (the pmem disk) need a
-  `FENCE.I` before the finisher write. (With a second-level cache, see
-  below, that is not enough.)
+  `FENCE.I` before the finisher write. A second-level cache is written back
+  when the host holds the SoC, see below.
 
 ### Second-level cache
 
 `slop_fpga_top` can have a second-level cache in UltraRAM (`L2_KIB`,
 `docs/CORE.md` "Second-level cache"). It covers DDR4 and HBM. **No F2 image
-has it, and two locks prevent switching it on by accident:** `L2_KIB` is 0,
-and `slop_fpga_ocl` ties the switch `l2_en_i` to 0, so the cache would stay
-empty even in an image that contains it.
+has it yet:** `cl_slop` keeps the default `L2_KIB = 0`.
 
-The reason is the Linux disk, which lies in memory and is read by the host
-after the run. With the cache, `FENCE.I` before the finisher is no longer
-enough. The hardware part is there: when the host holds the SoC
-(`CTRL.soc_reset_req`), the cache is written back first, and only then
-`STATUS.soc_in_reset` is set. What is missing before it may be switched on:
+In an image that has it, it is off until the host switches it on:
+`slop_host --l2` sets `CTRL.l2_en`, which is 0 after every CL reset. An old
+`slop_host` never sets the bit. `CAPS` says whether there is a cache and how
+large it is; without one, `--l2` ends with exit status 3 before the SoC runs.
+At the end `slop_host` prints the hits, misses and lines written back.
 
-- `slop_host` must treat `soc_in_reset` as the only sign that memory is
-  valid. Today it gives up waiting after a number of polls and saves the
-  disk anyway, and `--save` with `--keep-running` reads memory while the SoC
-  still runs.
-- The switch must be a new `CTRL` bit that resets to 0, and a capability
-  bit must announce the cache. An old `slop_host` then never turns it on.
-- A test on the board: write files, power off, save the disk, boot from it,
-  compare.
+**When memory is valid.** The Linux disk lies in memory, and the host reads
+it after the run. `FENCE.I` before the finisher writes back only the L1, so
+the newest data may still be in the second-level cache. That is written back
+when the host holds the SoC (`CTRL.soc_reset_req`), and only then
+`STATUS.soc_in_reset` is set. This bit is the only sign that memory is valid:
+
+- Power-off, fail code, reboot, marker, timeout: `slop_host` holds the SoC,
+  waits for the bit, and only then saves, or loads the images again. What is
+  only in the L1 at that moment is lost, with or without a second-level cache.
+- If the bit does not come within 10 s, or if memory answers the write-back
+  with errors, `slop_host` ends with exit status 1 and does not touch the
+  `--save` files. The largest cache (8 MiB, 131,072 lines) needs about 0.11 s
+  at 62.5 MHz, the slowest core clock: 16 cycles per line and 38 for the
+  memory (an estimate for the F2).
+- `--save` with `--keep-running` is refused (exit status 3). Ctrl-] with
+  `--save` holds the SoC first.
+- `--tohost` reads memory during the run, so it is refused with `--l2`.
+
+`make -C sim slop-host-sim L2_KIB=1024` runs `slop_host.c` itself on the
+simulated FPGA: a program writes a disk larger than the cache, the disk
+is saved, compared and booted again, also after a reboot, with the switch off
+and with the switch changing during the run.
+
+Still to do before an image has the cache (#160): a Vivado build that holds
+100 MHz with the planned 4 MiB (`L2_KIB = 4096`), and on the board the same disk
+test with Linux.
 
 ### #63 root cause and fix: 16550 without a TX FIFO
 
@@ -586,12 +603,12 @@ Registers `0x000`–`0x04C` as in F3, with these additions/changes:
 
 | Offset | Name | Access | Meaning |
 |---|---|---|---|
-| 0x008 | CTRL | RW | bit 0 `soc_reset_req`, 1 `cache_en`, 2 `tx_drop` (drop instead of back-pressure when the TX FIFO is full), 3 `err_clr` (write 1: clear `mem_err` and the capture) |
+| 0x008 | CTRL | RW | bit 0 `soc_reset_req`, 1 `cache_en`, 2 `tx_drop` (drop instead of back-pressure when the TX FIFO is full), 3 `err_clr` (write 1: clear `mem_err` and the capture), 4 `l2_en` (second-level cache on; stays 0 without one) |
 | 0x00C | STATUS | RO | bits 0–6 as F3, 7 HBM ready, 8 memory engine busy, 9 engine done, 10 engine failed, 11 finisher event |
 | 0x038 | HOST_FLAGS | RW | host bookkeeping, cleared only by a CL reset (`slop_host`: bit 0 DDR4 scrubbed, bit 1 HBM scrubbed) |
 | 0x050 | UART_TX_DATA3 | RO, pops | bits 25:24 = n (0–3) bytes popped, bytes in 7:0, 15:8, 23:16; bit 31 = n ≠ 0 |
 | 0x054 | RAM_SIZE_MB | RO | SoC RAM window (81920 = 80 GiB) |
-| 0x058 | CAPS | RO | bit 0 HBM present, bits 7:4 HBM clock recipe + 1 (`0x11` = H0) |
+| 0x058 | CAPS | RO | bit 0 HBM present, 1 second-level cache present, bits 7:4 HBM clock recipe + 1 (`0x11` = H0), 31:16 size of the second-level cache in KiB |
 | 0x060 / 0x064 | ERR_ADDR_LO / HI | RO | SoC address of the first memory error since clear |
 | 0x068 | ERR_INFO | RO | 31 valid, 30 write, 29 out of window, 28 ID mismatch, 27:26 xRESP, 23:16 request length, 15:0 response ID |
 | 0x06C | ERR_COUNT | RO | memory errors since clear |
@@ -604,6 +621,9 @@ Registers `0x000`–`0x04C` as in F3, with these additions/changes:
 | 0x0C0 / 0x0C4 | MEM_FADDR_LO / HI | RO | AXI address of the first mismatch |
 | 0x0C8 / 0x0CC | MEM_CYC_LO / HI | RO | core cycles the last run took |
 | 0x0D0 | MEM_RERR | RO | AXI error responses in the last run |
+| 0x0D8 / 0x0DC | L2_HITS_LO / HI | RO | second-level cache: hits (LO snapshots HI; 0 without a cache) |
+| 0x0E0 / 0x0E4 | L2_MISSES_LO / HI | RO | misses, the same way |
+| 0x0E8 / 0x0EC | L2_WBACKS_LO / HI | RO | lines written back, the same way |
 
 ### Host runtime (`slop_host`, `fpga/host/`)
 
@@ -622,8 +642,10 @@ sudo fpga/host/slop_host --memtest all                      # full-range DDR4 + 
   non-temporal stores / streaming loads on `--threads N` threads (default 8);
   the rate is printed.
 - `--console`: raw terminal, keystrokes to the UART RX FIFO, Ctrl-] detaches
-  (exit 4; the SoC keeps running with the UART in drop mode). `--stdin`
-  forwards a pipe.
+  (exit 4; the SoC keeps running with the UART in drop mode, but with `--save`
+  it is held and its memory saved). `--stdin` forwards a pipe.
+- `--l2`: switches the second-level cache on, if the image has one (see
+  above).
 - Ends on the finisher, an exit/fail marker (off with `--no-markers` and in
   console mode), `--tohost`, or `--timeout` (0 = none). Waits for DDR4 and HBM
   ready, prints the measured clock, traps and the decoded error capture.

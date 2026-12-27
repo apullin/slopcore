@@ -36,7 +36,8 @@ brought up in QEMU and run unchanged on the FPGA.
   recorded in the OCL error capture, `docs/FPGA_F2.md`).
 - The L1 D$ is write-back and the host's PCIS view of memory does not see
   dirty lines (no Zicbom). On Slopcore `FENCE.I` writes back every dirty D$
-  line.
+  line. If a second-level cache is switched on, the line may stay there until
+  the host holds the SoC in reset (`docs/FPGA_F2.md` "Second-level cache").
 - DDR4 has ECC: memory the host never wrote reads back as an error. The
   host zero-fills all of DDR4 once per AFI load (CL memory engine), so
   memory not loaded with an image reads as zero after an AFI load (and as
@@ -76,9 +77,10 @@ brought up in QEMU and run unchanged on the FPGA.
 - **Power-off and reboot only through SBI SRST.** The kernel is built
   without syscon power-off/reboot drivers (`CONFIG_POWER_RESET` off), and
   the Slopcore OpenSBI (`sw/linux/opensbi/0001-*.patch`) executes `FENCE.I`
-  (writes back every dirty D$ line) before it writes the finisher, so
-  after a power-off the host's view of memory (e.g. the pmem disk it
-  saves) is complete. On a finisher reboot the host reloads
+  (writes back every dirty D$ line) before it writes the finisher. The host
+  then holds the SoC, which also writes back a second-level cache, and waits
+  for `STATUS.soc_in_reset`: from then on its view of memory (e.g. the pmem
+  disk it saves) is complete. On a finisher reboot it does the same and reloads
   OpenSBI, the kernel, the DTB and the initrd, but never anything in the
   pmem window; the disk keeps what the guest wrote.
 
