@@ -242,7 +242,7 @@ How a session ends:
 |---|---|---|
 | `sudo poweroff` | shuts down; OpenSBI writes back the L1 D$ and powers off through the test finisher | **saved**: `slop-linux` reads the 16 GiB window back, trims it to the file system and replaces `~/slop-disk.ext4` |
 | `sudo reboot` | restarts on the same disk: `slop_host` reloads OpenSBI, the kernel and the DTB, not the disk | the session goes on (after 16 reboots in one session `slop_host` stops with exit status 5, and `slop-linux` saves the disk as after a power-off) |
-| Ctrl-] | keeps running on the FPGA, but nothing can reattach to it | **not saved**: `~/slop-disk.ext4` stays as it was; the window at that moment is kept as `~/slop-disk.ext4.unclean` (`e2fsck -f` it before use) |
+| Ctrl-] | is stopped at once, like a power cut | **not saved**: `~/slop-disk.ext4` stays as it was; the window at that moment is kept as `~/slop-disk.ext4.unclean` (`e2fsck -f` it before use) |
 | SSH drops, outside tmux | `slop_host` ends with your shell | **not saved** |
 
 Rerunning is safe: the downloads, your disk and a loaded AFI are
@@ -313,13 +313,14 @@ sudo ~/slopcore/fpga/host/slop_host --linux --fw fw_jump.bin --image Image --dtb
 - `--linux --fw --image --dtb` load OpenSBI, the kernel and the DTB at
   the addresses above; `--load 0xC80000000=FILE` puts the disk at the
   start of the pmem window.
-- `--console` makes your terminal a raw console; Ctrl-] detaches (exit
-  status 4, the SoC keeps running).
+- `--console` makes your terminal a raw console; Ctrl-] leaves it (exit
+  status 4). With `--save` the SoC is stopped, without it keeps running.
 - `--save 0xC80000000=FILE:8G` writes the first 8 GiB of the window to
   `FILE` when the run ends: the whole file system unless you grew it
   (then `:16G`). `slop_host` saves whenever its run loop ends
   (power-off, fail code, `--on-reboot exit`, Ctrl-], timeout), but not
-  when it stops on a setup or load error or is killed (e.g. SSH drops);
+  when it stops on a setup or load error, is killed (e.g. SSH drops) or
+  cannot stop the SoC (then the old `FILE` stays as it was);
   only a save after `poweroff` (exit status 0) is a consistent disk. Next time,
   `--load 0xC80000000=slop-disk-saved.ext4`. Saving straight to the
   root EBS volume is disk-bound (≈ 130 MB/s); `/dev/shm` or the

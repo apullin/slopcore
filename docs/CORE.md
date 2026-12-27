@@ -556,8 +556,9 @@ beats); see `docs/FPGA_F2.md` (F1).
 `rtl/fpga/slop_l2cache.sv` (#160) sits on the memory bus between the SoC
 and the bridge, so both L1 caches are in front of it and the core does
 not know about it. `slop_fpga_top` builds it only if `L2_KIB` is not 0;
-the default is 0, and no F2 image has it yet (`docs/FPGA_F2.md`
-"Second-level cache").
+the default is 0, and no F2 image has it yet. The host switches it on
+(`slop_host --l2`; `docs/FPGA_F2.md` "Second-level cache"). The plan for the
+F2 is 4 MiB, 8 ways.
 
 | | |
 |---|---|
@@ -615,8 +616,8 @@ run):
 Tests: `make -C sim l2cache` (random traffic against a memory and a model
 that knows which lines are cached, so every transaction, victim and
 counter is checked) and `make -C sim fpgatop-l2` (the SoC tests with the
-cache on, among them a small disk that is written, saved by the host after
-the power-off, and checked by a second boot).
+cache on, and `slop-host-sim`: `slop_host` with a disk larger than the cache
+that is written, saved after the power-off, compared and booted again).
 
 **How the interface will grow.** Today one request is in flight. None of
 this is built, but nothing here has to be undone for it:

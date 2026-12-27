@@ -236,7 +236,7 @@ set -e
 
 # ---- 5. save -------------------------------------------------------------
 # slop_host exit status: 0 = power off (finisher), 5 = reboot limit
-# (also after a clean shutdown), 4 = Ctrl-] (Debian still running), 1 =
+# (also after a clean shutdown), 4 = Ctrl-] (Debian stopped at once), 1 =
 # failure, 3 = setup error (nothing ran, nothing saved).
 if [ ! -s "$SAVED" ]; then
   say "slop_host exit $rc, nothing saved: $DISK is unchanged"
@@ -264,7 +264,7 @@ else
 fi
 case $rc in
   0 | 5) say "the pmem window no longer holds an ext4 file system" ;;
-  4) say "left the console (Ctrl-]): Debian keeps running on the FPGA, but nothing can reattach to it" ;;
+  4) say "left the console (Ctrl-]): Debian was stopped without a shutdown" ;;
   *) say "slop_host exit $rc: Debian did not power off cleanly" ;;
 esac
 say "$DISK is unchanged; $kept"
