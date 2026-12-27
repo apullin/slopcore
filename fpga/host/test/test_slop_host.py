@@ -258,10 +258,20 @@ with tempfile.TemporaryDirectory(prefix="slop-host-test-") as T:
         if os.path.exists(log7) and "release boot_pc" in open(log7).read():
             break
         time.sleep(0.01)
-    # Second slop_host on the same slot lock must fail with exit 3 before touching the FPGA.
-    rc2, _, err2, ev2, _ = run("7b", data, args7, {"MOCK_HOST_FLAGS": "1"})
-    check(case, rc2 == 3 and "already in use" in err2 and not ev2,
-          f"concurrent slop_host rejected before touching FPGA (rc={rc2})")
+    # Second slop_host on the same slot lock must fail with exit 3 before touching the FPGA
+    # (Linux build; non-Linux builds define SV_TEST where slot locking is compiled out).
+    if sys.platform.startswith("linux"):
+        rc2, _, err2, ev2, _ = run("7b", data, args7, {"MOCK_HOST_FLAGS": "1"})
+        check(case, rc2 == 3 and "already in use" in err2 and not ev2,
+              f"concurrent slop_host rejected before touching FPGA (rc={rc2})")
+        log7c = os.path.join(T, "mock-7c.log")
+        r7c = subprocess.run([BIN] + args7, cwd=data,
+                             env=dict(env7, MOCK_LOG=log7c,
+                                      SLOP_HOST_LOCK="/nonexistent_dir_slop/slot0.lock"),
+                             capture_output=True, text=True)
+        check(case, r7c.returncode == 3 and "cannot open slot lock" in r7c.stderr
+              and not os.path.exists(log7c),
+              f"inaccessible slot lock fails closed before touching FPGA (rc={r7c.returncode})")
     proc.send_signal(signal.SIGTERM)
     _, err7 = proc.communicate(timeout=10)
     ev7 = open(log7).read().splitlines()

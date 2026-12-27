@@ -14,6 +14,9 @@
 
 	chosen {
 		bootargs = "console=ttyS0,115200 earlycon=sbi root=/dev/pmem0 rootfstype=ext4 ro rootwait no4lvl dhash_entries=65536 ihash_entries=32768 thash_entries=4096";
+		/* Overwritten with fresh random bytes by slop_host at load time. */
+		rng-seed = <0x0 0x0 0x0 0x0 0x0 0x0 0x0 0x0
+			    0x0 0x0 0x0 0x0 0x0 0x0 0x0 0x0>;
 	};
 
 	cpus {

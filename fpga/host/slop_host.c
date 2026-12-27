@@ -185,11 +185,16 @@ static uint64_t cycles(void) { return rd64(R_CYCLE_LO); }  // LO snapshots HI
 // ---- console (raw terminal) + signal handling -------------------------
 static struct termios tty_saved;
 static bool tty_raw;
+static int stdin_fl_saved = -1;
 static volatile sig_atomic_t got_sig;
 static void restore_tty(void) {
   if (tty_raw) {
     tcsetattr(0, TCSAFLUSH, &tty_saved);
     tty_raw = false;
+  }
+  if (stdin_fl_saved >= 0) {
+    fcntl(0, F_SETFL, stdin_fl_saved);
+    stdin_fl_saved = -1;
   }
 }
 static void on_signal(int sig) {
@@ -210,11 +215,10 @@ static void make_raw(void) {
   if (tcgetattr(0, &tty_saved) != 0) return;
   struct termios t = tty_saved;
   cfmakeraw(&t);
-  t.c_cc[VMIN] = 0;
+  t.c_cc[VMIN] = 1;
   t.c_cc[VTIME] = 0;
   if (tcsetattr(0, TCSAFLUSH, &t) == 0) {
     tty_raw = true;
-    atexit(restore_tty);
   }
 }
 
@@ -316,7 +320,7 @@ static double bar_copy(uint64_t off, uint8_t *host, size_t len, bool from_bar) {
   if (len < (16u << 20)) nt = 1;
   pthread_t th[64];
   struct copy_job jobs[64];
-  const size_t slice = ((len / (size_t)nt) + 63) & ~(size_t)63;
+  const size_t slice = (((len + (size_t)nt - 1) / (size_t)nt) + 63) & ~(size_t)63;
   int started = 0;
   for (int t = 0; t < nt; t++) {
     const size_t o = (size_t)t * slice;
@@ -401,7 +405,11 @@ static bool fdt_rng_seed_prop(const char *const *names, int depth, const char *p
   size_t *got = ctx;
   while (*got < plen) {
     ssize_t r = getrandom(val + *got, plen - *got, 0);
-    if (r <= 0) break;
+    if (r < 0) {
+      if (errno == EINTR) continue;
+      die(3, "getrandom failed while seeding DTB /chosen/rng-seed: %s", strerror(errno));
+    }
+    if (r == 0) die(3, "getrandom returned 0 while seeding DTB /chosen/rng-seed");
     *got += (size_t)r;
   }
 #else
@@ -500,7 +508,8 @@ static void check_paths(const struct load *loads, int nloads, const struct save 
 
 // Map (or read) a file; length rounded up to whole 64-byte lines with
 // zero padding (no partial PCIe writes into ECC-protected DDR4).
-static uint8_t *map_file(const char *path, size_t *len, size_t *maplen, bool *mapped) {
+static uint8_t *map_file(const char *path, bool force_writable, size_t *len, size_t *maplen,
+                         bool *mapped) {
   int fd = open(path, O_RDONLY);
   if (fd < 0) die_path("cannot open", path, errno);
   struct stat st;
@@ -509,7 +518,7 @@ static uint8_t *map_file(const char *path, size_t *len, size_t *maplen, bool *ma
   const size_t padded = (*len + 63) & ~(size_t)63;
   uint8_t *p = NULL;
 #ifndef SV_TEST
-  if (*len >= (1u << 20) && *len == padded) {
+  if (!force_writable && *len >= (1u << 20) && *len == padded) {
     p = mmap(NULL, *len, PROT_READ, MAP_PRIVATE | MAP_POPULATE, fd, 0);
     if (p == MAP_FAILED) p = NULL;
     else {
@@ -518,6 +527,8 @@ static uint8_t *map_file(const char *path, size_t *len, size_t *maplen, bool *ma
       *maplen = *len;
     }
   }
+#else
+  (void)force_writable;
 #endif
   if (!p) {
     p = calloc(1, padded ? padded : 64);
@@ -538,9 +549,9 @@ static uint8_t *map_file(const char *path, size_t *len, size_t *maplen, bool *ma
 static void load_image(const struct load *l, bool verify_all) {
   size_t n, maplen;
   bool mapped = false;
-  uint8_t *buf = map_file(l->path, &n, &maplen, &mapped);
+  uint8_t *buf = map_file(l->path, l->dtb, &n, &maplen, &mapped);
   const size_t n64 = (n + 63) & ~(size_t)63;
-  if (l->dtb && !mapped) {
+  if (l->dtb) {
     const size_t k = fdt_fill_rng_seed(buf, n);
     if (k) info("%s: /chosen/rng-seed filled with %zu fresh random bytes", l->path, k);
     fdt_check_timebase(l->path, buf, n);
@@ -583,10 +594,15 @@ static void load_image(const struct load *l, bool verify_all) {
 }
 
 static void save_range(const struct save *s) {
+  if (got_sig) return;
   check_range(s->path, s->addr, s->size);
   const uint64_t off = s->addr - RAM_BASE;
-  int fd = open(s->path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+  char tmp_path[PATH_MAX];
+  int tn = snprintf(tmp_path, sizeof tmp_path, "%s.tmp.XXXXXX", s->path);
+  if (tn < 0 || (size_t)tn >= sizeof tmp_path) die(3, "save path too long: %s", s->path);
+  int fd = mkstemp(tmp_path);
   if (fd < 0) die_path("cannot create", s->path, errno);
+  (void)fchmod(fd, 0644);
   uint8_t *dst;
   bool mapped = false;
 #ifndef SV_TEST
@@ -603,26 +619,49 @@ static void save_range(const struct save *s) {
 #endif
   if (!dst) {
     dst = malloc(s->size ? s->size : 1);
-    if (!dst) die(3, "out of memory for %s", s->path);
+    if (!dst) {
+      close(fd);
+      unlink(tmp_path);
+      die(3, "out of memory for %s", s->path);
+    }
   }
   const double dt = bar_copy(off, dst, s->size, true);
   const double w0 = now_s();
 #ifndef SV_TEST
   if (mapped) {
-    msync(dst, s->size, MS_SYNC);
+    int ms_err = (msync(dst, s->size, MS_SYNC) != 0) ? errno : 0;
     munmap(dst, s->size);
+    if (ms_err != 0) {
+      close(fd);
+      unlink(tmp_path);
+      die_path("msync failed saving", s->path, ms_err);
+    }
   } else
 #endif
   {
     size_t done = 0;
-    while (done < s->size) {
+    while (!got_sig && done < s->size) {
       ssize_t w = write(fd, dst + done, s->size - done);
-      if (w <= 0) die(3, "cannot write %s", s->path);
+      if (w <= 0) {
+        free(dst);
+        close(fd);
+        unlink(tmp_path);
+        die(3, "cannot write %s", s->path);
+      }
       done += (size_t)w;
     }
     free(dst);
   }
-  close(fd);
+  if (close(fd) != 0 || got_sig) {
+    unlink(tmp_path);
+    if (!got_sig) die(3, "close %s failed", s->path);
+    return;
+  }
+  if (rename(tmp_path, s->path) != 0) {
+    int err = errno;
+    unlink(tmp_path);
+    die_path("cannot rename saved image", s->path, err);
+  }
   info("saved 0x%" PRIx64 "+0x%" PRIx64 " (PCIS 0x%" PRIx64 ") to %s: PCIS read %.3f s = %.2f GB/s, "
        "file write %.3f s", s->addr, s->size, off, s->path, dt, dt > 0 ? s->size / dt / 1e9 : 0.0,
        now_s() - w0);
@@ -661,6 +700,7 @@ static uint32_t engine(int mode, uint64_t axi, uint64_t size, uint64_t seed, boo
 static double scrub(const char *name, uint64_t axi, uint64_t size) {
   const double t0 = now_s();
   for (uint64_t o = 0; o < size; o += 4ull << 30) {
+    if (got_sig) break;
     const uint64_t n = size - o < (4ull << 30) ? size - o : (4ull << 30);
     if (engine(0, axi + o, n, 0, true)) die(1, "%s scrub failed at AXI 0x%" PRIx64, name, axi + o);
   }
@@ -873,17 +913,24 @@ int main(int argc, char **argv) {
 #ifndef SV_TEST
   int lock_fd = -1;
   {
-    char lock_path[256];
+    char lock_path[PATH_MAX];
     const char *override_lock = getenv("SLOP_HOST_LOCK");
-    if (override_lock && *override_lock)
-      snprintf(lock_path, sizeof lock_path, "%s", override_lock);
-    else
-      snprintf(lock_path, sizeof lock_path, "/tmp/slop_host_slot%d.lock", slot);
-    lock_fd = open(lock_path, O_CREAT | O_RDWR, 0666);
-    if (lock_fd >= 0 && flock(lock_fd, LOCK_EX | LOCK_NB) != 0)
-      die(3, "slot %d already in use by another slop_host (%s)", slot, lock_path);
+    int ln = (override_lock && *override_lock)
+                 ? snprintf(lock_path, sizeof lock_path, "%s", override_lock)
+                 : snprintf(lock_path, sizeof lock_path, "/tmp/slop_host_slot%d.lock", slot);
+    if (ln < 0 || (size_t)ln >= sizeof lock_path)
+      die(3, "slot lock path too long");
+    lock_fd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0666);
+    if (lock_fd < 0)
+      die_path("cannot open slot lock", lock_path, errno);
+    if (flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
+      if (errno == EWOULDBLOCK || errno == EAGAIN)
+        die(3, "slot %d already in use by another slop_host (%s)", slot, lock_path);
+      die_path("cannot lock slot", lock_path, errno);
+    }
   }
 #endif
+  atexit(restore_tty);
   install_signals();
 
   // ---- FPGA / AFI / clocks ------------------------------------------
@@ -1015,16 +1062,29 @@ int main(int argc, char **argv) {
       }
       wr(R_HOST_FLAGS, hf);
     }
-    if (scrub_mode == 1 || (scrub_mode == 0 && !(hf & HF_DDR_SCRUBBED))) {
+    if (!got_sig && (scrub_mode == 1 || (scrub_mode == 0 && !(hf & HF_DDR_SCRUBBED)))) {
       scrub("DDR4", 0, ddr_axi);
-      hf |= HF_DDR_SCRUBBED;
-      wr(R_HOST_FLAGS, hf);
+      if (!got_sig) {
+        hf |= HF_DDR_SCRUBBED;
+        wr(R_HOST_FLAGS, hf);
+      }
     }
-    if (hbm_ok && scrub_hbm && (scrub_mode == 1 || !(hf & HF_HBM_SCRUBBED))) {
+    if (!got_sig && hbm_ok && scrub_hbm && (scrub_mode == 1 || !(hf & HF_HBM_SCRUBBED))) {
       scrub("HBM", HBM_AXI, HBM_SIZE);
-      hf |= HF_HBM_SCRUBBED;
-      wr(R_HOST_FLAGS, hf);
+      if (!got_sig) {
+        hf |= HF_HBM_SCRUBBED;
+        wr(R_HOST_FLAGS, hf);
+      }
     }
+  }
+  if (got_sig) {
+    wr(R_CTRL, ctrl_run | CTRL_RESET_REQ);
+    fpga_pci_detach(ocl);
+    fpga_pci_detach(pcis);
+#ifndef SV_TEST
+    if (lock_fd >= 0) close(lock_fd);
+#endif
+    return 128 + (int)got_sig;
   }
   if (nloads == 0) {
     if (keep_running) info("no images: SoC left held");
@@ -1035,7 +1095,10 @@ int main(int argc, char **argv) {
 
   FILE *logf = log_path ? fopen(log_path, "wb") : NULL;
   const bool stdin_is_tty = use_stdin && isatty(0);
-  if (use_stdin) fcntl(0, F_SETFL, fcntl(0, F_GETFL) | O_NONBLOCK);
+  if (use_stdin) {
+    stdin_fl_saved = fcntl(0, F_GETFL);
+    if (stdin_fl_saved >= 0) fcntl(0, F_SETFL, stdin_fl_saved | O_NONBLOCK);
+  }
   int rc = 2;
   const char *why = "timeout";
   int reboots = 0;
@@ -1043,17 +1106,31 @@ int main(int argc, char **argv) {
   double t0 = 0;
 
 run_again:
+  if (use_stdin) {
+    if (stdin_fl_saved < 0) stdin_fl_saved = fcntl(0, F_GETFL);
+    if (stdin_fl_saved >= 0) fcntl(0, F_SETFL, stdin_fl_saved | O_NONBLOCK);
+  }
   // ---- load, release ---------------------------------------------------
   // After a finisher reboot only the boot images are reloaded (Linux
   // reused that memory); anything in the pmem disk window keeps what the
   // guest wrote (OpenSBI writes the D$ back before the finisher).
-  for (int k = 0; k < nloads; k++) {
+  for (int k = 0; !got_sig && k < nloads; k++) {
     if (reboots && loads[k].addr >= PMEM_BASE && loads[k].addr < PMEM_END) {
       info("reboot: %s at 0x%" PRIx64 " (pmem window) kept, not reloaded", loads[k].path,
            loads[k].addr);
       continue;
     }
     load_image(&loads[k], verify_all);
+  }
+  if (got_sig) {
+    if (logf) fclose(logf);
+    wr(R_CTRL, ctrl_run | CTRL_RESET_REQ);
+    fpga_pci_detach(ocl);
+    fpga_pci_detach(pcis);
+#ifndef SV_TEST
+    if (lock_fd >= 0) close(lock_fd);
+#endif
+    return 128 + (int)got_sig;
   }
   if (have_mailbox) {
     uint8_t line[64] = {0};
@@ -1080,6 +1157,16 @@ run_again:
   if (reboots == 0) {
     c0 = cycles();
     t0 = now_s();
+  }
+  if (got_sig) {
+    if (logf) fclose(logf);
+    wr(R_CTRL, ctrl_run | CTRL_RESET_REQ);
+    fpga_pci_detach(ocl);
+    fpga_pci_detach(pcis);
+#ifndef SV_TEST
+    if (lock_fd >= 0) close(lock_fd);
+#endif
+    return 128 + (int)got_sig;
   }
   wr(R_CTRL, ctrl_run);  // release (UART back-pressure on: no tx_drop)
   info("SoC released: boot PC 0x%" PRIx64 ", caches %s, timeout %g s%s", boot_pc,
@@ -1178,7 +1265,17 @@ run_again:
                 rxn = k;
                 detached = true;
               }
-        } else if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+        } else if (r == 0) {
+          if (stdin_is_tty) {
+            struct pollfd pfd = {.fd = 0, .events = POLLIN};
+            if (poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL))) {
+              stdin_open = false;
+              if (console) detached = true;
+            }
+          } else {
+            stdin_open = false;
+          }
+        } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
           stdin_open = false;
           if (console && stdin_is_tty) detached = true;
         }

@@ -171,7 +171,8 @@ int main(int argc, char** argv) {
   d->if_va_i = 0; d->if_priv_i = 3; d->if_virt_i = 0;
   d->d_va_i = 0; d->d_write_i = 0; d->d_exec_i = 0; d->d_priv_i = 3;
   d->d_virt_i = 0;
-  d->d_valid_i = 0;
+  d->d_valid_i = 0; d->d_done_i = 0;
+  d->adue_dis_i = 0; d->vs_adue_dis_i = 0;
   d->walk_grant_i = 1; d->walk_rdata_i = 0; d->walk_pmp_allow_i = 1;
   tick(); tick();
   d->rst_ni = 1;

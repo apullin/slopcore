@@ -13,6 +13,10 @@
 / {
 	model = "Slopcore RV64 SoC (QEMU virt reference)";
 
+	chosen {
+		/delete-property/ rng-seed;
+	};
+
 	cpus {
 		timebase-frequency = <10000000>;
 	};

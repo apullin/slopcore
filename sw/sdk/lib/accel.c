@@ -25,6 +25,22 @@ void slop_sha256_block(const uint32_t block[16], uint32_t h[8]) {
   h[3] = dout[4]; h[2] = dout[5]; h[1] = dout[6]; h[0] = dout[7];
 }
 
+static inline uint32_t load_u32_aligned(const void *p) {
+  uint32_t v;
+  __builtin_memcpy(&v, __builtin_assume_aligned(p, 4), sizeof(v));
+  return v;
+}
+
+static inline uint64_t load_u64_aligned(const void *p) {
+  uint64_t v;
+  __builtin_memcpy(&v, __builtin_assume_aligned(p, 8), sizeof(v));
+  return v;
+}
+
+static inline void store_u32_aligned(void *p, uint32_t v) {
+  __builtin_memcpy(__builtin_assume_aligned(p, 4), &v, sizeof(v));
+}
+
 __attribute__((optimize("no-tree-vectorize")))
 int slop_sha256(const void *msg, size_t len, uint8_t digest[32]) {
   const uint8_t *m = (const uint8_t *)msg;
@@ -32,8 +48,8 @@ int slop_sha256(const void *msg, size_t len, uint8_t digest[32]) {
   uint32_t block[16], h[8];
   size_t nw = len >> 2;
   if ((((uintptr_t)m) & 3) == 0) {
-    const uint32_t *mw = (const uint32_t *)m;
-    for (size_t i = 0; i < nw; i++) block[i] = __builtin_bswap32(mw[i]);
+    for (size_t i = 0; i < nw; i++)
+      block[i] = __builtin_bswap32(load_u32_aligned(m + 4 * i));
   } else {
     for (size_t i = 0; i < nw; i++) {
       const uint8_t *p = m + 4 * i;
@@ -51,11 +67,8 @@ int slop_sha256(const void *msg, size_t len, uint8_t digest[32]) {
   block[15] = (uint32_t)len * 8u;
   slop_sha256_block(block, h);
   if ((((uintptr_t)digest) & 3) == 0) {
-    uint32_t *dw = (uint32_t *)digest;
-    dw[0] = __builtin_bswap32(h[0]); dw[1] = __builtin_bswap32(h[1]);
-    dw[2] = __builtin_bswap32(h[2]); dw[3] = __builtin_bswap32(h[3]);
-    dw[4] = __builtin_bswap32(h[4]); dw[5] = __builtin_bswap32(h[5]);
-    dw[6] = __builtin_bswap32(h[6]); dw[7] = __builtin_bswap32(h[7]);
+    for (int i = 0; i < 8; i++)
+      store_u32_aligned(digest + 4 * i, __builtin_bswap32(h[i]));
   } else {
     for (int i = 0; i < 8; i++) {
       uint32_t w = h[i];
@@ -98,20 +111,24 @@ void slop_hash_update(const void *data, size_t len) {
   volatile uint32_t *hdata = &SLOP_REG32(SLOP_HDATA);
   if ((((uintptr_t)p) & 7) == 0) {
     for (; len >= 32; len -= 32, p += 32) {
-      const uint64_t *q = (const uint64_t *)p;
-      uint64_t d0 = q[0], d1 = q[1], d2 = q[2], d3 = q[3];
+      uint64_t d0 = load_u64_aligned(p + 0);
+      uint64_t d1 = load_u64_aligned(p + 8);
+      uint64_t d2 = load_u64_aligned(p + 16);
+      uint64_t d3 = load_u64_aligned(p + 24);
       *hdata = (uint32_t)d0; *hdata = (uint32_t)(d0 >> 32);
       *hdata = (uint32_t)d1; *hdata = (uint32_t)(d1 >> 32);
       *hdata = (uint32_t)d2; *hdata = (uint32_t)(d2 >> 32);
       *hdata = (uint32_t)d3; *hdata = (uint32_t)(d3 >> 32);
     }
-    for (; len >= 4; len -= 4, p += 4) *hdata = *(const uint32_t *)p;
+    for (; len >= 4; len -= 4, p += 4) *hdata = load_u32_aligned(p);
   } else if ((((uintptr_t)p) & 3) == 0) {
     for (; len >= 16; len -= 16, p += 16) {
-      const uint32_t *q = (const uint32_t *)p;
-      *hdata = q[0]; *hdata = q[1]; *hdata = q[2]; *hdata = q[3];
+      *hdata = load_u32_aligned(p + 0);
+      *hdata = load_u32_aligned(p + 4);
+      *hdata = load_u32_aligned(p + 8);
+      *hdata = load_u32_aligned(p + 12);
     }
-    for (; len >= 4; len -= 4, p += 4) *hdata = *(const uint32_t *)p;
+    for (; len >= 4; len -= 4, p += 4) *hdata = load_u32_aligned(p);
   } else {
     for (; len >= 4; len -= 4, p += 4) {
       *hdata = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
@@ -145,7 +162,7 @@ int slop_hash_final(uint8_t *out, size_t outlen) {
     for (size_t k = 0; k < per && got < outlen; k += 4) {
       uint32_t w = SLOP_REG32(SLOP_HDOUT);
       if (aligned_out && outlen - got >= 4) {
-        *(uint32_t *)(out + got) = w;
+        store_u32_aligned(out + got, w);
         got += 4;
       } else {
         for (int b = 0; b < 4 && got < outlen; b++) out[got++] = (uint8_t)(w >> (8 * b));

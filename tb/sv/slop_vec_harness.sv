@@ -145,7 +145,7 @@ module slop_vec_harness (
       .fpu_flags_i  (f_flags)
   );
 
-  slop_fpu u_fpu (
+  slop_fpu #(.FPGA_TIMING(slop_cache_pkg::FPGA_TIMING)) u_fpu (
       .clk_i     (clk_i),
       .rst_ni    (rst_ni),
       .req_i     (f_req),
