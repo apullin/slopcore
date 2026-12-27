@@ -104,6 +104,12 @@ module slop_fpga_ocl #(
   logic [63:0] eng_base, eng_size, eng_seed, eng_fail_addr, eng_cycles;
   logic [31:0] eng_mism, eng_rerr;
 
+  // No second-level cache on the F2 yet, and its switch stays off here
+  // even if somebody sets L2_KIB (docs/FPGA_F2.md "Second-level cache").
+  /* verilator lint_off UNUSEDSIGNAL */
+  logic [63:0] unused_l2_hits, unused_l2_misses, unused_l2_wbacks;
+  /* verilator lint_on UNUSEDSIGNAL */
+
   assign soc_in_reset_o = soc_in_reset;
 
   slop_ocl_regs #(
@@ -172,6 +178,10 @@ module slop_fpga_ocl #(
       .soc_reset_req_i   (soc_reset_req),
       .boot_pc_i         (boot_pc),
       .cache_en_i        (cache_en),
+      .l2_en_i           (1'b0),
+      .l2_hits_o         (unused_l2_hits),
+      .l2_misses_o       (unused_l2_misses),
+      .l2_wbacks_o       (unused_l2_wbacks),
       .soc_in_reset_o    (soc_in_reset),
       .cycle_count_o     (cycle_count),
       .mem_err_o,

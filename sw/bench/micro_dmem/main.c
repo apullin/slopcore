@@ -8,7 +8,9 @@
  * dirty line, so no victim in the region is dirty) and the chain is
  * walked first (8 passes for W <= 32 KiB, 1 pass above) so the region
  * sees the steady state. Streams: 64 KiB buffers (4x the default D$),
- * one warm-up pass, then the region continues at the buffer start. The
+ * one warm-up pass, then the region continues at the buffer start.
+ * Copies: from one buffer to another, both together 256 KiB (fits into
+ * a second-level cache) or 4 MiB (does not), after one full copy. The
  * expected results are computed in C before the warm-up, so nothing
  * but the kernels touches the D$ between the warm-up and the region. */
 #include "micro.h"
@@ -18,9 +20,11 @@ uint64_t k_chase(uint64_t trips, uint64_t *p);
 uint64_t k_stream_ld(uint64_t trips, uint64_t *pos, uint64_t *base, uint64_t *end);
 uint64_t k_stream_st(uint64_t trips, uint64_t *pos, uint64_t *base, uint64_t *end,
                      uint64_t v);
+uint64_t k_copy(uint64_t trips, uint64_t *dst, const uint64_t *src);
 
 #define LINE 64
-#define CHASE_MAX (256 * 1024)
+#define CHASE_MAX (2048 * 1024)
+#define COPY_MAX (2048 * 1024)
 #define STREAM_BYTES (64 * 1024)
 #define STREAM_WORDS (STREAM_BYTES / 8)
 #define STREAM_TRIP_WORDS 64 /* 8 lines per kernel trip */
@@ -68,6 +72,20 @@ static void chase_region(unsigned id, const char *label, uint32_t kib, int rando
   micro_check(label, "node after region", q, (uint64_t)(uintptr_t)node(want));
 }
 
+/* Copies the first `ops` words of a buffer again after a whole pass. */
+static void copy_region(unsigned id, const char *label, uint64_t *dst, uint64_t *src,
+                        uint64_t bytes) {
+  const uint64_t words = bytes / 8, trips = micro_trips(64), ops = trips * 64;
+  SLOP_CHECK(ops <= words);
+  for (uint64_t w = 0; w < words; w++) src[w] = micro_rand();
+  uint64_t r;
+  MICRO_REGION(id, label, ops, k_copy(words / 64, dst, src), r = k_copy(trips, dst, src));
+  uint64_t bad = 0;
+  for (uint64_t w = 0; w < words; w++) bad += dst[w] != src[w];
+  micro_check(label, "words that differ", bad, 0);
+  micro_check(label, "end position", r, (uint64_t)(uintptr_t)(dst + ops));
+}
+
 static uint64_t pattern(uint64_t word) { return (word + 1) * 0x9E3779B97F4A7C15ull; }
 
 int main(void) {
@@ -92,7 +110,9 @@ int main(void) {
   nxt = slop_alloc(CHASE_MAX / LINE * sizeof(uint32_t), 64);
   uint64_t *sld = slop_alloc(STREAM_BYTES, 4096);
   uint64_t *sst = slop_alloc(STREAM_BYTES, 4096);
-  SLOP_CHECK(chase_buf && nxt && sld && sst);
+  uint64_t *csrc = slop_alloc(COPY_MAX, 4096);
+  uint64_t *cdst = slop_alloc(COPY_MAX, 4096);
+  SLOP_CHECK(chase_buf && nxt && sld && sst && csrc && cdst);
 
   MICRO_REGION(1, "empty", ops, k_empty(), r = k_empty());
   micro_check("empty", "result", r, 0);
@@ -130,5 +150,10 @@ int main(void) {
                 (uint64_t)(uintptr_t)(sst + ops % STREAM_WORDS));
   }
 
-  micro_finish(3 + nchase);
+  /* Beyond the L1: these came later, so the older regions keep their ids. */
+  chase_region(4 + nchase, "chase_rand_2m", 2048, 1);
+  copy_region(5 + nchase, "copy_256k", cdst, csrc, 128 * 1024);
+  copy_region(6 + nchase, "copy_4m", cdst, csrc, COPY_MAX);
+
+  micro_finish(6 + nchase);
 }

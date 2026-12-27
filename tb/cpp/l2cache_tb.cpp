@@ -1,0 +1,542 @@
+// Unit testbench for slop_l2cache (#160): a random mbus master in the
+// place of the SoC, mbus_model.h in the place of memory, and two
+// references that share nothing with the RTL:
+//   - a flat memory: what every read must return;
+//   - a model of what is cached (RefCache): which request hits, which
+//     line leaves, and so every transaction the cache may send to memory.
+//
+// Traffic: line reads (data and instructions) and line writes like the L1
+// caches, single beats with random lanes like uncached accesses, atomics
+// (a single read and then a write of the same word), all of them on a
+// few sets so that lines are evicted all the time, at the first and last
+// line of the window and outside it (also 2^k above a cached line).
+// At random moments: flush_i, for a while or as a short pulse; en_i off
+// and on; and a reset, after which the arrays hold random tags and data
+// (they start that way too: UltraRAM has no initial value). While the
+// cache is flushed the "host" changes memory. Bubbles, latency, gaps and
+// back-pressure on both sides change with the phase.
+//
+// Checks:
+//   - read data, number of response beats, rsp_last, no response without
+//     a request; a hit's first beat 5 + DATA_LAT cycles after the request;
+//   - every transaction to memory is one that the model expects, with the
+//     right address, length, lanes, req_inst and data, and stays stable
+//     while memory is not ready;
+//   - with flushed_o the memory holds everything and no request is taken;
+//   - switched off, requests pass in the same cycle;
+//   - hits_o, misses_o and wbacks_o equal the model's counts.
+// At the end every line of the cache is written, read back without any
+// access to memory, and flushed.
+//
+// Usage: l2cache_tb [ops per phase] [seed]
+#include "Vslop_l2cache.h"
+#include "Vslop_l2cache___024root.h"
+#include "mbus_model.h"
+#include "verilated.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <deque>
+#include <memory>
+#include <random>
+#include <set>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+// Must match the build's -G overrides (sim/Makefile l2cache).
+constexpr uint64_t kBase = 0x80000000ULL;     // MEM_BASE
+constexpr uint64_t kSize = 0x1400000000ULL;   // MEM_SIZE: the F2's 80 GiB
+constexpr uint64_t kLines = uint64_t(L2_KIB) * 16;
+constexpr uint64_t kSets = kLines / L2_WAYS;
+
+int g_errors = 0;
+unsigned long long U(uint64_t v) { return static_cast<unsigned long long>(v); }
+#define CHECK(c, ...)                              \
+  do {                                             \
+    if (!(c)) {                                    \
+      std::printf("FAIL cycle %llu line %d: ", U(g_cycle), __LINE__); \
+      std::printf(__VA_ARGS__);                    \
+      std::printf("\n");                           \
+      if (++g_errors >= 10) std::exit(1);          \
+    }                                              \
+  } while (0)
+uint64_t g_cycle = 0;
+
+bool InWindow(uint64_t a) { return a >= kBase && a - kBase < kSize; }
+
+// Flat memory; a word nobody wrote has a value made from its address.
+struct Mem {
+  std::unordered_map<uint64_t, uint64_t> w;
+  uint64_t Get(uint64_t a) const {
+    const auto it = w.find(a >> 3);
+    return it != w.end() ? it->second : (a >> 3) * 0x9E3779B97F4A7C15ULL;
+  }
+  void Put(uint64_t a, uint8_t be, uint64_t d) {
+    uint64_t v = Get(a);
+    for (int i = 0; i < 8; ++i) {
+      if (be >> i & 1) v = (v & ~(0xFFULL << 8 * i)) | (d & (0xFFULL << 8 * i));
+    }
+    w[a >> 3] = v;
+  }
+};
+
+// Which lines are cached. Victim: the first empty way, else go to the
+// half whose last use is older until one way is left.
+struct RefCache {
+  struct Way {
+    bool valid = false, dirty = false;
+    uint64_t line = 0, used = 0;
+  };
+  std::vector<Way> ways = std::vector<Way>(kLines);
+  uint64_t time = 0, hits = 0, misses = 0, wbacks = 0;
+
+  Way* Set(uint64_t line) { return &ways[(line >> 6) % kSets * L2_WAYS]; }
+  Way* Find(uint64_t line) {
+    Way* s = Set(line);
+    for (int w = 0; w < L2_WAYS; ++w) {
+      if (s[w].valid && s[w].line == line) return &s[w];
+    }
+    return nullptr;
+  }
+  Way* Victim(uint64_t line) {
+    Way* s = Set(line);
+    for (int w = 0; w < L2_WAYS; ++w) {
+      if (!s[w].valid) return &s[w];
+    }
+    auto older = [](const Way& a, const Way& b) { return a.used < b.used; };
+    for (int half = L2_WAYS / 2; half >= 1; half /= 2) {
+      const uint64_t left = std::max_element(s, s + half, older)->used;
+      const uint64_t right = std::max_element(s + half, s + 2 * half, older)->used;
+      if (right < left) s += half;
+    }
+    return s;
+  }
+  void Clear() {
+    for (Way& w : ways) w = Way{};
+  }
+};
+
+struct Op {
+  bool write, line, inst;
+  uint64_t addr;
+  uint8_t be;
+  uint64_t data[8];
+};
+// A transaction the cache has to send to memory.
+struct Txn {
+  bool write, line, inst;
+  uint64_t addr;
+  uint8_t be;
+  bool wback;   // data: the reference memory, else the request's
+};
+}  // namespace
+
+int main(int argc, char** argv) {
+  const long ops_per_phase = argc > 1 ? std::atol(argv[1]) : 3000;
+  const uint64_t seed = argc > 2 ? std::strtoull(argv[2], nullptr, 0) : 1;
+  VerilatedContext context;
+  context.randReset(2);   // random initial contents, registers and arrays
+  context.randSeed(int(seed));
+  const std::unique_ptr<Vslop_l2cache> dut{new Vslop_l2cache{&context}};
+  std::mt19937_64 rng(seed * 7919);
+  auto rnd = [&](uint64_t n) { return rng() % n; };
+  auto one_in = [&](uint64_t n) { return rng() % n == 0; };
+  auto& tag_mem = dut->rootp->slop_l2cache__DOT__u_tag__DOT__mem_q;
+  auto& data_mem = dut->rootp->slop_l2cache__DOT__u_data__DOT__mem_q;
+
+  Mem golden, memory;
+  RefCache ref;
+  std::deque<Txn> expect;
+  std::set<uint64_t> touched;   // lines inside the window
+
+  // Lines on three sets (the first, the last, one between) with more tags
+  // than ways, the window's edges, and lines outside the window: just
+  // below and above it, and far above cached ones.
+  std::vector<uint64_t> lines, outside;
+  for (uint64_t set : {uint64_t(0), kSets - 1, kSets / 2}) {
+    for (int t = 0; t < 2 * L2_WAYS; ++t) {
+      const uint64_t tag = t < L2_WAYS ? uint64_t(t) : rnd(kSize / 64 / kSets);
+      lines.push_back(kBase + (tag * kSets + set) * 64);
+    }
+  }
+  lines.push_back(kBase + kSize - 64);
+  for (uint64_t l : {lines[0], lines[1], lines[size_t(L2_WAYS) * 2]}) {
+    for (int bit = 37; bit < 64; bit += 5) outside.push_back(l | (1ULL << bit));
+  }
+  outside.push_back(kBase - 64);
+  outside.push_back(kBase + kSize);
+
+  long n_ops = 0, n_flush = 0, n_off_ops = 0, n_reset = 0, n_amo = 0;
+  std::unique_ptr<MbusModel> bus;
+  MbusConfig cfg;
+  auto new_bus = [&]() {
+    bus.reset(new MbusModel(
+        cfg, [&](uint64_t a, uint8_t, bool, bool) { return memory.Get(a); },
+        [&](uint64_t a, uint8_t be, uint64_t d) { memory.Put(a, be, d); }));
+  };
+
+  // The request in progress.
+  Op op{};
+  bool offered = false, active = false, decided = false, op_hit = false, op_off = false;
+  int beat = 0, rsp_beats = 0;
+  uint64_t accepted_at = 0, read_word = 0, expect_rd[8] = {};
+  // The transaction in progress on the memory side.
+  Txn txn{};
+  int txn_beat = 0;
+  bool txn_open = false, was_flushed = false;
+  uint64_t mem_txns = 0;
+  int bubble_pct = 0;
+
+  auto compare = [&](const char* when) {
+    for (uint64_t l : touched) {
+      for (int b = 0; b < 8; ++b) {
+        CHECK(memory.Get(l + 8 * b) == golden.Get(l + 8 * b), "%s: memory at 0x%llx is stale",
+              when, U(l + 8 * b));
+      }
+    }
+  };
+
+  // One clock cycle.
+  auto cycle = [&]() {
+    // SoC side. A beat on offer stays; otherwise maybe a bubble.
+    if (offered && !dut->s_req_valid_i && int(rnd(100)) >= bubble_pct) {
+      dut->s_req_valid_i = 1;
+      dut->s_req_addr_i = op.addr + 8 * uint64_t(beat);
+      dut->s_req_write_i = op.write;
+      dut->s_req_len_i = op.line ? 7 : 0;
+      dut->s_req_wdata_i = op.data[beat];
+      dut->s_req_be_i = op.be;
+      dut->s_req_last_i = !op.write || !op.line || beat == 7;
+      dut->s_req_inst_i = op.inst;
+    }
+    const auto d = bus->Outputs();
+    dut->m_req_ready_i = d.req_ready;
+    dut->m_rsp_valid_i = d.rsp_valid;
+    dut->m_rsp_rdata_i = d.rsp_rdata;
+    dut->m_rsp_last_i = d.rsp_last;
+    dut->clk_i = 0;
+    dut->eval();
+
+    MbusModel::Req m{};
+    m.valid = dut->m_req_valid_o;
+    m.fire = m.valid && d.req_ready;
+    m.write = dut->m_req_write_o;
+    m.last = dut->m_req_last_o;
+    m.inst = dut->m_req_inst_o;
+    m.addr = dut->m_req_addr_o;
+    m.wdata = dut->m_req_wdata_o;
+    m.be = dut->m_req_be_o;
+    m.len = dut->m_req_len_o;
+    const bool s_fire = dut->s_req_valid_i && dut->s_req_ready_o;
+
+    if (dut->flushed_o) {
+      CHECK(!dut->s_req_ready_o && !m.valid, "flushed, but not closed");
+      CHECK(!active && expect.empty(), "flushed with a request in progress");
+    }
+    if (dut->flushed_o && !was_flushed) {
+      for (const auto& w : ref.ways) CHECK(!w.valid || !w.dirty, "flushed, 0x%llx never written back", U(w.line));
+      compare("flushed");
+      CHECK(dut->wbacks_o == ref.wbacks, "wbacks_o %llu, expected %llu", U(dut->wbacks_o), U(ref.wbacks));
+      ref.Clear();
+    }
+    was_flushed = dut->flushed_o;
+
+    // First beat of a request: what must happen now? Switched off, it is
+    // on offer to memory before anybody takes it.
+    const bool passed_on = dut->s_req_valid_i && m.valid && !txn_open && expect.empty() &&
+                           m.addr == dut->s_req_addr_i && m.write == op.write && m.wdata == op.data[beat];
+    if (beat == 0 && !decided && (s_fire || passed_on)) {
+      decided = true;
+      op_off = passed_on;
+      CHECK(!dut->flush_i && dut->en_i == !op_off, "request taken by the wrong path (en %d flush %d)",
+            dut->en_i, dut->flush_i);
+      const bool in = InWindow(op.addr);
+      const uint64_t line = op.addr & ~63ULL;
+      if (in) touched.insert(line);
+      op_hit = false;
+      if (op_off || !in) {
+        expect.push_back({op.write, op.line, op.inst, op.addr, op.be, false});
+      } else {
+        RefCache::Way* w = ref.Find(line);
+        op_hit = w != nullptr;
+        ++(op_hit ? ref.hits : ref.misses);
+        if (!op_hit && !op.line) {
+          expect.push_back({op.write, false, op.inst, op.addr, op.be, false});
+        } else if (!op_hit) {
+          w = ref.Victim(line);
+          if (!op.write) expect.push_back({false, true, op.inst, line, 0xFF, false});
+          if (w->valid && w->dirty) {
+            expect.push_back({true, true, false, w->line, 0xFF, true});
+            ++ref.wbacks;
+          }
+          *w = {true, false, line, 0};
+        }
+        if (w != nullptr) {
+          w->used = ++ref.time;
+          w->dirty |= op.write;
+        }
+      }
+      n_off_ops += op_off;
+    }
+    if (s_fire && beat == 0) {
+      active = true;
+      rsp_beats = 0;
+      accepted_at = g_cycle;
+      for (int b = 0; b < 8; ++b) expect_rd[b] = golden.Get(op.addr + (op.line ? 8 * b : 0));
+    }
+
+    // Memory side.
+    if (m.valid && !txn_open) {
+      if (expect.empty()) {
+        // Only a flush may write back without a request.
+        RefCache::Way* w = ref.Find(m.addr & ~63ULL);
+        CHECK(m.write && m.len == 7 && w && w->dirty && !active,
+              "unexpected transaction to memory: write %d addr 0x%llx len %d", m.write, U(m.addr), m.len);
+        if (w) w->dirty = false;
+        ++ref.wbacks;
+        txn = {true, true, false, m.addr, 0xFF, true};
+      } else {
+        txn = expect.front();
+        expect.pop_front();
+      }
+      txn_open = true;
+      txn_beat = 0;
+      ++mem_txns;
+    }
+    if (m.valid) {
+      const bool same = m.write == txn.write && m.addr == txn.addr + 8 * uint64_t(txn_beat) &&
+                        m.len == (txn.line ? 7 : 0) && m.be == txn.be && m.inst == txn.inst &&
+                        m.last == (!txn.write || !txn.line || txn_beat == 7);
+      CHECK(same, "memory request: write %d addr 0x%llx len %d be %02x inst %d last %d, expected write %d "
+            "addr 0x%llx line %d be %02x inst %d beat %d", m.write, U(m.addr), m.len, m.be, m.inst, m.last,
+            txn.write, U(txn.addr), txn.line, txn.be, txn.inst, txn_beat);
+      if (m.write) {
+        const uint64_t want = txn.wback ? golden.Get(m.addr) : op.data[txn_beat];
+        CHECK(m.wdata == want, "write to 0x%llx: 0x%llx, expected 0x%llx", U(m.addr), U(m.wdata), U(want));
+      }
+    }
+    if (m.fire) {
+      ++txn_beat;
+      if (m.last) txn_open = false;
+    }
+
+    // The accepted beat takes effect.
+    bool all_sent = active && (!op.write || !op.line || beat == 8);
+    if (s_fire) {
+      if (op.write) golden.Put(op.addr + 8 * uint64_t(beat), op.be, op.data[beat]);
+      ++beat;
+      if (!op.write || !op.line || beat == 8) offered = false;
+    }
+
+    // Responses.
+    if (dut->s_rsp_valid_o) {
+      const int want_beats = !op.write && op.line ? 8 : 1;
+      CHECK(active && all_sent && rsp_beats < want_beats, "response without a request");
+      CHECK(dut->s_rsp_last_o == (rsp_beats == want_beats - 1), "rsp_last on beat %d", rsp_beats);
+      if (!op.write) {
+        CHECK(dut->s_rsp_rdata_o == expect_rd[rsp_beats & 7], "read 0x%llx beat %d: 0x%llx, expected 0x%llx",
+              U(op.addr), rsp_beats, U(dut->s_rsp_rdata_o), U(expect_rd[rsp_beats & 7]));
+        if (op_hit && rsp_beats == 0) {
+          CHECK(g_cycle - accepted_at == 5 + L2_DATA_LAT, "hit answered after %llu cycles", U(g_cycle - accepted_at));
+        }
+      }
+      read_word = dut->s_rsp_rdata_o;
+      if (++rsp_beats == want_beats) {
+        active = false;
+        CHECK(dut->hits_o == ref.hits && dut->misses_o == ref.misses,
+              "counters %llu/%llu, expected %llu/%llu", U(dut->hits_o), U(dut->misses_o), U(ref.hits), U(ref.misses));
+      }
+    }
+
+    dut->clk_i = 1;
+    dut->eval();
+    bus->Edge(m);
+    if (s_fire) dut->s_req_valid_i = 0;
+    ++g_cycle;
+  };
+  auto start = [&](const Op& o) {
+    op = o;
+    beat = 0;
+    offered = true;
+    decided = false;
+    ++n_ops;
+  };
+  auto busy = [&]() { return offered || active; };
+  auto finish = [&]() {
+    for (uint64_t n = 0; busy(); ++n) {
+      cycle();
+      if (n > 1000 + 200 * kSets + 400 * touched.size()) {
+        CHECK(false, "the request never ends");
+        std::exit(1);
+      }
+    }
+  };
+
+  // Reset at any moment, together with the memory side, as rst_ni of
+  // slop_fpga_top does. Dirty lines are lost; the arrays may be damaged.
+  // Copies on the heap: 8 MiB do not fit on the stack.
+  const std::vector tag_random(&tag_mem[0], &tag_mem[0] + kSets);
+  const std::vector data_random(&data_mem[0], &data_mem[0] + kLines);
+  auto reset = [&]() {
+    dut->rst_ni = 0;
+    dut->eval();
+    dut->s_req_valid_i = 0;
+    dut->m_rsp_valid_i = 0;
+    dut->m_req_ready_i = 0;
+    for (int i = 0; i < 6; ++i) {
+      dut->clk_i = i & 1;
+      dut->eval();
+    }
+    const uint64_t shift = rng();
+    for (uint64_t i = 0; i < kSets; ++i) {
+      if (one_in(2)) tag_mem[i] = tag_random[(i + shift) % kSets];
+    }
+    for (uint64_t i = 0; i < kLines; i += 1 + rnd(4)) data_mem[i] = data_random[(i + shift) % kLines];
+    dut->clk_i = 0;
+    dut->eval();
+    dut->rst_ni = 1;
+    dut->eval();
+    new_bus();
+    golden = memory;
+    ref = RefCache{};
+    expect.clear();
+    offered = active = txn_open = was_flushed = false;
+    ++n_reset;
+  };
+  auto flush = [&]() {
+    dut->flush_i = 1;
+    for (uint64_t n = 0;; ++n) {
+      cycle();
+      if (dut->flushed_o) break;
+      if (n > 1000 + kSets * 8 + kLines * 200) {
+        CHECK(false, "the flush never ends");
+        std::exit(1);
+      }
+    }
+    ++n_flush;
+  };
+
+  dut->en_i = 1;
+  dut->flush_i = 0;
+  new_bus();
+  for (int phase = 0; phase < 12; ++phase) {
+    cfg = MbusConfig{};
+    cfg.seed = seed * 100 + uint64_t(phase);
+    switch (phase % 6) {
+      case 0: bubble_pct = 0; break;
+      case 1: cfg.lat_max = 12; cfg.gap_max = 3; bubble_pct = 30; break;
+      case 2: cfg.lat_min = 2; cfg.lat_max = 6; cfg.ready_pct = 30; bubble_pct = 0; break;
+      case 3: cfg.lat_max = 3; cfg.gap_max = 1; cfg.ready_pct = 60; bubble_pct = 70; break;
+      case 4: cfg.lat_min = 20; cfg.lat_max = 60; cfg.ready_pct = 90; bubble_pct = 10; break;
+      default: cfg.lat_max = 2; cfg.gap_max = 5; cfg.ready_pct = 10; bubble_pct = 50; break;
+    }
+    reset();
+    int flush_left = 0;
+    bool amo = false;
+    uint64_t last_line = lines[0];
+    const uint64_t control = kSets > 1000 ? 20000 : 1500;   // mean cycles between two events
+    for (long left = ops_per_phase; left > 0 || busy() || amo;) {
+      if (!busy()) {
+        Op o{};
+        for (uint64_t& w : o.data) w = rng();
+        if (amo) {
+          o = op;
+          o.write = true;
+          o.data[0] = read_word + 1;
+          amo = false;
+          ++n_amo;
+        } else {
+          const bool out = one_in(20);
+          if (!one_in(3)) last_line = lines[rnd(lines.size())];
+          o.addr = out ? outside[rnd(outside.size())] : last_line;
+          o.line = rnd(100) < 70;
+          o.write = rnd(100) < 45;
+          o.inst = !o.write && one_in(3);
+          o.be = 0xFF;
+          if (!o.line) {
+            const int size = int(rnd(4));
+            const int lane = int(rnd(8)) & ~((1 << size) - 1);
+            o.addr += 8 * rnd(8) + uint64_t(lane);
+            o.be = one_in(8) ? uint8_t(rng()) : uint8_t(((1u << (1 << size)) - 1) << lane);
+            amo = !o.write && !o.inst && one_in(3);
+          }
+          --left;
+        }
+        start(o);
+      }
+      // Flush, switch, reset.
+      if (flush_left > 0) {
+        if (dut->flushed_o && one_in(2)) {
+          // The host writes to memory.
+          const uint64_t a = *std::next(touched.begin(), long(rnd(touched.size() + 1)) % long(std::max<size_t>(touched.size(), 1)));
+          const uint64_t v = rng();
+          memory.Put(a + 8, 0xFF, v);
+          golden.Put(a + 8, 0xFF, v);
+        }
+        if (--flush_left == 0) dut->flush_i = 0;
+      } else if (one_in(control)) {
+        dut->flush_i = 1;
+        flush_left = one_in(3) ? 1 + int(rnd(4)) : int(kSets * 8 + rnd(3000));
+        ++n_flush;
+      }
+      if (one_in(control)) dut->en_i = !dut->en_i;
+      if (one_in(control * 3)) {
+        reset();
+        amo = false;
+      }
+      cycle();
+      if (g_cycle - accepted_at > 400000 + kSets * 40) {
+        CHECK(false, "phase %d hangs", phase);
+        return 1;
+      }
+    }
+    dut->en_i = 1;
+    dut->flush_i = 0;
+    flush();
+    dut->flush_i = 0;
+  }
+
+  // The whole cache: write every line, read them all back, flush.
+  cfg = MbusConfig{};
+  bubble_pct = 0;
+  reset();
+  auto whole = [&](bool write) {
+    for (uint64_t i = 0; i < kLines; ++i) {
+      Op o{write, true, false, kBase + kSize / 2 + i * 64, 0xFF, {}};
+      if (write) for (uint64_t& w : o.data) w = rng();
+      start(o);
+      finish();
+    }
+  };
+  mem_txns = 0;
+  whole(true);
+  whole(false);
+  CHECK(mem_txns == 0 && dut->hits_o == kLines && dut->misses_o == kLines,
+        "a buffer as large as the cache does not stay in it: %llu transactions, %llu hits, %llu misses",
+        U(mem_txns), U(dut->hits_o), U(dut->misses_o));
+  const uint64_t from = g_cycle;
+  flush();
+  CHECK(mem_txns == kLines, "flush wrote %llu lines of %llu", U(mem_txns), U(kLines));
+  const uint64_t full_flush = g_cycle - from;
+  dut->flush_i = 0;
+  cycle();
+  Op o{false, false, false, kBase, 0xFF, {}};
+  start(o);
+  finish();
+  const uint64_t empty_from = g_cycle;
+  flush();
+  std::printf("l2cache_tb %d KiB %d ways DATA_LAT %d: %ld requests (%ld switched off, %ld atomics), %ld flushes, "
+              "%ld resets; flush %llu cycles with every line dirty, %llu empty; %d errors\n",
+              L2_KIB, L2_WAYS, L2_DATA_LAT, n_ops, n_off_ops, n_amo, n_flush, n_reset, U(full_flush),
+              U(g_cycle - empty_from), g_errors);
+  dut->final();
+  if (g_errors != 0) {
+    std::printf("L2CACHE TB FAIL\n");
+    return 1;
+  }
+  std::printf("L2CACHE TB PASS\n");
+  return 0;
+}

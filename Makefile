@@ -6,6 +6,7 @@ RTL := rtl/soc/slop_clint.sv rtl/soc/slop_plic.sv \
 BUILD := build
 # FPGA SoC top + mbus->AXI4 bridge (issue #52).
 FPGA_RTL := rtl/fpga/slop_fifo.sv rtl/fpga/slop_mbus_axi4.sv \
+            rtl/fpga/slop_l2_ram.sv rtl/fpga/slop_l2cache.sv \
             rtl/fpga/slop_axi_memeng.sv rtl/fpga/slop_fpga_top.sv
 # AWS F2 CL core-clock half: OCL registers + FPGA top (issue #54).
 # The CL top fpga/cl_slop/design/cl_slop.sv instantiates Xilinx IP
@@ -69,6 +70,8 @@ lint: ## Verilator lint on all synthesizable RTL
 	verilator --lint-only -Wall -Wno-DECLFILENAME -Irtl/core --top-module slop_cpu +define+SLOP_FPGA_TIMING +define+SLOP_VRF_OREG $(CORE_RTL) $(CACHE_RTL)
 	verilator --lint-only -Wall -Wno-DECLFILENAME -Irtl/core --top-module slop_fpga_top $(CORE_RTL) $(CACHE_RTL) $(RTL) $(FPGA_RTL)
 	verilator --lint-only -Wall -Wno-DECLFILENAME -Irtl/core --top-module slop_fpga_top -GAXI_DATA_W=512 $(CORE_RTL) $(CACHE_RTL) $(RTL) $(FPGA_RTL)
+	verilator --lint-only -Wall -Wno-DECLFILENAME -Irtl/core --top-module slop_fpga_top -GAXI_DATA_W=512 "-GRAM_SIZE=64'h1400000000" -GL2_KIB=1024 $(CORE_RTL) $(CACHE_RTL) $(RTL) $(FPGA_RTL)
+	verilator --lint-only -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Irtl/core --top-module slop_fpga_top +define+SYNTHESIS +define+SLOP_FPGA_TIMING +define+SLOP_VRF_OREG -GL2_KIB=8192 -GL2_WAYS=16 $(CORE_RTL) $(CACHE_RTL) $(RTL) $(FPGA_RTL)
 	verilator --lint-only -Wall -Wno-DECLFILENAME --top-module slop_mbus_axi4 -GAXI_DATA_W=128 rtl/fpga/slop_mbus_axi4.sv
 	verilator --lint-only -Wall -Wno-DECLFILENAME -Irtl/core --top-module slop_fpga_ocl $(CORE_RTL) $(CACHE_RTL) $(RTL) $(FPGA_OCL_RTL)
 	verilator --lint-only -Wall -Wno-DECLFILENAME -Irtl/core --top-module slop_fpga_ocl "-GRAM_SIZE=64'h1400000000" "-GHBM_PRESENT=1'b1" $(CORE_RTL) $(CACHE_RTL) $(RTL) $(FPGA_OCL_RTL)

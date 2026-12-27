@@ -12,7 +12,7 @@
 // 80 GiB) = SoC PA 0x8000_0000 .. 0x14_7FFF_FFFF.
 //
 // Usage: fpga_top_tb [max_cycles] --load 0xADDR=FILE [--load ...]
-//          [--boot 0xADDR] [--no-cache] [--exit-string TEXT]
+//          [--boot 0xADDR] [--no-cache] [--no-l2] [--exit-string TEXT]
 //          [--fail-string TEXT]
 //          [--tohost 0xADDR] [--uart-log FILE] [--uart-in FILE]
 //          [--uart-pop PCT] [--rerun N] [--reset-mid N ...]
@@ -21,6 +21,8 @@
 //          [--expect-err 0xADDR] [--check-bursts N] [--poke 0xADDR=0xVAL]
 //          [--axi-lat A:B] [--axi-gap N] [--axi-ready PCT]
 //          [--axi-seed S]
+//   --no-l2: switch the second-level cache off (it is on by default in a
+//     build that has one, -GL2_KIB=...; its counters are printed).
 //   --tohost: riscv-tests HTIF exit -- the first nonzero write to
 //     that RAM address seen on the AXI W channel ends the run (1 =
 //     pass). Needs --no-cache (with the L1 on, tohost may never be
@@ -123,7 +125,7 @@ int main(int argc, char** argv) {
   const char* uart_log_path = nullptr;
   const char* uart_in_path = nullptr;
   std::string exit_string, fail_string;
-  bool trace_traps = false, cache_en = true, engine_test = false;
+  bool trace_traps = false, cache_en = true, l2_en = true, engine_test = false;
   bool finisher = false;
   int uart_pop_pct = 50, reruns = 0, check_bursts = 0;
   struct MidReset {
@@ -140,6 +142,8 @@ int main(int argc, char** argv) {
       i += n - 1;
     } else if (std::strcmp(argv[i], "--no-cache") == 0) {
       cache_en = false;
+    } else if (std::strcmp(argv[i], "--no-l2") == 0) {
+      l2_en = false;
     } else if (std::strcmp(argv[i], "--load") == 0 && need(i)) {
       char* eq = std::strchr(argv[++i], '=');
       if (eq == nullptr) {
@@ -294,6 +298,7 @@ int main(int argc, char** argv) {
   dut->soc_reset_req_i = 1;
   dut->boot_pc_i = boot_pc;
   dut->cache_en_i = cache_en ? 1 : 0;
+  dut->l2_en_i = l2_en ? 1 : 0;
   dut->uart_tx_pop_i = 0;
   dut->uart_rx_data_i = 0;
   dut->uart_rx_push_i = 0;
@@ -633,6 +638,10 @@ int main(int argc, char** argv) {
     if (rc == 0) std::fprintf(stderr, "UART bursts: %d lines byte-exact\n", seen);
   }
   if (rc == 0 && finisher) std::fprintf(stderr, "reboots: %d\n", reboots);
+  if (dut->l2_hits_o != 0) {
+    std::fprintf(stderr, "L2: %llu hits, %llu misses, %llu write-backs\n", U(dut->l2_hits_o),
+                 U(dut->l2_misses_o), U(dut->l2_wbacks_o));
+  }
   std::fprintf(stderr, "%s\n", axi.Stats().c_str());
   if (uart_log) std::fclose(uart_log);
   dut->final();

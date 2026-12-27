@@ -109,10 +109,10 @@ TESTS    := rv64i_directed rv64m_directed md_directed md_irq_directed md_kill_di
 # additions to these two lists collide in every merge.
 .PHONY: core-single all alu muldiv muldiv_mc decoder regfile csr csr-desc plic mmu fpu fpu-ds1 bext crypto_pipe bpred rvc vec vec-xinit icache dcache core core-par core-quick core-quick-fpga core-par-fpga core-par-fpga-nocache core-ds1 core-xinit sw coverage clean riscv-tests riscv-dv \
         core-mdcomb srammacro directed-bins \
-        axibridge fpgatop-quick fpgatop-aes-reset fpgatop-f2-quick fpgatop fpgatop-rvtests fpgatop-hello \
+        axibridge l2cache fpgatop-l2 fpgatop-l2-16 fpgatop-l2-1024 fpgatop-quick fpgatop-aes-reset fpgatop-f2-quick fpgatop fpgatop-rvtests fpgatop-hello \
         fpgaocl-quick fpgaocl examples examples-bins crypto-header fpgatop-examples fpgatop-f2-examples \
         crypto-lib crypto-lib-files crypto-lib-secrets $(addprefix crypto-lib-trace-,0 1 2 3)
-all: alu muldiv muldiv_mc decoder regfile csr plic mmu fpu fpu-ds1 bext crypto_pipe bpred rvc vec vec-xinit icache dcache core core-ds1 core-single core-mdcomb core-xinit srammacro axibridge fpgatop-quick fpgatop-aes-reset fpgatop-f2-quick fpgatop-f2-examples fpgaocl-quick \
+all: alu muldiv muldiv_mc decoder regfile csr plic mmu fpu fpu-ds1 bext crypto_pipe bpred rvc vec vec-xinit icache dcache core core-ds1 core-single core-mdcomb core-xinit srammacro axibridge l2cache fpgatop-l2 fpgatop-quick fpgatop-aes-reset fpgatop-f2-quick fpgatop-f2-examples fpgaocl-quick \
      examples crypto-header crypto-lib fpgatop-example-hello fpgatop-example-timer_irq coverage
 
 ## ---- Stage gate: upstream riscv-tests (not part of `all`) -------------
@@ -588,7 +588,8 @@ crypto-lib-secrets: $(addprefix crypto-lib-trace-,$(CRYPTO_LIB_KEYS))
 ## ---- FPGA SoC top + mbus->AXI4 bridge (issue #52) ---------------------
 FPGADIR    := $(ROOT)/rtl/fpga
 BRIDGE_RTL := $(FPGADIR)/slop_mbus_axi4.sv
-FPGA_RTL   := $(SOC_RTL) $(FPGADIR)/slop_fifo.sv $(BRIDGE_RTL) \
+L2_RTL     := $(FPGADIR)/slop_l2_ram.sv $(FPGADIR)/slop_l2cache.sv
+FPGA_RTL   := $(SOC_RTL) $(FPGADIR)/slop_fifo.sv $(BRIDGE_RTL) $(L2_RTL) \
               $(FPGADIR)/slop_axi_memeng.sv $(FPGADIR)/slop_fpga_top.sv
 AXI_TB_H   := $(ROOT)/tb/cpp/axi4_slave_model.h
 AXIB_WIDTHS := 64 128 512
@@ -609,27 +610,47 @@ axibridge: $(addprefix $(BUILD)/axi_bridge_tb_,$(AXIB_WIDTHS))
 	  for s in 1 2; do ./axi_bridge_tb_$$w --txns 20000 $(AXIB_SLOW) --axi-seed $$s || exit 1; done; \
 	done
 
+# Second-level cache unit TB: <KiB>_<ways>_<DATA_LAT>, on the F2's 80 GiB
+# window. Part of `all`.
+L2_GEOMS := 1_2_2 16_4_3 1024_8_2 8192_16_4
+l2_geom = $(word $(1),$(subst _, ,$*))
+$(BUILD)/l2cache_tb_%: $(ROOT)/tb/cpp/l2cache_tb.cpp $(ROOT)/tb/cpp/l2cache_tb.vlt $(ROOT)/tb/cpp/mbus_model.h $(L2_RTL) | $(BUILD) $(OBJ)
+	$(VERILATOR) $(VFLAGS_FAST) $(OBJ)/l2_$* --top-module slop_l2cache \
+	  -GSIZE_KIB=$(call l2_geom,1) -GWAYS=$(call l2_geom,2) -GDATA_LAT=$(call l2_geom,3) "-GMEM_SIZE=64'h1400000000" \
+	  -CFLAGS -I$(abspath $(ROOT)/tb/cpp) -CFLAGS -DL2_KIB=$(call l2_geom,1) \
+	  -CFLAGS -DL2_WAYS=$(call l2_geom,2) -CFLAGS -DL2_DATA_LAT=$(call l2_geom,3) \
+	  -o $(abspath $@) $(ROOT)/tb/cpp/l2cache_tb.vlt $(L2_RTL) $(abspath $(ROOT)/tb/cpp/l2cache_tb.cpp)
+l2cache: $(addprefix $(BUILD)/l2cache_tb_,$(L2_GEOMS))
+	cd $(BUILD) && for g in $(L2_GEOMS); do ./l2cache_tb_$$g || exit 1; done
+
+# L2_KIB=1024 on the command line builds the FPGA top harnesses below with
+# a second-level cache of that size (as fpga_top_tb..._l2_1024), and every
+# fpgatop target then runs with it.
+L2_KIB ?= 0
+L2X    := $(if $(filter-out 0,$(L2_KIB)),_l2_$(L2_KIB))
+L2_DEF := $(if $(L2X),-GL2_KIB=$(L2_KIB))
+
 # FPGA top harness: 64-bit AXI (default) and 512-bit (F2 Shell DDR4
 # width). Long firmware runs: no coverage instrumentation.
-$(BUILD)/fpga_top_tb: $(ROOT)/tb/cpp/fpga_top_tb.cpp $(AXI_TB_H) $(FPGA_RTL) $(CPU_INC) | $(BUILD) $(OBJ)
-	$(VERILATOR) $(VFLAGS_FAST) $(OBJ)/fpgatop --top-module slop_fpga_top \
+$(BUILD)/fpga_top_tb$(L2X): $(ROOT)/tb/cpp/fpga_top_tb.cpp $(AXI_TB_H) $(FPGA_RTL) $(CPU_INC) | $(BUILD) $(OBJ)
+	$(VERILATOR) $(VFLAGS_FAST) $(OBJ)/fpgatop$(L2X) --top-module slop_fpga_top $(L2_DEF) \
 	  -CFLAGS -I$(abspath $(ROOT)/tb/cpp) \
 	  -o $(abspath $@) $(FPGA_RTL) $(abspath $(ROOT)/tb/cpp/fpga_top_tb.cpp)
-$(BUILD)/fpga_top_tb_w512: $(ROOT)/tb/cpp/fpga_top_tb.cpp $(AXI_TB_H) $(FPGA_RTL) $(CPU_INC) | $(BUILD) $(OBJ)
-	$(VERILATOR) $(VFLAGS_FAST) $(OBJ)/fpgatop_w512 --top-module slop_fpga_top \
+$(BUILD)/fpga_top_tb_w512$(L2X): $(ROOT)/tb/cpp/fpga_top_tb.cpp $(AXI_TB_H) $(FPGA_RTL) $(CPU_INC) | $(BUILD) $(OBJ)
+	$(VERILATOR) $(VFLAGS_FAST) $(OBJ)/fpgatop_w512$(L2X) --top-module slop_fpga_top $(L2_DEF) \
 	  -GAXI_DATA_W=512 -CFLAGS -I$(abspath $(ROOT)/tb/cpp) -CFLAGS -DAXI_DW_BYTES=64 \
 	  -o $(abspath $@) $(FPGA_RTL) $(abspath $(ROOT)/tb/cpp/fpga_top_tb.cpp)
 # The F2 map (issues #65, #66): 512-bit AXI, 80 GiB RAM window (DDR4 64 GiB
 # at AXI 0 + HBM 16 GiB at AXI 0x10_0000_0000) over a sparse memory model.
-$(BUILD)/fpga_top_tb_f2: $(ROOT)/tb/cpp/fpga_top_tb.cpp $(AXI_TB_H) $(FPGA_RTL) $(FPU_INC) | $(BUILD) $(OBJ)
-	$(VERILATOR) $(VFLAGS_FAST) $(OBJ)/fpgatop_f2 --top-module slop_fpga_top \
+$(BUILD)/fpga_top_tb_f2$(L2X): $(ROOT)/tb/cpp/fpga_top_tb.cpp $(AXI_TB_H) $(FPGA_RTL) $(FPU_INC) | $(BUILD) $(OBJ)
+	$(VERILATOR) $(VFLAGS_FAST) $(OBJ)/fpgatop_f2$(L2X) --top-module slop_fpga_top $(L2_DEF) \
 	  -GAXI_DATA_W=512 "-GRAM_SIZE=64'h1400000000" \
 	  -CFLAGS -I$(abspath $(ROOT)/tb/cpp) -CFLAGS -DAXI_DW_BYTES=64 -CFLAGS -DSLOP_F2_MAP \
 	  -o $(abspath $@) $(FPGA_RTL) $(abspath $(ROOT)/tb/cpp/fpga_top_tb.cpp)
 
 # With the FPGA version of the core, which has the AES tables in block RAM.
-$(BUILD)/fpga_top_tb_fpga: $(ROOT)/tb/cpp/fpga_top_tb.cpp $(AXI_TB_H) $(FPGA_RTL) $(CPU_INC) | $(BUILD) $(OBJ)
-	$(VERILATOR) $(VFLAGS_FAST) $(OBJ)/fpgatop_fpga --top-module slop_fpga_top \
+$(BUILD)/fpga_top_tb_fpga$(L2X): $(ROOT)/tb/cpp/fpga_top_tb.cpp $(AXI_TB_H) $(FPGA_RTL) $(CPU_INC) | $(BUILD) $(OBJ)
+	$(VERILATOR) $(VFLAGS_FAST) $(OBJ)/fpgatop_fpga$(L2X) --top-module slop_fpga_top $(L2_DEF) \
 	  $(SRAM_DEF_fpga) -CFLAGS -I$(abspath $(ROOT)/tb/cpp) \
 	  -o $(abspath $@) $(FPGA_RTL) $(abspath $(ROOT)/tb/cpp/fpga_top_tb.cpp)
 
@@ -669,14 +690,14 @@ FPGA_FW := $(addprefix $(SOCFW)/,fpga_smoke_test.bin cpu_soc_test.bin)
 # fpgatop-rvtests / fpgatop-hello are separate. `all` (core-test) runs
 # the SDK examples on soc_rtl_tb (~35 s) and hello + timer_irq through
 # the FPGA top (a few seconds).
-fpgatop-quick: $(BUILD)/fpga_top_tb $(BUILD)/fpga_top_tb_w512 $(FPGA_FW)
-	cd $(BUILD) && for tb in fpga_top_tb fpga_top_tb_w512; do \
+fpgatop-quick: $(BUILD)/fpga_top_tb$(L2X) $(BUILD)/fpga_top_tb_w512$(L2X) $(FPGA_FW)
+	cd $(BUILD) && for tb in fpga_top_tb$(L2X) fpga_top_tb_w512$(L2X); do \
 	  ./$$tb 50000000 $(FPGA_AXI_ARGS) --reset-mid 3000000 --rerun 1 \
 	    --load 0x80000000=$(SOCFW)/fpga_smoke_test.bin \
 	    --uart-in $(abspath $(ROOT)/sw/fpga-tests/fpga_smoke_uart_in.txt) \
 	    --exit-string "FPGA SMOKE PASS" || exit 1; \
 	done
-	cd $(BUILD) && ./fpga_top_tb 50000000 $(FPGA_AXI_ARGS) --engine-test \
+	cd $(BUILD) && ./fpga_top_tb$(L2X) 50000000 $(FPGA_AXI_ARGS) --engine-test \
 	  --load 0x80000000=$(SOCFW)/cpu_soc_test.bin --exit-string "SOC CPU PASS"
 
 # Resets while the core runs AES (#233), on the FPGA version: 32 from the
@@ -684,8 +705,8 @@ fpgatop-quick: $(BUILD)/fpga_top_tb $(BUILD)/fpga_top_tb_w512 $(FPGA_FW)
 # After them the answers must still be right, and slop_fpga_top checks that
 # no AES table is read when a reset starts. Simulation cannot show what a
 # badly timed reset does to a real block RAM.
-fpgatop-aes-reset: $(BUILD)/fpga_top_tb_fpga example-bin-aes
-	cd $(BUILD) && ./fpga_top_tb_fpga 50000000 $(FPGA_AXI_ARGS) \
+fpgatop-aes-reset: $(BUILD)/fpga_top_tb_fpga$(L2X) example-bin-aes
+	cd $(BUILD) && ./fpga_top_tb_fpga$(L2X) 50000000 $(FPGA_AXI_ARGS) \
 	  $$(seq -f '--reset-mid %.0f' 20000 1303 49969) $$(seq -f '--reset-pulse %.0f' 20200 2503 37721) \
 	  $$(seq -f '--cl-reset-mid %.0f' 20500 2503 38021) \
 	  --load 0x80000000=$(EXDIR)/aes/aes.bin \
@@ -699,31 +720,31 @@ fpgatop-aes-reset: $(BUILD)/fpga_top_tb_fpga example-bin-aes
 # stride (mailbox) over all of DDR4 and HBM.
 F2_RTC_NS := 1761091200000000000
 F2_MAILBOX := 0x80080000
-fpgatop-f2-quick: $(BUILD)/fpga_top_tb_f2 $(SOCFW)/f2_platform_test.bin $(SOCFW)/cpu_soc_test.bin \
+fpgatop-f2-quick: $(BUILD)/fpga_top_tb_f2$(L2X) $(SOCFW)/f2_platform_test.bin $(SOCFW)/cpu_soc_test.bin \
 		$(SOCFW)/f2_memtest.bin
-	cd $(BUILD) && ./fpga_top_tb_f2 20000000 $(FPGA_AXI_ARGS) --engine-test --rtc-ns $(F2_RTC_NS) \
+	cd $(BUILD) && ./fpga_top_tb_f2$(L2X) 20000000 $(FPGA_AXI_ARGS) --engine-test --rtc-ns $(F2_RTC_NS) \
 	  --uart-pop 3 --check-bursts 64 --finisher \
 	  --load 0x80000000=$(SOCFW)/f2_platform_test.bin --fail-string "F2 PLATFORM FAIL"
-	cd $(BUILD) && ./fpga_top_tb_f2 20000000 $(FPGA_AXI_ARGS) --rtc-ns $(F2_RTC_NS) --finisher \
+	cd $(BUILD) && ./fpga_top_tb_f2$(L2X) 20000000 $(FPGA_AXI_ARGS) --rtc-ns $(F2_RTC_NS) --finisher \
 	  --poke $(F2_MAILBOX)=0x1 --expect-err 0x1480000000 \
 	  --load 0x80000000=$(SOCFW)/f2_platform_test.bin --fail-string "F2 PLATFORM FAIL"
-	cd $(BUILD) && ./fpga_top_tb_f2 20000000 $(FPGA_AXI_ARGS) --rtc-ns $(F2_RTC_NS) --finisher \
+	cd $(BUILD) && ./fpga_top_tb_f2$(L2X) 20000000 $(FPGA_AXI_ARGS) --rtc-ns $(F2_RTC_NS) --finisher \
 	  --poke $(F2_MAILBOX)=0x100 --expect-fin 0x2a3333 \
 	  --load 0x80000000=$(SOCFW)/f2_platform_test.bin --fail-string "F2 PLATFORM FAIL"
 	printf 'PMEMDISK' > $(SOCFW)/f2_pmem_marker.bin
-	cd $(BUILD) && ./fpga_top_tb_f2 40000000 $(FPGA_AXI_ARGS) --rtc-ns $(F2_RTC_NS) --finisher \
+	cd $(BUILD) && ./fpga_top_tb_f2$(L2X) 40000000 $(FPGA_AXI_ARGS) --rtc-ns $(F2_RTC_NS) --finisher \
 	  --poke $(F2_MAILBOX)=0x202 --load 0xC80000000=$(SOCFW)/f2_pmem_marker.bin \
 	  --load 0x80000000=$(SOCFW)/f2_platform_test.bin --fail-string "F2 PLATFORM FAIL"
-	cd $(BUILD) && ./fpga_top_tb_f2 50000000 $(FPGA_AXI_ARGS) \
+	cd $(BUILD) && ./fpga_top_tb_f2$(L2X) 50000000 $(FPGA_AXI_ARGS) \
 	  --load 0x80000000=$(SOCFW)/cpu_soc_test.bin --exit-string "SOC CPU PASS"
-	cd $(BUILD) && ./fpga_top_tb_f2 200000000 $(FPGA_AXI_ARGS) --finisher --poke $(F2_MAILBOX)=0x0618 \
+	cd $(BUILD) && ./fpga_top_tb_f2$(L2X) 200000000 $(FPGA_AXI_ARGS) --finisher --poke $(F2_MAILBOX)=0x0618 \
 	  --load 0x80000000=$(SOCFW)/f2_memtest.bin --fail-string "F2 MEMTEST FAIL"
 # SDK examples through the FPGA top (64-bit AXI, DDR-like latency):
 # the same binaries and pass/fail strings as `examples`.
 FPGATOP_EXAMPLES ?= $(EXAMPLES)
-$(addprefix fpgatop-example-,$(EXAMPLES)): fpgatop-example-%: example-bin-% $(BUILD)/fpga_top_tb
+$(addprefix fpgatop-example-,$(EXAMPLES)): fpgatop-example-%: example-bin-% $(BUILD)/fpga_top_tb$(L2X)
 	@start=$$(date +%s); \
-	if $(BUILD)/fpga_top_tb $(EXAMPLE_MAX_CYCLES) $(FPGA_AXI_ARGS) \
+	if $(BUILD)/fpga_top_tb$(L2X) $(EXAMPLE_MAX_CYCLES) $(FPGA_AXI_ARGS) \
 	    --load 0x80000000=$(EXDIR)/$*/$*.bin \
 	    --exit-string "SLOP TEST PASS $*" --fail-string "SLOP TEST FAIL" \
 	    > $(EXDIR)/$*.fpgatop.log 2>&1; then \
@@ -734,9 +755,9 @@ $(addprefix fpgatop-example-,$(EXAMPLES)): fpgatop-example-%: example-bin-% $(BU
 fpgatop-examples: $(addprefix fpgatop-example-,$(FPGATOP_EXAMPLES))
 	@echo "ALL $(words $(FPGATOP_EXAMPLES)) EXAMPLES PASS on fpga_top_tb"
 # F2-map examples (in `all`): fpga_top_tb_f2, same pass/fail strings.
-$(addprefix fpgatop-f2-example-,$(F2_EXAMPLES)): fpgatop-f2-example-%: example-bin-% $(BUILD)/fpga_top_tb_f2
+$(addprefix fpgatop-f2-example-,$(F2_EXAMPLES)): fpgatop-f2-example-%: example-bin-% $(BUILD)/fpga_top_tb_f2$(L2X)
 	@start=$$(date +%s); \
-	if $(BUILD)/fpga_top_tb_f2 $(EXAMPLE_MAX_CYCLES) $(FPGA_AXI_ARGS) \
+	if $(BUILD)/fpga_top_tb_f2$(L2X) $(EXAMPLE_MAX_CYCLES) $(FPGA_AXI_ARGS) \
 	    --load 0x80000000=$(EXDIR)/$*/$*.bin \
 	    --exit-string "SLOP TEST PASS $*" --fail-string "SLOP TEST FAIL" \
 	    > $(EXDIR)/$*.fpgatop-f2.log 2>&1; then \
@@ -747,16 +768,29 @@ $(addprefix fpgatop-f2-example-,$(F2_EXAMPLES)): fpgatop-f2-example-%: example-b
 fpgatop-f2-examples: $(addprefix fpgatop-f2-example-,$(F2_EXAMPLES))
 	@echo "ALL $(words $(F2_EXAMPLES)) F2-MAP EXAMPLES PASS on fpga_top_tb_f2"
 
+# With the second-level cache: resets, reboots, the F2 map and the examples.
+# 16 KiB, no more than the L1 has, so that lines are evicted all the time;
+# 1 MiB on the F2 map. The last run has the cache but switched off.
+# The firmware is built here first: the makes below may run side by side.
+L2_FW := $(FPGA_FW) $(addprefix $(SOCFW)/,f2_platform_test.bin f2_memtest.bin) \
+         $(addprefix example-bin-,$(EXAMPLES) $(F2_EXAMPLES))
+fpgatop-l2: fpgatop-l2-16 fpgatop-l2-1024
+fpgatop-l2-16: $(L2_FW)
+	$(MAKE) L2_KIB=16 fpgatop-quick fpgatop-examples fpgatop-aes-reset
+fpgatop-l2-1024: $(L2_FW)
+	$(MAKE) L2_KIB=1024 fpgatop-f2-quick fpgatop-f2-examples
+	$(MAKE) L2_KIB=1024 fpgatop-f2-examples FPGA_AXI_ARGS="$(FPGA_AXI_ARGS) --no-l2"
+
 fpgatop: fpgatop-quick fpgatop-examples
-	cd $(BUILD) && ./fpga_top_tb_w512 400000000 $(FPGA_AXI_ARGS) \
+	cd $(BUILD) && ./fpga_top_tb_w512$(L2X) 400000000 $(FPGA_AXI_ARGS) \
 	  --load 0x80000000=$(SOCFW)/cpu_soc_test.bin --exit-string "SOC CPU PASS"
 
 # Upstream riscv-tests (ELFs from `make riscv-tests`) through the
 # FPGA top with the L1 caches off, so every access -- including the
 # HTIF tohost store -- is an AXI transaction.
 # FPGA_RVTESTS_CSV=path writes a per-test CSV.
-fpgatop-rvtests: $(BUILD)/fpga_top_tb
-	FPGA_TB=build/sim/fpga_top_tb FPGA_TB_ARGS="$(FPGA_AXI_ARGS)" \
+fpgatop-rvtests: $(BUILD)/fpga_top_tb$(L2X)
+	FPGA_TB=build/sim/fpga_top_tb$(L2X) FPGA_TB_ARGS="$(FPGA_AXI_ARGS)" \
 	  bash $(ROOT)/sim/run_riscv_tests.sh $(FPGA_RVTESTS_CSV)
 
 # OpenSBI fw_jump + DTB + S-mode payload through the FPGA top
@@ -764,8 +798,8 @@ fpgatop-rvtests: $(BUILD)/fpga_top_tb
 # DTB override where they are found).
 FW_DIR ?= $(abspath $(ROOT)/build/linux)
 DTB    ?= $(FW_DIR)/slop.dtb
-fpgatop-hello: $(BUILD)/fpga_top_tb $(ROOT)/build/linux/s_hello.bin
-	cd $(BUILD) && ./fpga_top_tb 100000000 $(FPGA_AXI_ARGS) \
+fpgatop-hello: $(BUILD)/fpga_top_tb$(L2X) $(ROOT)/build/linux/s_hello.bin
+	cd $(BUILD) && ./fpga_top_tb$(L2X) 100000000 $(FPGA_AXI_ARGS) \
 	  --load 0x80000000=$(FW_DIR)/fw_jump.bin \
 	  --load 0x83000000=$(DTB) \
 	  --load 0x80200000=$(abspath $(ROOT)/build/linux/s_hello.bin) \

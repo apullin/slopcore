@@ -484,6 +484,60 @@ memory bus from an AXI4 master (`slop_mbus_axi4`: single beats as
 narrow 8-byte transfers, line bursts as INCR bursts of 64- to 512-bit
 beats); see `docs/FPGA_F2.md` (F1).
 
+### Second-level cache
+
+`rtl/fpga/slop_l2cache.sv` (#160) sits on the memory bus between the SoC
+and the bridge, so both L1 caches are in front of it and the core does
+not know about it. `slop_fpga_top` builds it only if `L2_KIB` is not 0;
+the default is 0, and no F2 image has it yet (`docs/FPGA_F2.md`
+"Second-level cache").
+
+| | |
+|---|---|
+| Size | `SIZE_KIB`, a power of two, 1 MiB by default; tested from 1 KiB to 8 MiB |
+| Ways | `WAYS`, a power of two, 8 by default; the victim is an empty way, else pseudo-LRU |
+| Policy | write-back, write-allocate, 64-byte lines, physical addresses |
+| Hit | first beat 5 + `DATA_LAT` cycles after the request (7 for 1 MiB), then a beat per cycle |
+| Miss | 5 cycles more than without the cache; a dirty victim leaves after the answer |
+| Uncached access | uses a cached line if there is one, never brings one in |
+
+The tags of a set are read first and then only the way that matches, a
+whole line at once. All array outputs are registers, and long UltraRAM
+columns get more of them with `DATA_LAT`. After `rst_ni` a counter clears
+the tags one set per cycle; until then no request is taken.
+
+`flush_i` writes everything back and empties the cache; `flushed_o` says
+that memory is up to date. `slop_fpga_top` uses it for every SoC reset.
+`en_i = 0` does the same and then lets the bus pass straight through.
+`fence.i` only writes back the L1 and does not reach this cache: the
+instruction cache reads through it too, so code is always up to date.
+
+Tests: `make -C sim l2cache` (random traffic against a memory and a model
+that knows which lines are cached, so every transaction, victim and
+counter is checked) and `make -C sim fpgatop-l2` (the SoC tests with the
+cache on).
+
+**How the interface will grow.** Today one request is in flight. None of
+this is built, but nothing here has to be undone for it:
+
+- *Several open requests* (prefetching, #178; two misses at once from the
+  out-of-order core, #191). The memory bus gets a small number, `req_id`,
+  that comes back as `rsp_id`; the beats of one line stay together, but
+  answers may change places. With one possible value it is today's bus.
+- *Inside the cache*, `S_REQ` and `S_FILL` move out of the state machine
+  into a few miss registers: address, way, number, and which beats have
+  come. Hits are then answered while a miss waits. A request for a line
+  that is being fetched or written back waits for it; that comparison is
+  the only new ordering rule. Uncached accesses stay in order.
+- *The arrays already fit.* A line needs one access to the data array and
+  eight cycles on the bus, so the array is free seven cycles of eight. An
+  UltraRAM has a second port that fills can use.
+- *The bridge* passes the number on as the AXI ID.
+- *More cores and devices that write memory* (#60) become further masters
+  in front of this cache. Whatever goes through it sees the same data;
+  keeping the L1 caches coherent is a separate matter. The host's DMA goes
+  around it, which is why the host may only touch memory after a flush.
+
 ### Performance expectations
 
 Both caches are blocking. An I$ hit costs two cycles (request,

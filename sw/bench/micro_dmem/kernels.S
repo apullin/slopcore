@@ -1,4 +1,4 @@
-/* micro_dmem kernels: data-side memory hierarchy, pointer chase and
+/* micro_dmem kernels: data-side memory hierarchy, pointer chase, copy and
  * streams (../micro_common/README.md). Convention:
  * ../micro_common/micro_asm.h. One operation = one load or store. */
 #include "micro_asm.h"
@@ -79,3 +79,34 @@ MICRO_FUNC(k_stream_st)
 3:	mv	a1, a2
 	j	2b
 MICRO_ENDF(k_stream_st)
+
+/* Copy: a1 = destination, a2 = source (both line-aligned). 64 doublewords
+ * per trip, a line's eight loads and then its eight stores. Returns the
+ * destination's end. */
+MICRO_FUNC(k_copy)
+1:
+	.rept 8
+	ld	t1, 0(a2)
+	ld	t2, 8(a2)
+	ld	t3, 16(a2)
+	ld	t4, 24(a2)
+	ld	t5, 32(a2)
+	ld	t6, 40(a2)
+	ld	a4, 48(a2)
+	ld	a5, 56(a2)
+	sd	t1, 0(a1)
+	sd	t2, 8(a1)
+	sd	t3, 16(a1)
+	sd	t4, 24(a1)
+	sd	t5, 32(a1)
+	sd	t6, 40(a1)
+	sd	a4, 48(a1)
+	sd	a5, 56(a1)
+	addi	a1, a1, 64
+	addi	a2, a2, 64
+	.endr
+	addi	a0, a0, -1
+	bnez	a0, 1b
+	mv	a0, a1
+	ret
+MICRO_ENDF(k_copy)
