@@ -6,6 +6,10 @@ Each stage lands only with its own C++ Verilator testbenches green and
 coverage reported; ACT (riscv-arch-test) and Spike tandem runs — which
 take far longer — are stage gates, not per-commit checks.
 
+This page describes the core as it is: two instructions per cycle, started in
+program order. The out-of-order core that is planned to follow it (#185) has a
+page of its own, [OOO_DESIGN.md](OOO_DESIGN.md).
+
 ## Verification strategy
 
 - **Per-module C++ Verilator testbenches** (`tb/cpp/`) with C++ golden
@@ -848,7 +852,7 @@ path and the stack:
   of the caches.
 - The out-of-order core (#185) will run loads on wrong paths. There the first
   point becomes a real attack, and the tables have to be emptied or tagged when
-  the privilege or the process changes.
+  the privilege or the process changes ([OOO_DESIGN.md](OOO_DESIGN.md#rules)).
 
 **What it brings** (`soc` memory, before and after; wrong are the returns and
 other indirect jumps that EX had to correct):

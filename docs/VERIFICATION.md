@@ -705,26 +705,32 @@ Every pull request runs seeds 1-20. The nightly run (`riscv-dv.yml`) takes
 
 The checks above see a mistake only when a wrong result retires. These
 promises are checked in every cycle of every simulation instead, and name
-the block that broke them. Each block of the core (#185) brings its own, as
-assertions in its own file; the last column says which ones also get a proof
-in `tb/formal`. The rename stage and the integer queue have theirs already,
-the rest comes with each ticket.
+the block that broke them. Each block of the core (#185,
+[OOO_DESIGN.md](OOO_DESIGN.md)) brings its own, as assertions in its own file;
+the last column says which ones also get a proof in `tb/formal`. The rename
+stage and the integer queue have theirs already, the rest comes with each
+ticket.
 
 | Promise | Where | Also proven |
 |---|---|---|
 | Instructions retire in program order, each once, and none that a wrong guess or a trap has removed | reorder buffer (#188) | yes |
 | An instruction retires only when it is done, and nothing younger than a trap retires with it | reorder buffer (#188) | yes |
+| Nobody is told too early that nothing older can fail any more | reorder buffer (#188) | yes |
+| A place in the reorder buffer is given out again only after the cycle in which its instruction retired | reorder buffer, rename (#188, #189) | yes |
 | Every physical register is in exactly one place: it belongs to a name, waits to be freed, or is free. Also in the cycle of a wrong guess or a trap | rename (#189) | done, `fv_ooo_rename.sv` |
 | After a wrong guess or a trap, each name stands for the register of its last writer that is left | rename (#189) | done, `fv_ooo_rename.sv` |
 | No register is written twice before it is given out again, and none is read before it is written | register file (#189) | no |
 | An instruction in a queue leaves it once: started or removed, never both, never neither | each issue queue (#190) | yes; integer queue done, `fv_ooo_iq.sv` |
 | Only instructions with all operands start, the oldest first where the queue says so | each issue queue (#190) | yes; integer queue done |
-| An instruction that was removed announces no result: its register number may belong to another one by now, and the queues believe every announcement | load queue, multiplier (#190, #191) | no |
+| An instruction that was removed announces no result: its register number may belong to another one by now, and the queues believe every announcement | load pipe, slow units (#190, #191) | no |
 | No queue takes an instruction when it is full | each queue (#188, #190, #191) | yes; integer queue done |
-| A load gets each byte from the youngest older store that writes it, else from the cache | load and store queue (#191) | yes, with few entries |
+| A load gets each byte from the youngest older store that writes it, else from the cache | load pipe and store queue (#191) | yes, with few entries |
 | A store reaches the cache only after it retired, in program order | store queue (#191) | yes |
-| A device sees an access only from an instruction that nothing older can remove any more, exactly once, in program order. Fetch obeys the same rule | uncached port to the bus (#191) | no |
-| CSRs, `fflags`, `instret`, the LR reservation and the A and D bits of page tables change only for instructions that retire | each writer (#192) | no |
+| A load that has to wait is ready again after 16 cycles at the latest, also when an event was missed | memory queue (#191) | no |
+| Only an instruction that nothing older can remove asks for a page, and only one at a time | load pipe (#191) | no |
+| No two lines of a set have the same 8 tag bits that pick the way | new data cache (#191) | yes |
+| A device sees an access only from an instruction that nothing older can remove any more, exactly once, in program order. Fetch and the page walks for fetch obey the same rule | uncached port to the bus (#191) | no |
+| CSRs, `fflags`, `instret`, the LR reservation and the D bits of page tables change only for instructions that retire. A bits may also change for a page walk of fetch | each writer (#192) | no |
 | Something retires at least every 100,000 cycles, unless the core sleeps in WFI | reorder buffer (#188) | no |
 
 A new block is ready when bugs planted in it are found: by its proof, by its
