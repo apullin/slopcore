@@ -1075,6 +1075,7 @@ fpgaocl: fpgaocl-quick $(FPGA_FW)
 
 # fpga/host/slop_host.c against the simulated FPGA with a second-level cache
 # of L2_KIB: a disk larger than the cache is written, saved, booted again.
+# Without L2_KIB, 16 KiB.
 HOSTDIR := $(ROOT)/fpga/host
 $(OBJ)/slop_host_sim.o: $(HOSTDIR)/slop_host.c $(HOSTDIR)/cosim/slop_host_cosim.h | $(OBJ)
 	$(CC) -std=gnu11 -O1 -Wall -Wextra -Werror -DSV_TEST -I$(HOSTDIR)/test/mock -c -o $@ $<
@@ -1083,8 +1084,13 @@ $(BUILD)/slop_host_tb$(L2X): $(ROOT)/tb/cpp/slop_host_tb.cpp $(OBJ)/slop_host_si
 	  -CFLAGS -I$(abspath $(ROOT)/tb/cpp) -CFLAGS -I$(abspath $(HOSTDIR)/test/mock) -CFLAGS -DL2_KIB=$(L2_KIB) \
 	  -o $(abspath $@) $(FPGA_OCL_RTL) $(abspath $(ROOT)/tb/cpp/slop_host_tb.cpp $(OBJ)/slop_host_sim.o)
 .PHONY: slop-host-sim
+ifeq ($(L2X),)
+slop-host-sim:
+	$(MAKE) L2_KIB=16 $@
+else
 slop-host-sim: $(BUILD)/slop_host_tb$(L2X) $(SOCFW)/disk_test.bin
 	cd $(BUILD) && ./slop_host_tb$(L2X) $(SOCFW)/disk_test.bin $$(($(L2_KIB) + 256)) $(FPGA_AXI_ARGS)
+endif
 
 $(BUILD)/%.bin: $(ROOT)/sw/core-tests/%.S $(ROOT)/sw/core-tests/link.ld | $(BUILD)
 	$(RISCV_GCC) $(SWFLAGS) $< -o $(BUILD)/$*.elf
