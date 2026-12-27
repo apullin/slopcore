@@ -27,9 +27,8 @@
 // cycles after rst_ni rises). rst_soon_i: see slop_core.
 //
 // L1 geometry: IC_*/DC_* pass through to slop_cpu (defaults are
-// slop_cpu's). The sky130hd flow and its simulation builds set
-// IC_WAYS=1 DC_WAYS=1 (4 KiB direct-mapped I$ and D$, see
-// SLOP_SOC_PARAMS_SKY130 in rtl/slop_soc_files.mk).
+// slop_cpu's, 32 KiB each). The ASIC flows and their simulation builds
+// set smaller ones (SLOP_SOC_PARAMS_* in rtl/slop_soc_files.mk).
 //
 // RAM_CACHE_SIZE: size of the cacheable RAM window from 0x8000_0000
 // (slop_cpu C0_SIZE). Set it to the RAM that exists: the core may read
@@ -48,9 +47,9 @@
 `default_nettype none
 module slop_soc_top #(
     parameter int unsigned IC_SETS = 64,
-    parameter int unsigned IC_WAYS = 2,
+    parameter int unsigned IC_WAYS = 8,
     parameter int unsigned DC_SETS = 64,
-    parameter int unsigned DC_WAYS = 4,
+    parameter int unsigned DC_WAYS = 8,
     parameter logic [63:0] RAM_CACHE_SIZE = 64'h0000_0000_8000_0000
 ) (
     input  wire        clk_i,

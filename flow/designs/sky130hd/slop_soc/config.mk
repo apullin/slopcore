@@ -4,8 +4,7 @@
 #    (slop_cache_pkg::SRAM_OREG: one more cycle per VRF read and
 #    cache hit, no logic after the falling-edge OpenRAM outputs);
 #  - SLOP_SOC_PARAMS_SKY130 (rtl/slop_soc_files.mk): 4 KiB
-#    direct-mapped L1 I$ and D$ (owner default for the Caravel fit;
-#    drop the -G overrides for the default 8 KiB + 16 KiB caches).
+#    direct-mapped L1 I$ and D$ (owner default for the Caravel fit).
 # Macros, all OpenRAM macros shipped with ORFS (sky130ram), 7 in all:
 #   VRF banks, 3x 256x64 1R1W byte-write: sky130_sram_1rw1r_64x256_8
 #   L1 data ways, 2x 512x64: sky130_sram_1rw1r_128x256_8 as 256x128

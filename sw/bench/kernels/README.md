@@ -39,7 +39,7 @@ comparison across the two variants.
 | 13 | `mac_i16` | 2048 MACs | `sum x y`, int16 x int16 -> int32 | `vwmacc.vv` e16 -> e32 (tu), one `vredsum` |
 
 Every streaming array is 4 KiB, so each kernel's arrays fit the
-default 16 KiB D$ (the 32 x 32 fp64 matrices are 8 KiB each). Buffers
+default 32 KiB D$ (the 32 x 32 fp64 matrices are 8 KiB each). Buffers
 are 64-byte aligned with a 64-byte guard band on each side; each
 buffer's guard bands hold a byte value of their own, so an overrun that
 copies another buffer's guard is caught too.

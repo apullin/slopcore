@@ -42,9 +42,9 @@
 `default_nettype none
 module slop_cpu import slop_cache_pkg::*; #(
     parameter int unsigned IC_SETS = 64,
-    parameter int unsigned IC_WAYS = 2,
+    parameter int unsigned IC_WAYS = 8,
     parameter int unsigned DC_SETS = 64,
-    parameter int unsigned DC_WAYS = 4,
+    parameter int unsigned DC_WAYS = 8,
     parameter int unsigned LINE_BYTES = 64,
     parameter logic [63:0] C0_BASE = 64'h0000_0000_8000_0000,
     parameter logic [63:0] C0_SIZE = 64'h0000_0000_8000_0000,

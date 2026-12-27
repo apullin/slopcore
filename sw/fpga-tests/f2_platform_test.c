@@ -87,10 +87,10 @@ static const uint64_t kLines[] = {
 #define NLINES (sizeof kLines / sizeof kLines[0])
 
 static void evict(void) {
-  /* 64 KiB of other lines: 4x the 16 KiB D$, so every dirty line above
+  /* 128 KiB of other lines: 4x the 32 KiB D$, so every dirty line above
    * has been written back and is refilled from memory afterwards. */
   volatile uint64_t *e = (volatile uint64_t *)EVICT_BASE;
-  for (uint32_t i = 0; i < 65536 / 8; i += 8) e[i] = i;
+  for (uint32_t i = 0; i < 131072 / 8; i += 8) e[i] = i;
 }
 
 int main(void) {

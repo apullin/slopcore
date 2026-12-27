@@ -53,7 +53,8 @@ SLOP_SOC_RTL = \
 # sky130hd ORFS config and by the sky130 SRAM-macro simulation
 # builds (sim/Makefile srammacro, make lint). Each way is the same
 # 512x64 data / 64x44 tag geometry as the default caches, so the
-# same OpenRAM macros map it: 2 data + 2 tag + 3 VRF = 7 macros
-# instead of 15. Delete the overrides to get the default 8 KiB
-# 2-way I$ / 16 KiB 4-way D$ back.
+# same OpenRAM macros map it: 2 data + 2 tag + 3 VRF = 7 macros.
 SLOP_SOC_PARAMS_SKY130 = IC_WAYS=1 DC_WAYS=1
+# nangate45 SoC configuration: the 8 KiB I$ and 16 KiB D$ that its layout
+# was made with (15 macros; the default 32 KiB each would take 35).
+SLOP_SOC_PARAMS_NANGATE45 = IC_WAYS=2 DC_WAYS=4

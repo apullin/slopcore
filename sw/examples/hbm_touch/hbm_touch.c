@@ -12,7 +12,7 @@
  * the window every simulator has, so the rest is yours to manage --
  * here with a tiny bump allocator over HBM.
  *
- * For a 256 KiB buffer (16 x the 16 KiB L1 D$, so the read pass comes
+ * For a 256 KiB buffer (8 x the 32 KiB L1 D$, so the read pass comes
  * from memory, not from the cache) at the start of HBM, at the end of
  * HBM and in DDR4 at +32 GiB: write a pattern, read it back, print the
  * cycles per 64-byte line of each pass. Then check the first buffer

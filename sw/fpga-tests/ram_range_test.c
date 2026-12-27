@@ -82,9 +82,9 @@ static void check_trap(const char *what, uint64_t a, uint64_t cause, uint64_t ep
   SETTLE "csrr t0, mhpmcounter" #ctr "\n sub %[n], t0, %[n]\n"
 #define CLOBBER "t0", "t1", "t2", "memory"
 
-/* 16 other lines of the same D$ set, which has 4 ways. */
+/* 24 other lines of the same D$ set, which has 8 ways. */
 static void evict(uint64_t a) {
-  for (int i = 0; i < 16; i++) (void)*(volatile uint64_t *)(EVICT_BASE + (a & 0xFC0) + 4096u * (unsigned)i);
+  for (int i = 0; i < 24; i++) (void)*(volatile uint64_t *)(EVICT_BASE + (a & 0xFC0) + 4096u * (unsigned)i);
 }
 static uint64_t load(uint64_t a, uint64_t *misses) {
   uint64_t v = 0, n;

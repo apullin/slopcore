@@ -15,7 +15,7 @@
 # tools/benchmarks; it also compares two results and writes other tables.
 #
 # CONFIG (RTL build; any of):
-#   default  the default SoC build (8 KiB 2-way I$, 16 KiB 4-way D$)
+#   default  the default SoC build (I$ and D$ of 32 KiB, 8 ways each)
 #   sky130   the sky130hd chip configuration: SRAM macro models with
 #            registered reads (SRAM_OREG) and 4 KiB direct-mapped L1s
 #            (srammacro family "sky130", SLOP_SOC_PARAMS_SKY130)

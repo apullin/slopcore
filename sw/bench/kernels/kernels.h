@@ -11,7 +11,7 @@
  * the reference, bit for bit.
  *
  * Sizes: every streaming array is 4 KiB, so each kernel's working set
- * fits the default 16 KiB D$ (3 arrays = 12 KiB). */
+ * fits the default 32 KiB D$ (3 arrays = 12 KiB). */
 #ifndef KERNELS_H
 #define KERNELS_H
 
