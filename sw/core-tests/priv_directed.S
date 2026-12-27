@@ -2,7 +2,7 @@
 // CSR semantics, precise trap entry/return, delegation, S/U
 // privilege drops, PMP, and a timer interrupt (the harness asserts
 // irq_m_timer_i once via --irq-timer-after); from 15 on the status
-// register bugs of issue #228. Runs in handled mode
+// register bugs of issues #228 and #237. Runs in handled mode
 // (trap_halt_i=0): handlers record cause/epc/tval and skip the
 // trapping instruction; the main flow asserts in line.
 // Convention as before: t0 = test number, exit store 0 = pass.
@@ -21,6 +21,25 @@
     csrr a0, mstatus
     and a0, a0, s2
     bne a0, \want, fail
+.endm
+// \insn sets the FP flags \flags and with them FS = Dirty.
+.macro FP_FLAGS flags, insn:vararg
+    csrw fflags, x0
+    FROM_CLEAN s4, \insn
+    csrr a1, fflags
+    li a2, \flags
+    bne a1, a2, fail
+.endm
+.macro LD_FEQ
+    ld a1, 0(s5)
+    feq.d a1, f0, f1
+.endm
+// \insn starts at element 1 and leaves vstart = 0 and VS = Dirty.
+.macro FROM_VSTART insn:vararg
+    csrwi vstart, 1
+    FROM_CLEAN s4, \insn
+    csrr a1, vstart
+    bnez a1, fail
 .endm
 // \csr belongs to the state with the field \fld (FS or VS): each write
 // makes that state Dirty and leaves the other one alone, reads change
@@ -498,6 +517,53 @@ resume_m6:
     STATE_CSR 25, vxrm, VS
     STATE_CSR 26, vcsr, VS
 
+    // 27: an FP instruction with an integer result makes FS Dirty if it
+    // sets a flag, and only then.
+    li t0, 27
+    li s4, CLEAN | FS
+    or s4, s4, s6                  // SD
+    li a1, 0x7ff0000000000001      // signalling NaN
+    fmv.d.x f0, a1
+    fmv.d.x f1, x0
+    li a1, 0x3ff8000000000000      // 1.5
+    fmv.d.x f2, a1
+    csrw fcsr, x0
+    FROM_CLEAN s3, feq.d a1, f1, f2
+    FROM_CLEAN s3, flt.d a1, f1, f2
+    FROM_CLEAN s3, fcvt.w.d a1, f1
+    FROM_CLEAN s3, fclass.d a1, f0
+    FROM_CLEAN s3, fmv.x.d a1, f0
+    FP_FLAGS 0x10, feq.d a1, f0, f1    // NV
+    FP_FLAGS 0x10, flt.d a1, f1, f0
+    FP_FLAGS 0x10, LD_FEQ              // its result waits for MEM
+    FP_FLAGS 0x10, fcvt.w.d a1, f0
+    FP_FLAGS 0x01, fcvt.w.d a1, f2     // NX
+
+    // 28: a vector store makes VS Dirty if it changes vstart, that is
+    // if it faults or starts at vstart != 0, and only then.
+    li t0, 28
+    li s4, CLEAN | VS
+    or s4, s4, s6                  // SD
+    vsetivli x0, 8, e64, m1, ta, ma
+    vmv.v.i v8, 3
+    la a3, vbuf
+    li a4, 12                      // a stride that misaligns element 1
+    FROM_CLEAN s3, vse64.v v8, (a3)
+    FROM_CLEAN s3, vsse64.v v8, (a3), x0
+    FROM_CLEAN s3, vs1r.v v8, (a3)
+    FROM_CLEAN s3, vmv.x.s a1, v8
+    sd x0, 0(s5)
+    FROM_CLEAN s4, vsse64.v v8, (a3), a4
+    ld a1, 0(s5)
+    li a2, 1
+    bne a1, a2, fail               // it did trap
+    csrr a1, vstart
+    bne a1, a2, fail
+    FROM_VSTART vse64.v v8, (a3)
+    FROM_VSTART vs1r.v v8, (a3)
+    FROM_VSTART vle64.v v9, (a3)
+    FROM_VSTART vmv.x.s a1, v8
+
 pass:
     li t1, 0x10000000
     sd x0, 0(t1)
@@ -645,6 +711,7 @@ s_cause:      .dword 0
 s_flag:       .dword 0
 u_flag:       .dword 0
 scratch:      .dword 0x1122334455667788
+vbuf:         .skip 64
     .align 12
 pmp_region:   .dword 0
     .align 3

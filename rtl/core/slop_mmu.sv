@@ -38,7 +38,7 @@ module slop_mmu #(
     input  wire        sum_i,
     input  wire        mxr_i,
     input  wire        flush_i,        // SFENCE commits: clear TLB + walk
-    input  wire        abort_i,        // trap or satp write: kill walk + fault state
+    input  wire        abort_i,        // trap, satp or PMP write: kill walk + fault state
     // Fetch lookup (priv = current privilege, access = execute)
     input  wire [63:0] if_va_i,
     input  wire [1:0]  if_priv_i,
