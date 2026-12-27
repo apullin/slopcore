@@ -14,6 +14,7 @@ struct PredictorConfig {
   // perfect, counters:N, gshare:N, tage:N (4 tagged tables of N, 6 to 128
   // branches of history), tagebig:N (6 tables, 5 to 200) or ahead:N, the
   // predictor of rtl/core/slop_bpred.sv (2 tables of N, looked up early).
+  // ahead:N+M has M counters for what the tables do not know instead of 64.
   std::string direction = "ahead:2048";
   // Indirect jumps: 0 not predicted, 1 last target, 2 path history, no limits
   // of a real circuit, 3 rtl/core/slop_jpred.sv.

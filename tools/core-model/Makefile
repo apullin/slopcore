@@ -7,21 +7,36 @@ CXXFLAGS ?= -O2
 CXXFLAGS += -std=c++17 -Wall -Wextra
 
 SRCS := main.cpp config.cpp check.cpp trace.cpp predictor.cpp inorder.cpp ooo.cpp
+HDRS := config.h trace.h predictor.h bpred.h jpred.h cache.h model.h
+PLUGIN := $(BUILD)/libqemu_trace.so
 
-all: $(BUILD)/core-model
+all: $(BUILD)/core-model $(BUILD)/misses
 
-$(BUILD)/core-model: $(SRCS) config.h trace.h predictor.h bpred.h jpred.h cache.h model.h
+$(BUILD)/core-model: $(SRCS) $(HDRS)
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) $(SRCS) -o $@
 
+$(BUILD)/misses: misses.cpp trace.cpp predictor.cpp $(HDRS)
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) misses.cpp trace.cpp predictor.cpp -o $@
+
+# The recorder of record_qemu.sh, which fetches qemu-plugin.h first.
+plugin: $(PLUGIN)
+$(PLUGIN): qemu_trace.cpp trace.cpp trace.h
+	$(CXX) $(CXXFLAGS) -shared -fPIC -I$(BUILD)/qemu $$(pkg-config --cflags glib-2.0) \
+	  qemu_trace.cpp trace.cpp -o $@
+
 # Seconds, no simulator. New numbers after a wanted change of the model:
 # make check-accept.
-check: $(BUILD)/core-model
+check: $(BUILD)/core-model $(BUILD)/misses
 	$(BUILD)/core-model check : tests/*.trc.gz > $(BUILD)/check.txt || { cat $(BUILD)/check.txt; false; }
 	diff tests/expected.txt $(BUILD)/check.txt
 	@tail -1 $(BUILD)/check.txt
+	$(BUILD)/misses check
+	$(BUILD)/misses tests/*.trc.gz > $(BUILD)/misses.txt
+	awk '$$1 == "gaps" { exit $$2 > 0 }' $(BUILD)/misses.txt
 
 check-accept: $(BUILD)/core-model
 	$(BUILD)/core-model check : tests/*.trc.gz > tests/expected.txt
 
-.PHONY: all check check-accept
+.PHONY: all plugin check check-accept

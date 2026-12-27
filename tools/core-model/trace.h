@@ -31,11 +31,17 @@ enum Class : uint8_t {
 // One record of a trace file, as `core-model pack` writes it.
 struct Record {
   uint64_t pc;
-  uint64_t aux;   // memory access: address. DIV: cycles in EX. CSR: rs1's value
+  uint64_t aux;   // memory access: address. DIV: cycles in EX. CSR: rs1's value.
+                  // SFENCE.VMA, only from QEMU: [26:0] page number, [47:32] ASID
   uint32_t insn;  // 16-bit instructions as they are in memory
   uint32_t info;  // [23:0] cycles since the previous record retired in the RTL
                   // [25:24] privilege  [26] a trap was taken before it
+                  // [27] no instruction: from now on the 4 KiB page `pc` is
+                  // at the physical address `aux`. A user page has its ASID
+                  // above bit 40 (traces from QEMU)
 };
+constexpr uint32_t kTrapRecord = 1u << 26, kPageRecord = 1u << 27;
+extern const char kTraceHeader[];  // starts the first line of a trace file
 
 struct Inst {
   uint64_t pc, next;  // next: address of the instruction that ran after it
@@ -72,6 +78,12 @@ inline bool Jumps(const Inst& x) {  // the code goes on somewhere else, without 
 }
 int64_t ImmOf(uint32_t insn);       // offset of a load or store
 int64_t BranchOffset(uint32_t insn);
+inline bool IsSfence(uint32_t insn) { return (insn & 0xfe007fff) == 0x12000073; }
+// A CSR instruction that sets or clears bits given by x0 or 0 only reads.
+inline bool WritesCsr(const Inst& x) {
+  return x.cls == kCsr && ((x.insn >> 12 & 3) == 1 || (x.insn >> 15 & 31) != 0);
+}
+inline bool WritesSatp(const Inst& x) { return WritesCsr(x) && x.insn >> 20 == 0x180; }
 int DivCycles(uint32_t insn, uint64_t a, uint64_t b);
 
 // Simulator text (+slop_trace) on `in` to a trace file on `out`: skips
@@ -80,7 +92,18 @@ int DivCycles(uint32_t insn, uint64_t a, uint64_t b);
 // Returns how many it kept, 0 if the decoder disagrees with a store's address.
 uint64_t Pack(FILE* in, FILE* out, const std::string& names, uint64_t skip, uint64_t count);
 
-// Reads a trace file (.gz through gzip). Without perf markers there is one
+// A trace file (.gz through gzip), read record by record.
+struct TraceFile {
+  FILE* file;
+  bool pipe;
+  std::string names;  // of the regions, separated by spaces
+};
+TraceFile OpenTrace(const std::string& path);  // ends the program if it is none
+bool Read(TraceFile* t, Record* r);
+void Close(TraceFile* t);
+int PerfMark(const Record& r);  // slop_perf_begin 1, slop_perf_end 2, others 0
+
+// Reads a whole trace file, instructions only. Without perf markers there is one
 // region, which starts after a quarter of the trace.
 Trace LoadTrace(const std::string& path);
 void SaveTrace(const Trace& t, size_t first, size_t count, FILE* out);

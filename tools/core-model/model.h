@@ -15,9 +15,13 @@
 struct MemoryConfig {
   int icache = 8, iways = 2;   // KiB; out of order also 0: never misses
   int dcache = 16, dways = 4;
+  int used = 0;                // 1: they replace what was not used lately, like the RTL
+                               // since #176, 0: what a counter for all sets says
   int lat = 1;                 // cycles to the first word from memory
   int tlb = 32;                // entries, 0: every translation is free
-  // Out of order only:
+  int tlb2 = 0;                // entries of a second level, 4 ways, 0: none
+  int fence = 0;               // SFENCE.VMA: 0 empties the TLB like the RTL,
+                               // 1 only what it names (traces from QEMU)
   int l2 = 0, l2ways = 8;      // KiB, 0: none
   int l2lat = 12;              // cycles to the first word from the L2
 };
@@ -33,7 +37,8 @@ struct InOrderConfig {
   PredictorConfig pred;
   MemoryConfig mem;
   int lanes = 2;
-  int btb = 16;       // target buffer entries (they hold the code at the target)
+  int btb = 16, btbways = 1;  // target buffer entries (they hold the code at the target)
+  int btbkeep = 0;    // 1: nothing empties it, as if it held only addresses
   int queue = 2;      // instructions waiting in ID
   int front = 0;      // extra stages between fetch and ID
   int load = 2;       // cycles from a load to an instruction that uses it
@@ -49,7 +54,7 @@ struct OooConfig {
   int width = 2;        // instructions renamed and retired per cycle
   int fetch = 8;        // bytes per cycle, one aligned block
   int jumps = 1;        // taken branches fetch gets through per cycle
-  int btb = 256;        // branches whose target fetch knows in time
+  int btb = 256, btbways = 1;  // branches whose target fetch knows in time
   int btbmiss = 3;      // cycles until decode has the target otherwise
   int front = 5;        // cycles from fetch to rename
   int fq = 16;          // instructions waiting for rename
@@ -171,5 +176,45 @@ inline uint64_t PteAddress(uint64_t va, int level) {
   const uint64_t offset = va >> (12 + 9 * level) << 3 & ((UINT64_C(1) << 56) - 1);
   return UINT64_C(1) << 62 | uint64_t(level) << 56 | offset;
 }
+
+// The TLB: all entries of the first level are compared, a second one has 4 ways.
+struct Tlb {
+  Cache first, second;  // second: without lines if there is none
+  bool selective;       // SFENCE.VMA drops only what it names, not everything
+};
+constexpr int kTlb2Lat = 4;  // cycles until an entry of the second level is there
+
+inline Tlb MakeTlb(int entries, int second, bool selective) {
+  return {MakeCache(1, entries ? entries : 1), MakeCache(second / 4, 4), selective};
+}
+// Number of a page. User pages have their address space above bit 28.
+inline uint64_t PageOf(uint64_t va, uint64_t asid) { return Tagged(va, asid) >> PageShift(va); }
+// After a miss in the first level: whether the second one had the page.
+inline bool FromSecond(Tlb* t, uint64_t page) {
+  if (t->second.lines.empty() || !Find(&t->second, page)) return false;
+  Insert(&t->first, page);
+  return true;
+}
+inline void InsertBoth(Tlb* t, uint64_t page) {
+  Insert(&t->first, page);
+  if (!t->second.lines.empty()) Insert(&t->second, page);
+}
+// x is an SFENCE.VMA. Which pages are global is not in the trace: kernel pages
+// stay when x names an address space.
+inline void Fence(Tlb* t, const Inst& x, uint64_t asid) {
+  const bool one = x.insn >> 15 & 31, space = x.insn >> 20 & 31;
+  const uint64_t va = uint64_t(int64_t(x.aux << 37) >> 25), of = space ? x.aux >> 32 : asid;
+  for (Cache* c : {&t->first, &t->second})
+    for (Cache::Line& l : c->lines)
+      if (!t->selective || (one ? l.tag == PageOf(va, of) : !space || l.tag >> 28 == of)) l = {};
+}
+// A write to satp or the PMP: code is translated or allowed in a new way.
+inline bool ChangesFetch(const Inst& x) {
+  const uint32_t csr = x.insn >> 20;
+  return WritesSatp(x) || (WritesCsr(x) && csr >= 0x3a0 && csr < 0x3f0);
+}
+// The target buffer holds code, so these empty it, with xRET, SFENCE.VMA and
+// FENCE.I among them. Every trap does, too.
+inline bool EmptiesTargets(const Inst& x) { return x.cls == kSystem || ChangesFetch(x); }
 
 #endif  // SLOP_CORE_MODEL_MODEL_H_
