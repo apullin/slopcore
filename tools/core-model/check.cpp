@@ -173,7 +173,7 @@ const std::vector<std::string> kInOrderSteps = {
     "icache=2,8,32",
     "dcache=4,16,64",
     "returns=1,4,16",
-    "indirect=0,2,3",
+    "indirect=0,1,2,3",
     "pred=counters:64,ahead:2048,tage:1024,perfect",
 };
 
