@@ -154,6 +154,79 @@ Its rows in §11–14 are kept as the record of what was measured;
 `sha256chain` and `sha256chain_bulk` now cover plain C, Zknh and RVV
 only.
 
+## Sizes for real programs
+
+Chosen for the next caches and predictors (#173). A Debian boot, gcc, Python, gzip and an
+SSH login were recorded in QEMU, kernel included, and replayed in the
+[core model](CORE_MODEL.md#real-programs). So these are model figures; the RTL confirms the
+caches (below), and nothing here ran on the F2 board. The gain is against the size before,
+with all other parts at the chosen size:
+
+| Part | Before | Chosen | Misses per 1,000 instructions | Gain, today's core | Planned, 2 lanes | 4 lanes |
+|---|---|---|---:|---:|---:|---:|
+| Second-level cache (#160) | off | 4 MiB, 8 ways | 23 → 1.2 | +49% (e) | +43% (e) | +45% (e) |
+| L1 instruction cache (#176, built) | 8 KiB, 2 ways | 32 KiB, 8 ways | 18.6 → 6.4 | +11% | +11% | +16% |
+| L1 data cache (#176, built) | 16 KiB, 4 ways | 32 KiB, 8 ways | 30.0 → 19.6 | +7% | +7% | +7% |
+| TLB (#177) | 32 entries | 64, then 1,024 (4 ways) in block RAM | 17.4 → 0.2 | +8% | +5% | +8% |
+| Target buffer (#181) | 16 entries | 16, then 4,096 (4 ways) in block RAM | 56.5 → 2.6 | +3% | +2% | +9% |
+| Direction | 2 tables of 2,048 and 64 counters | the same tables and 4,096 counters | 9.7 → 6.2 | +1% | +3% | +5% |
+| Indirect jumps | 3 tables of 512 | stays | 0.9 | | | |
+| Return stack | 8 | stays | 0.2 | | | |
+| **All together** | | | | **2.5x** (e) | **2.3x** (e) | **2.5x** (e) |
+
+(Today's core is the preset `today`, the planned core `design`, 4 lanes `ooo4`; memory
+answers after 40 cycles, as on the F2 at 62.5 MHz. The misses of the second-level cache
+are those that go on to memory, from runs of 300 million instructions. (e): the speed is
+simulated with 1 MiB, because the recorded windows are too short to fill more; what 4 MiB
+adds is estimated from the misses of the long runs. With 1 MiB: +47%, +40%, +40%, and
+2.4x, 2.3x, 2.4x for all together.)
+
+**The RTL confirms the caches.** The simulated F2 can go on where QEMU stopped
+([how](CORE_MODEL.md#real-programs-in-the-rtl)). Instructions per cycle, 8 million
+instructions of each program:
+
+| Simulated F2 | Boot | gcc | Python | gzip | SSH | Mean |
+|---|---:|---:|---:|---:|---:|---:|
+| L1 caches of 8 and 16 KiB, as before #176 | 0.243 | 0.184 | 0.190 | 0.231 | 0.319 | 0.229 |
+| and 1 MiB of second-level cache | 0.424 | 0.371 | 0.378 | 0.463 | 0.538 | 0.431 |
+| L1 caches of 32 KiB each, as now | 0.381 | 0.310 | 0.389 | 0.326 | 0.492 | 0.375 |
+| and 1 MiB | 0.528 | 0.493 | 0.563 | 0.562 | 0.658 | 0.558 |
+
+The model promises a little more: +91% for the first step to 1 MiB (RTL +88%), +69% for the
+larger L1 caches (RTL +64%), and its speeds are 3 to 15% too high for the F2 build.
+
+What to know when building the rest:
+
+- **Memory comes first.** Before the larger caches real programs ran at 0.26 instructions
+  per cycle, CoreMark at 1.06. Even a predictor that is never wrong would only add 1.8% to
+  today's core.
+- **Second-level cache:** 512 KiB instead of 1 MiB costs 3 to 4%. 4 MiB instead of 1 brings
+  2 to 4%, and 8 to 11% where memory takes 120 cycles (250 MHz); all of these are (e). It
+  takes 114 to 128 of the 960 UltraRAMs ([CORE.md](CORE.md#second-level-cache)).
+- **L1 caches:** a way must stay at 4 KiB, so 32 KiB needs 8 ways and 64 KiB would need 16.
+  64 KiB would bring another 3 to 4% for code and 5 to 7% for data (gzip 21%).
+- **TLB:** SFENCE.VMA should drop only what it names; emptying everything costs 0.7 to 1.0%.
+  If 64 entries are too slow for the clock, 32 in front of the 1,024 cost the planned cores
+  1.3%.
+- **Target buffer:** the second level should hold addresses, not code. Then nothing has to
+  empty it. Today's holds code and is emptied by every trap, xRET, `fence.i`, SFENCE.VMA
+  and write to `satp`; with 4,096 entries that would cause two thirds of the misses. One
+  way instead of four costs only 0.1 to 0.5%. A wrong or missing target costs today's core less than one
+  cycle, so a second level that answers a cycle late gains nothing there. It has to be
+  looked up early, like `slop_bpred`.
+- **Direction:** the 64 counters behind the tables are too few, not the tables. The model
+  reads the 4,096 counters in the cycle of the guess; the hardware has to look them up
+  early as well.
+- **PMP tables of the F2 build (#151):** they have room for four blocks each, which seems too
+  few for real programs. Python runs 12% faster in simulation without them (0.63 instead of
+  0.56 instructions per cycle), so larger ones are worth a try. Only Python was tried.
+- **What the numbers depend on:** every program is measured in five windows of 10 million
+  instructions. Four other windows move the gains of single parts by up to 4 percentage
+  points, that of the second-level cache by 7, and all sizes together by up to 22 (2.4x
+  becomes 2.7x with 4 lanes). Half of the cycles of the boot come from one window, in which
+  the kernel goes through its list of memory pages. The order of the parts and the chosen
+  sizes stay the same.
+
 ## CoreMark over time
 
 One row per merged core change: 20 iterations in simulation, `soc`
@@ -1357,3 +1430,4 @@ CoreMark/MHz projection of about 2.02, replaced by about 1.96.
 | [`perf-kernels-56-2026-10-22`](evidence/perf-kernels-56-2026-10-22/README.md) | Kernels, the code-placement experiment |
 | [`perf-micro-56-2026-10-22`](evidence/perf-micro-56-2026-10-22/micro_table.md) | Microbenchmark calibration |
 | [`perf-sha256chain-56-2026-10-22`](evidence/perf-sha256chain-56-2026-10-22/report.md) | SHA chains and bulk hashing (#10), the alignment experiment |
+
