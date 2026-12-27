@@ -52,9 +52,10 @@ formulas for a solver (no SymbiYosys, no Python):
 
 ```sh
 scripts/install_formal.sh            # once, in the main checkout: pinned Yosys,
-                                     # ABC, Bitwuzla, Yices; 0.7 GB download
+                                     # ABC, Bitwuzla; 0.7 GB download
 make -C sim formal                   # everything
 make -C sim formal PROOFS="dcache"   # one unit; JOBS=4 for more at a time
+make -C sim formal LARGE=1           # also the sizes that take many minutes (CI: on main)
 ```
 
 | Unit | Proven for every input sequence |
@@ -63,6 +64,8 @@ make -C sim formal PROOFS="dcache"   # one unit; JOBS=4 for more at a time
 | `slop_bus_arb` | transactions of the two caches never mix; every answer goes to the cache that asked |
 | `slop_dcache` | a load gets what the last store before it wrote, through store buffer, look-ahead, misses and write-backs; FENCE.I leaves memory up to date; a device access reaches the bus exactly once, in order |
 | `slop_bpred` | a branch keeps its number from IF to MEM; every lookup uses exactly the directions before it, also after a wrong guess or a trap; training changes only what was read for that branch |
+| `slop_ooo_iq` | every instruction that goes in leaves once, unless a wrong guess drops it; not before its operands are there; the oldest ready ones first, and none is left behind for a younger one |
+| `slop_ooo_rename` | every source gets the register of the last instruction before it that writes it, also after a wrong guess and a trap; a new register is used by nobody else; none is ever lost |
 
 Three steps for each unit, and the run is green only if all of them are:
 
@@ -74,8 +77,8 @@ Three steps for each unit, and the run is green only if all of them are:
    buffer when its line is written back, ...) can happen.
 3. **Bugs**: each planted bug (the list is in `run.cpp`) breaks a promise
    within a few cycles after the reset. The facts do not count here. For the
-   two bugs that need many cycles, the search starts in any state in which
-   all promises and facts hold.
+   few bugs that need many cycles (`deep` in the list), the search starts in
+   any state in which all promises and facts hold.
 
 Steps 2 and 3 are there because a proof can be green and worthless. An
 assumption that is too strong rules out the very case that goes wrong. So:
@@ -93,8 +96,9 @@ may be one the unit never reaches: then a fact is missing.
 
 What the proofs do not say: they hold for the sizes in `run.cpp` (the cache
 has 2 sets, 2 ways and 16-byte lines there; the predictor has its real size,
-the FIFO up to 1,024 entries), and only simulation checks that the neighbours keep to the
-assumptions. The cache variant with registered SRAM outputs
+the FIFO up to 1,024 entries; the queue and the rename stage of the
+out-of-order core have their real size for two lanes with `LARGE=1`), and
+only simulation checks that the neighbours keep to the assumptions. The cache variant with registered SRAM outputs
 (`SLOP_SRAM_OREG`) has no proof.
 
 ## riscv-dv random-instruction regression vs Spike (issue #8)
@@ -701,18 +705,19 @@ The checks above see a mistake only when a wrong result retires. These
 promises are checked in every cycle of every simulation instead, and name
 the block that broke them. Each block of the core (#185) brings its own, as
 assertions in its own file, and those marked "proof" also in `tb/formal`.
-None of this exists yet; each ticket ticks off its rows.
+The rename stage and the integer queue have their proofs already; the rest
+comes with each ticket.
 
 | Promise | Where | Also proven |
 |---|---|---|
 | Instructions retire in program order, each once, and none that a wrong guess or a trap has removed | reorder buffer (#188) | yes |
 | An instruction retires only when it is done, and nothing younger than a trap retires with it | reorder buffer (#188) | yes |
-| Every physical register is in exactly one place: it belongs to a name, waits to be freed, or is free. Also in the cycle of a wrong guess or a trap | rename (#189) | yes |
-| After a wrong guess or a trap, each name stands for the register of its last writer that is left | rename (#189) | yes |
+| Every physical register is in exactly one place: it belongs to a name, waits to be freed, or is free. Also in the cycle of a wrong guess or a trap | rename (#189) | done, `fv_ooo_rename.sv` |
+| After a wrong guess or a trap, each name stands for the register of its last writer that is left | rename (#189) | done, `fv_ooo_rename.sv` |
 | No register is written twice before it is given out again, and none is read before it is written | register file (#189) | no |
-| An instruction in a queue leaves it once: started or removed, never both, never neither | each issue queue (#190) | yes |
-| Only instructions with all operands start, the oldest first where the queue says so | each issue queue (#190) | yes |
-| No queue takes an instruction when it is full | each queue (#188, #190, #191) | yes |
+| An instruction in a queue leaves it once: started or removed, never both, never neither | each issue queue (#190) | yes; integer queue done, `fv_ooo_iq.sv` |
+| Only instructions with all operands start, the oldest first where the queue says so | each issue queue (#190) | yes; integer queue done |
+| No queue takes an instruction when it is full | each queue (#188, #190, #191) | yes; integer queue done |
 | A load gets each byte from the youngest older store that writes it, else from the cache | load and store queue (#191) | yes, with few entries |
 | A store reaches the cache only after it retired, in program order | store queue (#191) | yes |
 | A device sees an access only from an instruction that nothing older can remove any more, exactly once, in program order. Fetch obeys the same rule | uncached port to the bus (#191) | no |
