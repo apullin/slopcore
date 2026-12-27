@@ -154,6 +154,51 @@ Its rows in §11–14 are kept as the record of what was measured;
 `sha256chain` and `sha256chain_bulk` now cover plain C, Zknh and RVV
 only.
 
+## Sizes for real programs
+
+Chosen for the next caches and predictors (#173), before they are built. A Debian boot,
+gcc, Python, gzip and an SSH login were recorded in QEMU, kernel included, and replayed in
+the [core model](CORE_MODEL.md#real-programs). So these are model figures, nothing here ran
+on the F2 board, and QEMU knows no wrong paths, real interrupt times or devices. The gain
+is against today's size, with all other parts at the chosen size:
+
+| Part | Today | Chosen | Misses per 1,000 instructions | Gain, today's core | Planned, 2 lanes | 4 lanes |
+|---|---|---|---:|---:|---:|---:|
+| Second-level cache (#160) | off | 1 MiB, 8 ways | 23 → 2.6 | +47% | +40% | +40% |
+| L1 instruction cache (#176) | 8 KiB, 2 ways | 32 KiB, 8 ways | 18.6 → 6.4 | +10% | +10% | +14% |
+| L1 data cache (#176) | 16 KiB, 4 ways | 32 KiB, 8 ways | 30.0 → 19.6 | +6% | +6% | +6% |
+| TLB (#177) | 32 entries | 64, then 1,024 (4 ways) in block RAM | 17.4 → 0.2 | +8% | +5% | +7% |
+| Target buffer (#181) | 16 entries | 16, then 4,096 (4 ways) in block RAM | 67.8 → 4.3 | +3% | +2% | +8% |
+| Direction | 2 tables of 2,048 and 64 counters | the same tables and 4,096 counters | 9.7 → 6.2 | +1% | +3% | +5% |
+| Indirect jumps | 3 tables of 512 | stays | 0.9 | | | |
+| Return stack | 8 | stays | 0.2 | | | |
+| **All together** | | | | **2.4x** | **2.3x** | **2.4x** |
+
+(Today's core is the preset `today`, the planned core `design`, 4 lanes `ooo4`; memory
+answers after 40 cycles, as on the F2 at 62.5 MHz. The misses of the second-level cache
+are those that go on to memory, from runs of 300 million instructions.)
+
+What to know when building them:
+
+- **Memory comes first.** Real programs run at 0.26 instructions per cycle today, CoreMark
+  at 1.06. The second-level cache alone brings 78%, L1 caches of 32 KiB alone 47%.
+  On today's core even a predictor that is never wrong would only add 1.7%.
+- **Second-level cache:** 512 KiB costs 3 to 4%. 4 MiB brings 2 to 4%, and 5 to 8% where
+  memory takes 120 cycles (250 MHz), so it is the next step for a faster clock. It takes 114
+  of the 960 UltraRAMs, 1 MiB takes 29 (estimate from the capacity).
+- **L1 caches:** a way must stay at 4 KiB, so 32 KiB needs 8 ways and 64 KiB would need 16.
+  64 KiB would bring another 3 to 4% for code and 5 to 7% for data (gzip 21%).
+- **TLB:** SFENCE.VMA should drop only what it names; emptying everything costs 0.7 to 1.0%.
+  If 64 entries are too slow for the clock, 32 in front of the 1,024 cost the planned cores
+  1.3%.
+- **Target buffer:** the second level should hold addresses, not code. Then `fence.i` and
+  SFENCE.VMA need not empty it, which would cause a third of its misses. A wrong or missing
+  target costs today's core less than one cycle, so a second level that answers a cycle
+  late gains nothing there. It has to be looked up early, like `slop_bpred`.
+- **Direction:** the 64 counters behind the tables are too few, not the tables. The model
+  reads the 4,096 counters in the cycle of the guess; the hardware has to look them up
+  early as well.
+
 ## CoreMark over time
 
 One row per merged core change: 20 iterations in simulation, `soc`
