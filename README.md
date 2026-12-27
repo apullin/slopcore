@@ -39,6 +39,20 @@ backed by a reproducible gate and a dated log in
   GDS, timing met at 100 MHz (fmax 107.9 MHz), route DRC 0. A sky130
   (Caravel-sized) implementation is in progress.
 
+## The design now
+
+**CoreMark: 3.93 per MHz**, 2.8 times the 1.39 it started with (simulated cycles,
+`main` of 2026-12-27; [every step](docs/PERFORMANCE.md#coremark-over-time)). The
+published FPGA image is older than the last steps.
+
+| Part | Today | Next, in work |
+|---|---|---|
+| Pipeline | in order, up to two instructions per cycle | [out of order](docs/OOO_DESIGN.md), up to 32 instructions in flight. All eight blocks of the first step are built and tested one by one, but not connected yet |
+| Branch prediction | learns from the branches before, guesses indirect jumps, return stack | the same with 16 branches open at a time |
+| First-level caches | 8 KiB for code, 16 KiB for data | 32 KiB each |
+| Second-level cache | built and tested in simulation, switched off | 4 MiB in the FPGA's UltraRAM, safe for the Linux disk |
+| Vector, floating point, crypto | RVV 1.0 with 512-bit registers, F/D, AES and SHA-2 instructions | stays |
+
 ## Architecture
 
 ```text
