@@ -3,6 +3,7 @@
 // rename, the ALU queues, registers, data cache, store queue, MMU, slow units,
 // head and reorder buffer. All of them take random times, and what they promise
 // only as a hint is sometimes forgotten, sometimes said for nothing.
+// ooo_pair_tb.cpp uses the real store queue instead.
 //
 // The reference knows the program. Every load must get each byte from the
 // youngest older store that writes it, else from memory. The answer to every
@@ -14,10 +15,16 @@
 #include <map>
 #include <vector>
 
+#ifdef STORE_QUEUE
+#include "Vslop_ooo_pair.h"
+using Dut = Vslop_ooo_pair;
+constexpr const char* kName = "memory queue, load pipe and store queue";
+#else
 #include "Vslop_ooo_mem.h"
-#include "ooo_tb.h"
-
 using Dut = Vslop_ooo_mem;
+constexpr const char* kName = "memory queue and load pipe";
+#endif
+#include "ooo_tb.h"
 
 // ---- The structs of slop_ooo_pkg: the widths of their fields, in order ----
 template <int... W>
@@ -70,6 +77,8 @@ namespace writes_ { enum { valid, fp, tag, data }; using T = Packed<1, 1, 6, 64>
 namespace report { enum { valid, at, done, shut, fail }; using T = Packed<1, 5, 1, 1, 1>; }
 namespace page_ask { enum { valid, is_store, vpage }; using T = Packed<1, 1, 52>; }
 namespace page { enum { valid, vpage, page, load_ok, store_ok, store_no }; using T = Packed<1, 52, 44, 1, 1, 1>; }
+namespace commit { enum { valid, writes, fpd, rd, is_store, is_branch, is_load }; using T = Packed<1, 1, 1, 5, 1, 1, 1>; }
+namespace put { enum { valid, addr, bytes, data }; using T = Packed<1, 53, 8, 64>; }
 namespace left { enum { load, load_rob, store }; using T = Packed<1, 6, 4>; }
 
 enum Unit { kAlu, kBranch, kSlow, kLoad, kStore, kHead, kStop };   // unit_e
@@ -118,6 +127,8 @@ struct Queued {                      // a store in the store queue
   uint32_t bytes = 0;
   uint64_t offset = 0, page = 0, data = 0;
   bool has_offset = false, has_page = false, has_data = false, final = false;
+  long since = 0;                    // the cycle in which the last of them came
+  bool gone = false;                 // written in the last cycle, and still found
 };
 struct Slot {                        // of the load pipe
   bool valid = false, booked = false;
@@ -127,6 +138,7 @@ struct Slot {                        // of the load pipe
 struct Look {                        // what a load or store finds in M1
   bool known = false, redo = false, was_known = false, certain = false;
   bool overlap = false, covers = false;
+  uint32_t bytes = 0;                // those that the store writes
   uint64_t page = 0, data = 0;
 };
 struct Report { bool valid = false, done = false, shut = false, fail = false; };
@@ -142,10 +154,12 @@ struct Mix {
   int forget, invent;                // percent of the hints of the cache
   int odd;                           // percent of the accesses that the head has to do for their address
   int pages, words;                  // how many different ones
+  int beside = 0;                    // percent of the loads beside which the cache writes a store all the same
 };
 struct Counts {
   long retired, loads, forwarded, pages_later, lines_later, stores_later, by_head, again, timer, questions,
-      evicted, flushes, clears, thrown, booked, both, paused, two, full;
+      evicted, flushes, clears, thrown, booked, both, paused, two, full,
+      written, after_write, at_once;
 };
 static Counts seen;
 
@@ -180,6 +194,7 @@ struct World {
   bool flush_steer = false, flush_to_head = false, flushed = false;
   // Pages, cache, memory, store queue
   std::vector<uint64_t> vpages, words;
+  const uint64_t physical = rng() >> 20;
   std::map<uint64_t, PageEntry> table;
   std::array<SmallEntry, kPages> small{};
   bool asking = false, ask_store = false;
@@ -192,6 +207,7 @@ struct World {
   bool written = false;              // a store, in the last cycle
   bool hinted = false;               // by the cache, in the last cycle
   std::deque<Queued> stores;
+  std::vector<bool> retired;         // in the last cycle, in order: whether it was a store
   // The pipe: what is in each stage, and what comes out behind it
   Slot g, x, m1, m2, after;
   Look look;                         // of the one in M2
@@ -207,16 +223,22 @@ struct World {
 
   World(Dut* d, const Mix& m) : dut(d), mix(m) {
     for (int i = 0; i < m.words; i++) words.push_back(i == 0 ? 0xff8 : uint64_t(i) * 8);
-    // Several pages share a place in the small TLB. Some are at the top of the
-    // address space, where bit 38 is extended.
-    for (int i = 0; i < m.pages; i++)
-      vpages.push_back((Rnd(4) << (Percent(50) ? 6 : 20) | Rnd(m.pages > 16 ? 64 : 3)) |
-                       (Percent(30) ? 0xffffffc000000ULL : 0));
+    // Always two pages share a place in the small TLB and differ in one of the
+    // other 21 bits, each bit in turn. The highest one, bit 38 of the address, is
+    // extended.
+    uint64_t vpage = 0;
+    for (int i = 0; i < m.pages; i++) {
+      if (i % 2) vpage ^= 1ULL << (6 + i / 2 % 21);
+      else vpage = Rnd(1 << 21) << 6 | Rnd(m.pages > 16 ? 64 : 3);
+      vpages.push_back(vpage | (vpage >> 26 ? 0xffffff8000000ULL : 0));
+    }
     NewTable();
   }
+  // Half of them stand for the same memory, the others for a page that differs in
+  // one bit.
   void NewTable() {
     for (uint64_t v : vpages)
-      table[v] = {0x80000 + Rnd(uint64_t(mix.pages)) + (Rnd(4) << 42), !mix.odd || Percent(92), !mix.odd || Percent(88)};
+      table[v] = {physical ^ (Percent(50) ? 1ULL << Rnd(44) : 0), !mix.odd || Percent(92), !mix.odd || Percent(88)};
   }
   Inst* Find(long id) {
     for (Inst& i : window) if (i.id == id) return &i;
@@ -339,8 +361,9 @@ struct World {
   }
   bool Room(size_t more) {           // for one more behind `more` others of any kind
     const bool queue = in_queue + int(more) < kMemq;
+    const size_t waiting = stores.size() - (!stores.empty() && stores.front().gone);
     seen.full += !queue;
-    return queue && window.size() + more < size_t(kWindow) && stores.size() + more < size_t(kStores) &&
+    return queue && window.size() + more < size_t(kWindow) && waiting + more < size_t(kStores) &&
            __builtin_popcount(alu_places) < kLanes * kAluq;
   }
 
@@ -435,16 +458,8 @@ struct World {
     Put(dut->base_i, 0, 64, in_x ? in_x->base : rng());
     Randomize(dut->book_data_i, 128);
     if (m2.valid && m2.booked) Put(dut->book_data_i, 64 * m2.which, 64, results[m2.id]);
-    Randomize(dut->found_i, found::T::kBits);
-    if (load_in_m2) {
-      Set<found::T>(dut->found_i, found::overlap, look.overlap);
-      Set<found::T>(dut->found_i, found::covers, look.covers && look.overlap);
-      // A store that does not cover the load may be on the same page.
-      if (look.overlap && (look.covers || Percent(50))) {
-        Set<found::T>(dut->found_i, found::page, look.page);
-        Set<found::T>(dut->found_i, found::data, look.data);
-      }
-    }
+    StoreQueueInputs(load_in_m2);
+    retired.clear();
 
     // The data cache: a line has come, or a store was written.
     bool hint = Percent(unsigned(mix.invent));
@@ -458,6 +473,8 @@ struct World {
     Randomize(dut->cache_tell_i, tell::T::kBits);
     Set<tell::T>(dut->cache_tell_i, tell::again, hint);
     dut->eval();
+    // The oldest store that has retired is written, in cycles without a load.
+    const bool cache_free = Percent(Read<ask::T>(dut->ask_o, ask::valid) ? unsigned(mix.beside) : 60);
     const uint64_t page = Read<cache_page::T>(dut->cache_page_o, cache_page::page);
     const bool page_ok = Read<cache_page::T>(dut->cache_page_o, cache_page::ok);
     const bool fetch = Read<cache_page::T>(dut->cache_page_o, cache_page::fetch);
@@ -521,6 +538,7 @@ struct World {
       CheckData();
       CheckX(bet, bet_reg);
       CheckM1();
+      if (load_in_m2) CheckFound();
       CheckM2(page_ok, fetch, other, page, hit, sure, sure_reg, result);
       CheckAfter();
       gone = dut->gone_o;
@@ -529,7 +547,6 @@ struct World {
       CheckRest(event);
 
       // ---- What happens at the end of the cycle ----
-      if (const Inst* i = m1.booked ? nullptr : In(m1)) next_look = LookUp(*i);
       if (after.valid && report_due.valid) {
         Inst* i = Find(after.id);
         i->done |= report_due.done;
@@ -540,6 +557,7 @@ struct World {
       if (bet) regs[size_t(bet_reg)].bet = now;
       EndOfM2(sure, result);
       EndOfStores();
+      if (const Inst* i = m1.booked ? nullptr : In(m1)) next_look = LookUp(*i);
       for (Inst& i : window) {
         if (i.unit == kAlu && !i.done && (started >> i.place & 1)) {
           regs[size_t(i.dst)].started = now;
@@ -559,13 +577,16 @@ struct World {
       e = {true, ask_vpage, table[ask_vpage], ask_store};
       asking = false;
     }
-    // The oldest store that has retired is written, in cycles without a load.
-    if (!stores.empty() && stores.front().final && !Read<ask::T>(dut->ask_o, ask::valid) && Percent(60)) {
-      const Queued& s = stores.front();
+    // A load beside it may have read the cache just before, so the store is found
+    // for one cycle more.
+    if (!stores.empty() && stores.front().gone) stores.pop_front();
+    if (StoreForCache(cache_free) && cache_free) {
+      Queued& s = stores.front();
       for (int b = 0; b < 8; b++)
         if (s.bytes >> b & 1) memory[s.page << 12 | s.offset | uint64_t(b)] = uint8_t(s.data >> (8 * b));
-      stores.pop_front();
+      s.gone = true;
       written = true;
+      seen.written++;
     }
     if (Percent(2) && !lines.empty()) std::next(lines.begin(), long(Rnd(lines.size())))->second = false;
 
@@ -727,6 +748,9 @@ struct World {
       l.covers = !(Bytes(i) & ~s.bytes) && s.has_page && s.has_data;
       l.page = s.page;
       l.data = s.data;
+      l.bytes = s.bytes;
+      seen.after_write += s.gone;
+      seen.at_once += l.covers && s.since == now;
     }
     return l;
   }
@@ -794,6 +818,7 @@ struct World {
     i.left_at = now;
     if (Queued* s = i.unit == kStore && answer == kData ? StoreAt(i.store) : nullptr) {
       s->has_page = true;
+      s->since = now;
       s->page = i.paddr >> 12;
     }
   }
@@ -894,11 +919,86 @@ struct World {
     if (const Inst* i = Find(data_in_x)) {
       Queued* s = StoreAt(i->store);
       s->has_data = true;
+      s->since = now;
       s->data = i->data;
     }
+    StoresDone();
+  }
+
+#ifdef STORE_QUEUE
+  // ---- The real store queue: does it do what the model does? ----
+  uint64_t in_cache = 0;             // the number of the oldest store that is not
+  // The data of a store, as they were in the register, one cycle after its G.
+  void StoreQueueInputs(bool) {
+    Randomize(dut->data_i, 64);
+    if (const Inst* i = Find(data_in_g)) Put(dut->data_i, 0, 8 * Size(*i), i->data >> (8 * (i->address & 7)));
+    Randomize(dut->commit_i, kLanes * commit::T::kBits);
+    for (size_t l = 0; l < size_t(kLanes); l++) {
+      Set<commit::T>(dut->commit_i, commit::valid, l < retired.size(), int(l));
+      if (l < retired.size()) Set<commit::T>(dut->commit_i, commit::is_store, retired[l], int(l));
+    }
+  }
+  void CheckFound() {
+    using T = found::T;
+    Check("found: overlap", 0, Read<T>(dut->found_o, found::overlap), look.overlap);
+    if (!look.overlap) return;
+    Check("found: covers", 0, Read<T>(dut->found_o, found::covers), look.covers);
+    if (!look.covers) return;
+    Check("found: page", 0, Read<T>(dut->found_o, found::page), look.page);
+    CheckBytes("found: data", look.bytes, Read<T>(dut->found_o, found::data), look.data);
+  }
+  static void CheckBytes(const char* what, uint32_t bytes, uint64_t got, uint64_t want) {
+    for (int b = 0; b < 8; b++) if (bytes >> b & 1) Check(what, b, got >> (8 * b) & 255, want >> (8 * b) & 255);
+  }
+  bool StoreForCache(bool taken) {
+    using T = put::T;
+    dut->put_ready_i = taken;
+    dut->eval();
+    Check("store queue: the oldest one left", 0, dut->store_left_o, in_cache % (2 * kStores));
+    if (!Read<T>(dut->put_o, put::valid)) return false;
+    const bool right = !stores.empty() && stores.front().final;
+    Check("for the cache: a store that has retired", 0, right, 1);
+    if (!right) return false;
+    const Queued& s = stores.front();
+    Check("for the cache: address", 0, Read<T>(dut->put_o, put::addr), (s.page << 12 | s.offset) >> 3);
+    Check("for the cache: bytes", 0, Read<T>(dut->put_o, put::bytes), s.bytes);
+    CheckBytes("for the cache: data", s.bytes, Read<T>(dut->put_o, put::data), s.data);
+    in_cache += taken;
+    return true;
+  }
+  void StoresDone() {                // it says so itself, in program order
+    using T = report::T;
+    if (!Read<T>(dut->store_report_o, report::valid)) return;
+    Inst* next = nullptr;
+    for (Inst& i : window) if (!next && i.unit == kStore && !i.done) next = &i;
+    const bool right = next && StoreAt(next->store)->has_page && StoreAt(next->store)->has_data;
+    Check("done: a store that has its page and its data", 0, right, 1);
+    if (!right) return;
+    Check("done: the next one", 0, Read<T>(dut->store_report_o, report::at), next->rob % kWindow);
+    Check("done: nothing else", 0, Read<T>(dut->store_report_o, report::done) << 2 |
+          Read<T>(dut->store_report_o, report::shut) << 1 | Read<T>(dut->store_report_o, report::fail), 4);
+    next->done = true;
+  }
+#else
+  // ---- The model is the store queue ----
+  void StoreQueueInputs(bool load_in_m2) {
+    Randomize(dut->found_i, found::T::kBits);
+    if (!load_in_m2) return;
+    Set<found::T>(dut->found_i, found::overlap, look.overlap);
+    Set<found::T>(dut->found_i, found::covers, look.covers && look.overlap);
+    // A store that does not cover the load may be on the same page.
+    if (look.overlap && (look.covers || Percent(50))) {
+      Set<found::T>(dut->found_i, found::page, look.page);
+      Set<found::T>(dut->found_i, found::data, look.data);
+    }
+  }
+  void CheckFound() {}
+  bool StoreForCache(bool) { return !stores.empty() && stores.front().final; }
+  void StoresDone() {
     for (Inst& i : window)
       if (i.unit == kStore && !i.done) i.done = StoreAt(i.store)->has_page && StoreAt(i.store)->has_data;
   }
+#endif
 
   // ---- The end of the window ----
   void Retire() {
@@ -914,6 +1014,7 @@ struct World {
       }
       if (!i.done || i.open) return;
       if (i.unit == kStore) StoreAt(i.store)->final = true;
+      retired.push_back(i.unit == kStore);
       if (Memory(i)) Check("retired: it has left the queue", 0, i.left, 1);
       results.erase(i.id);
       window.pop_front();
@@ -957,12 +1058,12 @@ int main(int argc, char** argv) {
   VerilatedContext context;
   context.commandArgs(argc, argv);
   auto* dut = new Dut{&context};
-  // memory slow head branch stop, wrong, waits, pause, hit, slowness, forget invent, odd, pages words
+  // memory slow head branch stop, wrong, waits, pause, hit, slowness, forget invent, odd, pages words, beside
   const Mix mixes[] = {
       {"everything", 50, 8, 4, 12, 1, 10, 40, 10, 80, 8, 10, 5, 2, 8, 4},
       {"full speed", 97, 0, 0, 1, 0, 1, 5, 0, 100, 1, 0, 0, 0, 1, 512},
       {"slow neighbours", 75, 5, 5, 5, 1, 5, 70, 30, 40, 40, 10, 2, 1, 8, 4},
-      {"overlaps", 90, 2, 2, 2, 1, 5, 30, 5, 95, 6, 5, 2, 0, 3, 2},
+      {"overlaps", 90, 2, 2, 2, 1, 5, 30, 5, 95, 6, 5, 2, 0, 3, 2, 15},
       {"many pages", 80, 2, 2, 5, 0, 5, 30, 5, 90, 5, 5, 2, 1, 120, 4},
       {"many flushes", 45, 5, 2, 40, 5, 60, 30, 5, 80, 2, 5, 5, 5, 8, 4},
       {"many results", 35, 40, 15, 5, 1, 5, 60, 20, 80, 3, 5, 5, 1, 8, 4},
@@ -1001,5 +1102,8 @@ int main(int argc, char** argv) {
   Happened("pauses", seen.paused);
   Happened("two loads or stores in one cycle", seen.two);
   Happened("cycles with a full queue", seen.full);
-  return Finish(dut, "memory queue and load pipe");
+  Happened("stores written", seen.written);
+  Happened("found in the cycle after that", seen.after_write);
+  Happened("found with what came in the same cycle", seen.at_once);
+  return Finish(dut, kName);
 }
