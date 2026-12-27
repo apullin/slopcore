@@ -189,8 +189,8 @@ package slop_ooo_pkg;
   typedef struct packed {         // to the ALU of a lane
     logic            valid;
     rob_t            rob;         // its place in the reorder buffer
-    logic            is_branch;   // op is the condition
-    logic            is_jalr;     // src[0] + offset must be target
+    logic            is_branch;   // branch or JALR. Lane 0 only
+    logic            is_jalr;     // which of them: src[0] + offset must be target. Else op is the condition
     logic [OP_W-1:0] op;
     reg_t [1:0]      src;         // operands; [1] unless use_konst
     tag_t            dst;         // 0: none. Its bank is the lane
@@ -283,7 +283,7 @@ package slop_ooo_pkg;
     logic        valid;
     branch_t     branch;          // its number
     logic        taken;           // what it really does
-    logic [63:0] pc;              // where it really goes
+    logic [63:0] pc;              // where it really goes, but not for a branch that was guessed right
     logic        redirect;        // wrong guess, and the oldest one known: fetch goes on at pc,
                                   // and rename is closed until the next flush
   } resolve_t;
