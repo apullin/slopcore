@@ -1,0 +1,93 @@
+# Directed tests that the out-of-order core passes (sim/run_ooo.sh). This list
+# only grows: a line goes only if its test goes.
+#
+#   same|own  program  most-cycles  options of core_tb
+#
+# same: it must also retire what today's core retires, with the same results.
+# own: it must only pass, because it reads the clock, is interrupted from outside
+#   (this core is at another place then), or shows when fetch walked the page table.
+# A name with * is all programs that match it.
+# A%..B%/N: N runs, spread over this part of the cycles that the program takes
+#   without the interrupt. (run_directed.sh has numbers that fit today's core.)
+#
+# Not here yet, because they need FP arithmetic or the vector unit: the tests of
+# those two, and crypto_pipe, csr_intent, hpm, md, md_kill, mem53_wf_*, mem53r_*,
+# mmio_bypass, pa56_trap, pair, pipe53_*, pmp_modes, pmp_whole64, priv, rvc,
+# vls_*, vm_bound_trap, vm_irq, vm_vec, write_back_buffer.
+#
+# riscv-tests, which sim/Makefile builds. rv64mi-p-csr uses an FP instruction.
+same ../riscv-tests/rv64ui-p-* 2000000
+same ../riscv-tests/rv64um-p-* 2000000
+same ../riscv-tests/rv64ua-p-* 2000000
+same ../riscv-tests/rv64uc-p-* 2000000
+same ../riscv-tests/rv64mi-p-[!c]* 2000000
+same ../riscv-tests/rv64si-p-* 2000000
+same rv64i_directed.bin
+same rv64m_directed.bin
+same amo_directed.bin
+same amo_cache_directed.bin
+same bext_directed.bin
+# With more branches on their way slop_jpred puts back only the first return of a wrong path.
+own  return_stack_directed.bin 3000000 +slop_slower=7f
+own  block_timer_directed.bin
+own  counter_time_directed.bin
+same instret_exact_directed.bin
+same pipeline_directed.bin
+same shift_directed.bin
+same store_buffer_directed.bin
+same target_buffer_directed.bin
+same smc_fencei_directed.bin
+same fetch_page_directed.bin
+same spec_fetch_io_directed.bin
+same fs_dirty_load_directed.bin
+same no_hyp_directed.bin 4000000
+# Traps
+same trap_ebreak.bin 100000 --expect-trap 3
+same trap_ecall.bin 100000 --expect-trap 11
+same trap_illegal.bin 100000 --expect-trap 2
+same trap_misalign.bin 100000 --expect-trap 4
+same trap_store_misalign.bin 100000 --expect-trap 6
+same trap_pa_fetch.bin 100000 --expect-trap 1
+same trap_pa_load.bin 100000 --expect-trap 5
+same trap_younger_store.bin 100000 --expect-trap 4
+same trap_younger_csr.bin
+# Interrupts, at a CSR write and from the pins
+same irq_csr_window_directed.bin
+same irq_csr_window_stall_directed.bin
+own  irq_ctl_window_directed.bin
+same irq_mip_rmw_variants.bin
+same irq_seip_rmw.bin
+# PMP and page tables
+same pmp_partial_directed.bin
+same mem53_ifault_kind_directed.bin
+same mem53_ctx_directed.bin
+same mem53_itlb_remap_directed.bin
+same mem53_walk_contend_directed.bin
+own  ptw_ad_store_race_directed.bin 4000000
+own  ptw_svadu_race_directed.bin 4000000
+same ptw_lock_fencei_directed.bin 4000000
+same ptw_drop_directed.bin
+same ptw_preempt_directed.bin
+same ptw_preempt_b2b_directed.bin 4000000
+same ptw_preempt_cached_directed.bin
+same ptw_preempt_pmp_directed.bin
+same ptw_preempt_sled_directed.bin 4000000
+same ptw_preempt_trapdrop_directed.bin 4000000
+same ptw_preempt_twoload_directed.bin
+same vm_directed.bin
+same vm_ctx_directed.bin
+same vm_ctx_switch_directed.bin
+same vm_fetch_directed.bin
+same vm_fetch_fill_directed.bin
+same vm_satp_fetch_directed.bin
+same vm_sfence_cache_directed.bin
+same vm_stale_fetch_directed.bin
+same vm_walk_overlap_directed.bin 3000000
+# A timer interrupt in the part of the program that waits for one
+own  irq_exc_race_directed.bin 100000 --irq-timer-after 8%..97%/150
+own  md_irq_directed.bin 100000 --irq-timer-after 7%..45%/120
+own  crypto_irq_directed.bin 100000 --irq-timer-after 8%..44%/120
+own  bpred_irq_directed.bin 100000 --irq-timer-after 7%..93%/100
+own  irq_mie_sweep_directed.bin 2000000 --irq-timer-after 1%..95%/20
+own  irq_mie_io_sweep_directed.bin 2000000 --irq-timer-after 1%..95%/20
+own  vm_ctx_switch_directed.bin 2000000 --irq-timer-after 1%..97%/30
