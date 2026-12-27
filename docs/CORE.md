@@ -641,6 +641,17 @@ CoreMark, which fits into the L1, stays the same (251 of 5.1 million
 cycles more). The two rows beyond 1 MiB show the price: every miss looks
 into the cache first. Switched off, the cache costs no cycle.
 
+With the planned 4 MiB (memory after 38 cycles, L1 data cache still 16 KiB) a
+load takes 20.0 cycles in the chains over 256 KiB and over 2 MiB, 52.1 without
+the cache. Linux on the simulated F2 board, from reset to power-off, with 48
+files (3.7 MB) written to its disk:
+
+| | cycles | |
+|---|---:|---:|
+| no L2 | 279,964,006 | |
+| 1 MiB | 204,514,864 | -27% |
+| 4 MiB | 198,587,974 | -29% |
+
     make -C sim perf MEM=axi CONFIG=fpga BENCHES="micro_dmem coremark" \
         [L2_KIB=1024] [PERF_AXI_ARGS="--axi-lat 38:38 --axi-gap 0 --axi-ready 100 --uart-pop 100"]
 

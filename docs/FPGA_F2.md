@@ -535,9 +535,9 @@ when the host holds the SoC (`CTRL.soc_reset_req`), and only then
   only in the L1 at that moment is lost, with or without a second-level cache.
 - If the bit does not come within 10 s, or if memory answers the write-back
   with errors, `slop_host` ends with exit status 1 and does not touch the
-  `--save` files. The largest cache (8 MiB, 131,072 lines) needs about 0.11 s
-  at 62.5 MHz, the slowest core clock: 16 cycles per line and 38 for the
-  memory (an estimate for the F2).
+  `--save` files. At 62.5 MHz, the slowest core clock, a full cache of 4 MiB
+  needs 0.06 s and the largest one, 8 MiB, 0.12 s (simulated, about 55 cycles
+  per line; the memory answers after 38 cycles, about as on the F2).
 - `--save` with `--keep-running` is refused (exit status 3). Ctrl-] with
   `--save` holds the SoC first.
 - `--tohost` reads memory during the run, so it is refused with `--l2`.
