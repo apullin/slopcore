@@ -16,9 +16,6 @@ jobs:
           - l2: with
             args: --l2
             boots: 1 2
-          - l2: without
-            args: ""
-            boots: 1
     steps:
       - uses: actions/checkout@v4
       - name: Install
@@ -62,7 +59,7 @@ jobs:
           bash check.sh qemu.ext4
       - name: Build
         run: |
-          make -C sim BJOBS=4 L2_KIB=1024 ../build/sim/slop_host_tb_l2_1024 \
+          make -C sim BJOBS=4 L2_KIB=4096 ../build/sim/slop_host_tb_l2_4096 \
             VERILATOR="verilator --threads 2 --compiler clang -MAKEFLAGS CXX=clang++ -MAKEFLAGS LINK=clang++"
       - name: Boot
         shell: bash
@@ -70,7 +67,7 @@ jobs:
           set -o pipefail
           disk=disk.ext4
           for i in ${{ matrix.boots }}; do
-            /usr/bin/time -f "%e s" build/sim/slop_host_tb_l2_1024 --axi-lat 38:38 --axi-gap 0 --axi-ready 100 -- ${{ matrix.args }} --scrub never \
+            /usr/bin/time -f "%e s" build/sim/slop_host_tb_l2_4096 --axi-lat 38:38 --axi-gap 0 --axi-ready 100 -- ${{ matrix.args }} --scrub never \
               --linux --fw build/linux/fw_jump.bin --image build/linux/Image --dtb build/linux/board.dtb \
               --load 0xC80000000=$disk --save 0xC80000000=saved$i.ext4:32M --timeout 14 2>&1 | tee boot$i.log
             bash check.sh saved$i.ext4 | tee -a boot$i.log
@@ -82,5 +79,44 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: linux-disk-${{ matrix.l2 }}
+          name: linux-disk-4096-${{ matrix.l2 }}
           path: "*.log"
+  sizes:
+    name: Disk test (${{ matrix.kib }} KiB)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        kib: [4096, 8192]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y verilator build-essential clang gcc-riscv64-unknown-elf
+      - name: Disk test
+        shell: bash
+        run: |
+          set -o pipefail
+          make -C sim BJOBS=4 L2_KIB=${{ matrix.kib }} slop-host-sim FPGA_AXI_ARGS="--axi-lat 38:38 --axi-gap 0 --axi-ready 100" \
+            VERILATOR="verilator --compiler clang -MAKEFLAGS CXX=clang++ -MAKEFLAGS LINK=clang++" 2>&1 | tee disk.log
+          grep -aE "SoC held|^  (ok|FAIL)|TB PASS" disk.log | sed 's/^/    /' >> "$GITHUB_STEP_SUMMARY"
+  loads:
+    name: Chains of loads
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y verilator build-essential clang gcc-riscv64-unknown-elf
+      - name: micro_dmem without and with 4 MiB
+        shell: bash
+        run: |
+          set -o pipefail
+          for k in 0 4096; do
+            make -C sim BJOBS=4 perf MEM=axi CONFIG=fpga BENCHES=micro_dmem L2_KIB=$k \
+              PERF_AXI_ARGS="--axi-lat 38:38 --axi-gap 0 --axi-ready 100 --uart-pop 100" 2>&1 | tee loads$k.log
+          done
