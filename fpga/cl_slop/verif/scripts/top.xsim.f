@@ -49,6 +49,8 @@ $CL_DIR/../../rtl/soc/slop_soc_fabric.sv
 $CL_DIR/../../rtl/soc/slop_soc_top.sv
 $CL_DIR/../../rtl/fpga/slop_fifo.sv
 $CL_DIR/../../rtl/fpga/slop_mbus_axi4.sv
+$CL_DIR/../../rtl/fpga/slop_l2_ram.sv
+$CL_DIR/../../rtl/fpga/slop_l2cache.sv
 $CL_DIR/../../rtl/fpga/slop_axi_memeng.sv
 $CL_DIR/../../rtl/fpga/slop_fpga_top.sv
 $CL_DIR/../../rtl/fpga/slop_ocl_regs.sv

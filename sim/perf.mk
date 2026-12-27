@@ -28,6 +28,8 @@
 #            (64-bit AXI) to the AXI DDR model, PERF_AXI_ARGS (default a
 #            fixed 24-cycle AR->R / W->B latency, no R gaps, always
 #            ready; the host drains the virtual UART every cycle)
+# L2_KIB=1024 puts a second-level cache of that size into the axi testbench
+# (PERF_AXI_ARGS="... --no-l2" switches it off).
 # ITER=N overrides every bench's "iterations" (quick checks only).
 # VARIANTS selects build variants by name (default: every variant of
 # every selected bench; a bench with none of them is skipped).
@@ -55,14 +57,14 @@ PERF_FAM_oreg    := _oreg
 PERF_FAM_fpga    := _fpga
 PERF_TB_soc      := soc_rtl_tb
 PERF_TB_axi      := fpga_top_tb
-perf_tb = $(BUILD)/$(PERF_TB_$(1))$(PERF_FAM_$(2))
+perf_tb = $(BUILD)/$(PERF_TB_$(1))$(PERF_FAM_$(2))$(if $(filter axi,$(1)),$(L2X))
 PERF_TB_FILES := $(sort $(foreach m,$(MEM),$(foreach c,$(CONFIG),$(call perf_tb,$m,$c))))
 
 # FPGA top harness on the srammacro families (the default build and
 # fpga_top_tb_w512 have their own rules above).
-$(BUILD)/fpga_top_tb_%: $(ROOT)/tb/cpp/fpga_top_tb.cpp $(AXI_TB_H) $(FPGA_RTL) $(CPU_INC) \
+$(BUILD)/fpga_top_tb_%$(L2X): $(ROOT)/tb/cpp/fpga_top_tb.cpp $(AXI_TB_H) $(FPGA_RTL) $(CPU_INC) \
                         $$(SRAM_MOD_$$*) | $(BUILD) $(OBJ)
-	$(VERILATOR) $(VFLAGS_FAST) $(OBJ)/fpgatop_$* --top-module slop_fpga_top \
+	$(VERILATOR) $(VFLAGS_FAST) $(OBJ)/fpgatop_$*$(L2X) --top-module slop_fpga_top $(L2_DEF) \
 	  $(SRAM_DEF_$*) $(SRAM_GEO_$*) $(SRAM_MOD_$*) \
 	  -CFLAGS -I$(abspath $(ROOT)/tb/cpp) \
 	  -o $(abspath $@) $(FPGA_RTL) $(abspath $(ROOT)/tb/cpp/fpga_top_tb.cpp)

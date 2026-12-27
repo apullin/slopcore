@@ -1,0 +1,496 @@
+// Second-level cache on the memory bus ("mbus", protocol in
+// rtl/core/slop_cpu.sv), between the SoC's RAM port and the AXI bridge
+// (#160, docs/CORE.md "Second-level cache"). Both L1 caches sit in front
+// of it. Write-back, write-allocate, physically tagged, 64-byte lines,
+// one request at a time.
+//
+// s_* is the bus from the SoC, m_* the one to memory.
+//
+//   Line read (L1 refill)      hit: from the cache. Miss: the beats go to
+//                              the L1 as they arrive, then into the cache.
+//   Line write (L1 write-back) always into the cache; a miss reads
+//                              nothing from memory, the line is complete.
+//   Single beat (uncached)     hit: reads or writes the cached line.
+//                              Miss: goes to memory, nothing is cached.
+//   Outside [MEM_BASE, MEM_BASE + MEM_SIZE): goes to memory (the bridge
+//                              records the error).
+// A dirty victim is written back after the request has been answered.
+//
+// Arrays: the tags of a set are read first, then the data of the way that
+// matches, one whole line wide: 8 UltraRAMs side by side, so 1 MiB is
+// 8 x 4 of them. Every array output is a register, and so is every array
+// input's source: a request is registered before it reaches an array.
+// First data beat of a hit: 5 + DATA_LAT cycles after the request.
+// Victim: the first invalid way, else pseudo-LRU (a tree of WAYS-1 bits).
+//
+// Reset: every tag is cleared after rst_ni, one set per cycle, before the
+// first request is taken. Nothing relies on what the arrays hold: they
+// have no initial value and keep their contents over a reset, and
+// registers with an asynchronous reset, like the ones here, may damage a
+// memory they address at that moment (#233). Dirty lines are lost, so
+// rst_ni must only fall when memory does not matter. The SoC's own reset
+// is another matter: no SoC register reaches an array without a register
+// here in between, so it cannot damage them.
+//
+// flush_i, a level: once the request in progress is complete, write back
+// every dirty line and empty the cache. flushed_o then says that memory
+// is up to date and nothing is cached; no request is taken until flush_i
+// falls. en_i = 0 does the same and then joins the two buses with no
+// cycle in between; it may change at any time. fence.i does not come
+// here, it only writes back the L1.
+//
+// Counters since rst_ni: requests inside the window that found or did not
+// find their line while the cache is on, and lines written back to memory.
+`default_nettype none
+module slop_l2cache #(
+    parameter int unsigned SIZE_KIB = 1024,   // power of two
+    parameter int unsigned WAYS = 8,          // power of two >= 2
+    // Cycles of a data read, 2 to 4: more registers for longer chains of
+    // UltraRAMs (4 in a row for 1 MiB, 32 for 8 MiB).
+    parameter int unsigned DATA_LAT = (SIZE_KIB > 4096) ? 4 : (SIZE_KIB > 1024) ? 3 : 2,
+    parameter logic [63:0] MEM_BASE = 64'h0000_0000_8000_0000,
+    parameter logic [63:0] MEM_SIZE = 64'h0000_0000_0800_0000
+) (
+    input  wire         clk_i,
+    input  wire         rst_ni,
+    input  wire         en_i,
+    input  wire         flush_i,
+    output logic        flushed_o,
+    output logic [63:0] hits_o,
+    output logic [63:0] misses_o,
+    output logic [63:0] wbacks_o,
+    // From the SoC (mbus slave)
+    input  wire         s_req_valid_i,
+    output logic        s_req_ready_o,
+    input  wire [63:0]  s_req_addr_i,
+    input  wire         s_req_write_i,
+    input  wire [7:0]   s_req_len_i,
+    input  wire [63:0]  s_req_wdata_i,
+    input  wire [7:0]   s_req_be_i,
+    input  wire         s_req_last_i,
+    input  wire         s_req_inst_i,
+    output logic        s_rsp_valid_o,
+    output logic [63:0] s_rsp_rdata_o,
+    output logic        s_rsp_last_o,
+    // To memory (mbus master)
+    output logic        m_req_valid_o,
+    input  wire         m_req_ready_i,
+    output logic [63:0] m_req_addr_o,
+    output logic        m_req_write_o,
+    output logic [7:0]  m_req_len_o,
+    output logic [63:0] m_req_wdata_o,
+    output logic [7:0]  m_req_be_o,
+    output logic        m_req_last_o,
+    output logic        m_req_inst_o,
+    input  wire         m_rsp_valid_i,
+    input  wire [63:0]  m_rsp_rdata_i,
+    input  wire         m_rsp_last_i
+);
+  localparam int unsigned OFF_W = 6;    // 64-byte lines, 8 beats
+  localparam int unsigned SETS = SIZE_KIB * 1024 / 64 / WAYS;
+  localparam int unsigned IDX_W = $clog2(SETS);
+  localparam int unsigned WAY_W = $clog2(WAYS);
+  // Address bits the window needs; the tag stores no more.
+  function automatic int unsigned f_bits(input logic [63:0] v);
+    f_bits = 0;
+    for (int i = 0; i < 64; i++) if (v[i]) f_bits = i + 1;
+  endfunction
+  localparam int unsigned PA_W = f_bits(MEM_BASE + MEM_SIZE - 64'd1);
+  localparam int unsigned TAG_W = PA_W - IDX_W - OFF_W;
+  localparam int unsigned TAG_LAT = 2;
+
+  if (WAYS < 2 || (1 << WAY_W) != WAYS) begin : g_bad_ways
+    $error("l2cache: WAYS must be a power of two >= 2");
+  end
+  if (SETS < 2 || (1 << IDX_W) != SETS) begin : g_bad_size
+    $error("l2cache: SIZE_KIB must be a power of two with at least two sets");
+  end
+  if (DATA_LAT < 2 || DATA_LAT > 4) begin : g_bad_lat
+    $error("l2cache: DATA_LAT must be in [2, 4]");
+  end
+
+  typedef struct packed {
+    logic             valid;
+    logic             dirty;
+    logic [TAG_W-1:0] tag;
+  } tag_t;
+
+  typedef enum logic [3:0] {
+    S_CLEAR,     // after reset: clear the tags of one set per cycle
+    S_CLOSED,    // nothing cached, no request taken
+    S_OFF,       // switched off: s_* and m_* joined
+    S_IDLE,
+    S_TAG,       // tags on their way
+    S_CMP,       // compare them
+    S_ACT,       // hit or miss known: start the data read
+    S_RD,        // line on its way from the data array
+    S_RSP,       // answer from the line buffer
+    S_REQ,       // read request to memory
+    S_FILL,      // its beats
+    S_WR,        // line buffer into the data array
+    S_WB,        // line buffer (or one word) to memory
+    S_WBACK,     // wait until it is there
+    S_FL_TAG,    // flush: tags of the next set on their way
+    S_FL_WAY     // flush: next dirty way, or empty the set
+  } state_e;
+  state_e state_q;
+
+  // The request. r_addr_q also holds the set being cleared or flushed,
+  // and the victim's address while that is written back.
+  logic [63:0]      r_addr_q;
+  logic [7:0]       r_be_q;
+  logic             r_write_q, r_line_q, r_inst_q, r_in_q;
+  logic [2:0]       wleft_q;     // write beats still to come from the SoC
+  logic [511:0]     lbuf_q;      // line buffer, lowest beat first
+  logic [2:0]       cnt_q;       // beats done, or cycles waited
+  logic             hit_q, vdirty_q;
+  logic [WAY_W-1:0] way_q;       // the way that hit, else the victim
+  logic [TAG_W-1:0] vtag_q;
+  logic             wb_q;        // the line in lbuf_q goes to memory
+  logic             flush_q;     // ... for a flush
+  logic [WAYS-1:0]  fl_done_q;   // ways of this set already written back
+  logic             empty_q;     // no line is cached
+  logic             off_busy_q, off_hold_q;
+
+  logic [IDX_W-1:0] r_idx;
+  logic [TAG_W-1:0] r_tag;
+  logic             last_set, last_beat, alloc, closing;
+  assign r_idx = r_addr_q[OFF_W +: IDX_W];
+  assign r_tag = r_addr_q[OFF_W + IDX_W +: TAG_W];
+  assign last_set = (r_idx == IDX_W'(SETS - 1));
+  assign last_beat = !r_line_q || (cnt_q == 3'd7);
+  assign alloc = r_in_q && r_line_q && !hit_q;
+  assign closing = flush_i || !en_i;
+
+  // ---- Arrays ----
+  logic              tag_en, plru_en, data_en, plru_we;
+  logic [WAYS-1:0]   tag_we;
+  tag_t              tag_wdata;
+  tag_t [WAYS-1:0]   tag_rdata;
+  logic [WAYS-1:1]   plru_wdata, plru_rdata;   // node n's children: 2n, 2n+1
+  logic [63:0]       data_we;
+  logic [511:0]      data_rdata;
+  slop_l2_ram #(.WIDTH(WAYS * $bits(tag_t)), .DEPTH(SETS), .LANES(WAYS),
+                .LAT(TAG_LAT), .STYLE("block")) u_tag (
+      .clk_i, .en_i(tag_en), .we_i(tag_we), .addr_i(r_idx),
+      .wdata_i({WAYS{tag_wdata}}), .rdata_o(tag_rdata));
+  slop_l2_ram #(.WIDTH(WAYS - 1), .DEPTH(SETS), .LANES(1),
+                .LAT(TAG_LAT), .STYLE("block")) u_plru (
+      .clk_i, .en_i(plru_en), .we_i(plru_we), .addr_i(r_idx),
+      .wdata_i(plru_wdata), .rdata_o(plru_rdata));
+  slop_l2_ram #(.WIDTH(512), .DEPTH(SETS * WAYS), .LANES(64),
+                .LAT(DATA_LAT), .STYLE("ultra")) u_data (
+      .clk_i, .en_i(data_en), .we_i(data_we), .addr_i({way_q, r_idx}),
+      .wdata_i(lbuf_q), .rdata_o(data_rdata));
+
+  // ---- Tag compare, victim, next dirty way ----
+  logic [WAYS-1:0]  hit_vec, valid_vec, dirty_vec;
+  logic [WAY_W-1:0] cmp_way, plru_way, fl_way;
+  always_comb begin
+    for (int w = 0; w < int'(WAYS); w++) begin
+      valid_vec[w] = tag_rdata[w].valid;
+      dirty_vec[w] = tag_rdata[w].valid && tag_rdata[w].dirty && !fl_done_q[w];
+      hit_vec[w] = r_in_q && tag_rdata[w].valid && (tag_rdata[w].tag == r_tag);
+    end
+    // Walk down the tree: 0 = the left half was used longer ago.
+    plru_way = '0;
+    for (int l = int'(WAY_W) - 1; l >= 0; l--) begin
+      plru_way[l] = plru_rdata[WAY_W'((1 << (int'(WAY_W) - 1 - l)) |
+                                      (int'(plru_way) >> (l + 1)))];
+    end
+    cmp_way = plru_way;
+    fl_way = '0;
+    for (int w = int'(WAYS) - 1; w >= 0; w--) begin
+      if (!valid_vec[w]) cmp_way = WAY_W'(w);
+      if (dirty_vec[w]) fl_way = WAY_W'(w);
+    end
+    if (|hit_vec) begin
+      cmp_way = '0;
+      for (int w = 0; w < int'(WAYS); w++) if (hit_vec[w]) cmp_way |= WAY_W'(w);
+    end
+  end
+  // After an access to way_q: its nodes point to the other half. The tree
+  // needs no clear: it is only asked once every way is valid, and each
+  // fill since the clear has written the nodes above its way.
+  for (genvar n = 1; n < int'(WAYS); n++) begin : g_plru
+    localparam int unsigned LVL = $clog2(n + 1) - 1;
+    assign plru_wdata[n] =
+        ((int'(way_q) >> (WAY_W - LVL)) == (n - (1 << LVL)))
+        ? !way_q[WAY_W - 1 - LVL] : plru_rdata[n];
+  end
+
+  // ---- Buses ----
+  logic off_go;
+  // Switched off, a new request only starts if nothing wants to change
+  // that; one already offered to memory stays offered.
+  assign off_go = (state_q == S_OFF) && (off_busy_q || off_hold_q || !(en_i || flush_i));
+  always_comb begin
+    if (state_q == S_OFF) begin
+      s_req_ready_o = off_go && m_req_ready_i;
+      s_rsp_valid_o = m_rsp_valid_i;
+      s_rsp_rdata_o = m_rsp_rdata_i;
+      s_rsp_last_o = m_rsp_last_i;
+      m_req_valid_o = off_go && s_req_valid_i;
+      m_req_addr_o = s_req_addr_i;
+      m_req_write_o = s_req_write_i;
+      m_req_len_o = s_req_len_i;
+      m_req_wdata_o = s_req_wdata_i;
+      m_req_be_o = s_req_be_i;
+      m_req_last_o = s_req_last_i;
+      m_req_inst_o = s_req_inst_i;
+    end else begin
+      s_req_ready_o = ((state_q == S_IDLE) && !closing) || (wleft_q != 3'd0);
+      // From the cache, from memory, or a write's answer: at once if the
+      // cache has it, else when memory has it.
+      s_rsp_valid_o = (state_q == S_RSP) || ((state_q == S_FILL) && m_rsp_valid_i) ||
+                      ((state_q == S_WR) && r_write_q && (wleft_q == 3'd0)) ||
+                      ((state_q == S_WBACK) && !wb_q && m_rsp_valid_i);
+      s_rsp_rdata_o = (state_q == S_FILL) ? m_rsp_rdata_i : lbuf_q[63:0];
+      s_rsp_last_o = (state_q == S_RSP) ? last_beat :
+                     (state_q == S_FILL) ? m_rsp_last_i : 1'b1;
+      m_req_valid_o = (state_q == S_REQ) || ((state_q == S_WB) && (wleft_q == 3'd0));
+      m_req_addr_o = r_addr_q;
+      if (r_line_q) m_req_addr_o[5:0] = {(state_q == S_WB) ? cnt_q : 3'd0, 3'd0};
+      m_req_write_o = (state_q == S_WB);
+      m_req_len_o = r_line_q ? 8'd7 : 8'd0;
+      m_req_wdata_o = lbuf_q[63:0];
+      m_req_be_o = r_line_q ? 8'hFF : r_be_q;
+      m_req_last_o = (state_q != S_WB) || last_beat;
+      m_req_inst_o = r_inst_q && (state_q == S_REQ);
+    end
+  end
+  assign flushed_o = (state_q == S_CLOSED);
+
+  // ---- Array control ----
+  always_comb begin
+    tag_en = 1'b0;
+    tag_we = '0;
+    tag_wdata = '{valid: 1'b1, dirty: r_write_q, tag: r_tag};
+    plru_en = 1'b0;
+    plru_we = 1'b0;
+    data_en = 1'b0;
+    data_we = '0;
+    unique case (state_q)
+      S_CLEAR: begin
+        tag_en = 1'b1;
+        tag_we = '1;
+        tag_wdata.valid = 1'b0;
+      end
+      S_TAG, S_FL_TAG: begin
+        tag_en = (cnt_q == 3'd0);
+        plru_en = (cnt_q == 3'd0);
+      end
+      S_ACT: begin
+        // The line to answer with, or the victim to write back. Its data
+        // waits in the array's output register.
+        data_en = flush_q || (hit_q ? !r_write_q : (alloc && vdirty_q));
+        if (!flush_q && (hit_q || alloc)) begin
+          plru_en = 1'b1;
+          plru_we = 1'b1;
+        end
+        if (!flush_q && hit_q && r_write_q) begin
+          tag_en = 1'b1;
+          tag_we[way_q] = 1'b1;
+        end
+      end
+      S_WR: if (wleft_q == 3'd0) begin
+        data_en = 1'b1;
+        data_we = r_line_q ? '1 : 64'(r_be_q) << {r_addr_q[5:3], 3'd0};
+        if (alloc) begin
+          tag_en = 1'b1;
+          tag_we[way_q] = 1'b1;
+        end
+      end
+      S_FL_WAY: if (dirty_vec == '0) begin
+        tag_en = 1'b1;
+        tag_we = '1;
+        tag_wdata.valid = 1'b0;
+      end
+      default: ;
+    endcase
+  end
+
+  // ---- Line buffer (no reset) ----
+  // A single write's word is in every beat; the beats of a line are
+  // shifted in from the top. A single read's word goes to the bottom.
+  logic [2:0] lane;
+  assign lane = r_line_q ? 3'd0 : r_addr_q[5:3];
+  always_ff @(posedge clk_i) begin
+    if (wleft_q != 3'd0) begin
+      if (s_req_valid_i) lbuf_q <= {s_req_wdata_i, lbuf_q[511:64]};
+    end else begin
+      unique case (state_q)
+        S_IDLE: lbuf_q <= {8{s_req_wdata_i}};
+        S_FILL: if (m_rsp_valid_i) lbuf_q <= {m_rsp_rdata_i, lbuf_q[511:64]};
+        S_RD: lbuf_q <= {data_rdata[511:64], data_rdata[{lane, 6'd0} +: 64]};
+        S_RSP: lbuf_q <= lbuf_q >> 64;
+        S_WB: if (m_req_ready_i) lbuf_q <= lbuf_q >> 64;
+        default: ;
+      endcase
+    end
+  end
+
+  // ---- Control ----
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      state_q <= S_CLEAR;
+      r_addr_q <= 64'd0;
+      r_be_q <= 8'd0;
+      r_write_q <= 1'b0;
+      r_line_q <= 1'b0;
+      r_inst_q <= 1'b0;
+      r_in_q <= 1'b0;
+      wleft_q <= 3'd0;
+      cnt_q <= 3'd0;
+      hit_q <= 1'b0;
+      vdirty_q <= 1'b0;
+      way_q <= '0;
+      vtag_q <= '0;
+      wb_q <= 1'b0;
+      flush_q <= 1'b0;
+      fl_done_q <= '0;
+      empty_q <= 1'b1;
+      off_busy_q <= 1'b0;
+      off_hold_q <= 1'b0;
+      hits_o <= 64'd0;
+      misses_o <= 64'd0;
+      wbacks_o <= 64'd0;
+    end else begin
+      if ((wleft_q != 3'd0) && s_req_valid_i) wleft_q <= wleft_q - 3'd1;
+      cnt_q <= cnt_q + 3'd1;   // states that wait or hold override it
+      unique case (state_q)
+        S_CLEAR: begin
+          r_addr_q[OFF_W +: IDX_W] <= r_idx + 1'b1;
+          if (last_set) state_q <= S_CLOSED;
+        end
+        S_CLOSED: begin
+          flush_q <= 1'b0;
+          wb_q <= 1'b0;
+          empty_q <= 1'b1;
+          if (!flush_i) state_q <= en_i ? S_IDLE : S_OFF;
+        end
+        S_OFF: begin
+          off_hold_q <= m_req_valid_o && !m_req_ready_i;
+          if (m_req_valid_o && m_req_ready_i) off_busy_q <= 1'b1;
+          else if (m_rsp_valid_i && m_rsp_last_i) off_busy_q <= 1'b0;
+          if (!off_go) state_q <= S_CLOSED;
+        end
+        S_IDLE: begin
+          cnt_q <= 3'd0;
+          wb_q <= 1'b0;
+          if (closing) begin
+            r_addr_q[OFF_W +: IDX_W] <= '0;
+            r_line_q <= 1'b1;
+            r_in_q <= 1'b0;
+            flush_q <= 1'b1;
+            fl_done_q <= '0;
+            state_q <= empty_q ? S_CLOSED : S_FL_TAG;
+          end else begin
+            r_addr_q <= s_req_addr_i;
+            r_be_q <= s_req_be_i;
+            r_write_q <= s_req_write_i;
+            r_line_q <= (s_req_len_i != 8'd0);
+            r_inst_q <= s_req_inst_i;
+            if (s_req_valid_i) begin
+              if (s_req_write_i) wleft_q <= s_req_len_i[2:0];
+              state_q <= S_TAG;
+            end
+          end
+        end
+        S_TAG: begin
+          r_in_q <= (r_addr_q >= MEM_BASE) && ((r_addr_q - MEM_BASE) < MEM_SIZE);
+          if (cnt_q == 3'(TAG_LAT - 1)) state_q <= S_CMP;
+        end
+        S_CMP: begin
+          hit_q <= |hit_vec;
+          way_q <= cmp_way;
+          vtag_q <= tag_rdata[cmp_way].tag;
+          vdirty_q <= tag_rdata[cmp_way].valid && tag_rdata[cmp_way].dirty;
+          state_q <= S_ACT;
+        end
+        S_ACT: begin
+          cnt_q <= 3'd0;
+          if (flush_q) begin
+            state_q <= S_RD;
+          end else begin
+            if (r_in_q && hit_q) hits_o <= hits_o + 64'd1;
+            if (r_in_q && !hit_q) misses_o <= misses_o + 64'd1;
+            if (r_write_q) state_q <= (hit_q || alloc) ? S_WR : S_WB;
+            else state_q <= hit_q ? S_RD : S_REQ;
+          end
+        end
+        S_RD: if (cnt_q == 3'(DATA_LAT - 1)) begin
+          cnt_q <= 3'd0;
+          if (wb_q) begin
+            r_addr_q <= 64'({vtag_q, r_idx, 6'd0});
+            wbacks_o <= wbacks_o + 64'd1;
+          end
+          state_q <= wb_q ? S_WB : S_RSP;
+        end
+        S_RSP: if (last_beat) state_q <= S_IDLE;
+        S_REQ: begin
+          cnt_q <= 3'd0;
+          if (m_req_ready_i) state_q <= S_FILL;
+        end
+        S_FILL: if (m_rsp_valid_i && m_rsp_last_i) state_q <= alloc ? S_WR : S_IDLE;
+        S_WR: if (wleft_q == 3'd0) begin
+          if (alloc) empty_q <= 1'b0;
+          wb_q <= 1'b1;
+          cnt_q <= 3'(DATA_LAT - 1);   // the victim's data is there already
+          state_q <= (alloc && vdirty_q) ? S_RD : S_IDLE;
+        end
+        S_WB: begin
+          if (!(m_req_valid_o && m_req_ready_i)) cnt_q <= cnt_q;
+          else if (last_beat) state_q <= S_WBACK;
+        end
+        S_WBACK: begin
+          if (m_rsp_valid_i) state_q <= flush_q ? S_FL_WAY : S_IDLE;
+        end
+        S_FL_TAG: if (cnt_q == 3'(TAG_LAT - 1)) state_q <= S_FL_WAY;
+        S_FL_WAY: begin
+          cnt_q <= 3'd0;
+          wb_q <= 1'b1;
+          way_q <= fl_way;
+          vtag_q <= tag_rdata[fl_way].tag;
+          if (dirty_vec != '0) begin
+            fl_done_q[fl_way] <= 1'b1;
+            state_q <= S_ACT;
+          end else begin
+            fl_done_q <= '0;
+            r_addr_q[OFF_W +: IDX_W] <= r_idx + 1'b1;
+            state_q <= last_set ? S_CLOSED : S_FL_TAG;
+          end
+        end
+        default: state_q <= S_CLEAR;
+      endcase
+    end
+  end
+
+`ifndef SYNTHESIS
+  // Low until reset, see slop_dcache.
+  logic chk_live_q;
+  initial chk_live_q = 1'b0;
+  always @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) chk_live_q <= 1'b0;
+    else chk_live_q <= 1'b1;
+  end
+  a_req_shape: assert property (@(posedge clk_i) disable iff (!chk_live_q)
+      (s_req_valid_i && (state_q == S_IDLE)) |->
+      ((s_req_len_i == 8'd0) || ((s_req_len_i == 8'd7) && (s_req_addr_i[5:0] == 6'd0))))
+    else $error("l2cache: neither a single beat nor a 64-byte line");
+  a_line_be: assert property (@(posedge clk_i) disable iff (!chk_live_q)
+      (s_req_valid_i && s_req_write_i && (state_q != S_OFF) && (s_req_len_i != 8'd0)) |->
+      (s_req_be_i == 8'hFF))
+    else $error("l2cache: partial line write");
+  a_wlast: assert property (@(posedge clk_i) disable iff (!chk_live_q)
+      (s_req_valid_i && (wleft_q != 3'd0)) |-> (s_req_last_i == (wleft_q == 3'd1)))
+    else $error("l2cache: req_last on the wrong write beat");
+  a_one_way: assert property (@(posedge clk_i) disable iff (!chk_live_q)
+      (state_q == S_CMP) |-> $onehot0(hit_vec))
+    else $error("l2cache: a line in two ways");
+  a_m_rsp: assert property (@(posedge clk_i) disable iff (!chk_live_q)
+      m_rsp_valid_i |-> ((state_q == S_FILL) || (state_q == S_WBACK) || off_busy_q))
+    else $error("l2cache: unexpected response from memory");
+`endif
+endmodule
+`default_nettype wire
