@@ -1616,7 +1616,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
   );
 
   // Crypto, byte lookup and bit counting, at the same two points.
-  slop_crypto_pipe u_crypto (
+  slop_crypto_pipe #(.FPGA_TIMING(FPGA_TIMING)) u_crypto (
       .clk_i     (clk_i),
       .en_i      (!freeze && !mem_stall),
       .req_i     (idex_cry),
