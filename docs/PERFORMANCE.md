@@ -155,10 +155,12 @@ memory, same binary throughout. Release notes quote this table.
 | 8 bytes of code every cycle (#58) | 6,284,041 | 3.18 | 1.02x | 2.28x |
 | Two instructions per cycle (#58) | 5,200,507 | 3.85 | 1.21x | 2.76x |
 | Pipelined crypto unit (#207) | 5,219,307 | 3.83 | 0.996x | 2.75x |
+| Smaller carry-less multiply (#209) | 5,312,743 | 3.76 | 0.982x | 2.70x |
 
-The last row is a small loss. GCC 16 computes CoreMark's checksum with
-`clmul`, and the next instruction needs the result, which now takes one
-cycle more. All 18,800 cycles are that wait (`stk_crypto`).
+The last two rows are losses, accepted for a smaller core. GCC 16 computes
+CoreMark's checksum with `clmul`. Since #207 the next instruction waits one
+cycle for the result (all 18,800 cycles of that row), and since #209 every
+`clmul` holds the pipeline for four cycles.
 
 ## Contents
 

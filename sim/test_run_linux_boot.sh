@@ -14,7 +14,7 @@ exit "$TB_EXIT"
 TB
 chmod +x "$D/tb"
 
-GOOD='[1.6] initcall dmi_id_init+0x0/0x364 returned -19 after 0 usecs\n[5.2] probe of 10000000.serial returned 0 after 9 usecs\n'
+GOOD='[1.6] initcall dmi_id_init+0x0/0x364 returned -19 after 0 usecs\n[3.1] initcall riscv_kvm_init+0x0/0x17c returned -19 after 2179 usecs\n[5.2] probe of 10000000.serial returned 0 after 9 usecs\n'
 END='SLOP_LINUX_BOOT_OK'
 bad=0
 check() {  # check PASS|FAIL <what> <console> [testbench exit status]
