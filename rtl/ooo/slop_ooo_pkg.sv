@@ -342,6 +342,7 @@ package slop_ooo_pkg;
   typedef struct packed {
     logic        valid;           // until page_t answers
     logic        is_store;        // the walker sets D too
+    store_t      store;           // and its place: the walk starts when all older stores are in the cache
     logic [51:0] vpage;           // address bits 63 to 12 of the program
   } page_ask_t;
 

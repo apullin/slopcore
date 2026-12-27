@@ -75,7 +75,7 @@ namespace leave { enum { valid, at, answer, known, page }; using T = Packed<1, 3
 namespace wake { enum { bet, bet_fp, bet_tag, sure, sure_fp, sure_tag }; using T = Packed<1, 1, 6, 1, 1, 6>; }
 namespace writes_ { enum { valid, fp, tag, data }; using T = Packed<1, 1, 6, 64>; }
 namespace report { enum { valid, at, done, shut, fail }; using T = Packed<1, 5, 1, 1, 1>; }
-namespace page_ask { enum { valid, is_store, vpage }; using T = Packed<1, 1, 52>; }
+namespace page_ask { enum { valid, is_store, store, vpage }; using T = Packed<1, 1, 4, 52>; }
 namespace page { enum { valid, vpage, page, load_ok, store_ok, store_no }; using T = Packed<1, 52, 44, 1, 1, 1>; }
 namespace commit { enum { valid, writes, fpd, rd, is_store, is_branch, is_load }; using T = Packed<1, 1, 1, 5, 1, 1, 1>; }
 namespace put { enum { valid, addr, bytes, data }; using T = Packed<1, 53, 8, 64>; }
@@ -882,6 +882,7 @@ struct World {
     ask_store = Read<T>(dut->page_ask_o, page_ask::is_store);
     Check("question: page", 0, ask_vpage, who->address >> 12);
     Check("question: is_store", 0, ask_store, who->unit == kStore);
+    Check("question: store", 0, Read<T>(dut->page_ask_o, page_ask::store), who->store % (2 * kStores));
     Check("question: once", 0, who->asked, 0);
     who->asked = true;
     asking = true;
