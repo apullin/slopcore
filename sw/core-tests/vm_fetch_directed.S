@@ -19,6 +19,15 @@
 //  9:  one VA mapped to different code in ASID 1 and 2: csrw satp
 //      (no SFENCE) then a call runs the new space's code.
 //  10: fetch from an A=0 page sets A.
+//  11-13: the last word of a page changes the translation context, so
+//      the next instruction is at the very address IF has already
+//      fetched ahead (#231). A divide of every length before it moves
+//      that fetch: its walk is running, has faulted, or its result
+//      waits in ID. What it found must not count any more.
+//  11: sret to the U page right behind the S page.
+//  12: csrw satp; the next page is mapped only in the new space:
+//      another ASID, the same ASID with another root, Bare.
+//  13: csrw satp; the next page holds other code in the new space.
 // t0 = test number; exit store 0 = pass.
     .option norvc
     .text
@@ -31,6 +40,9 @@
 .equ ROOT_B,   0x103000
 .equ L1_B,     0x104000
 .equ L0_B,     0x105000
+.equ ROOT_C,   0x106000
+.equ L1_C,     0x107000
+.equ L0_C,     0x108000
 .equ FP_S,     0x200000         // pg_s       S, R X
 .equ FP_U,     0x201000         // pg_u       U, R X
 .equ FP_STR,   0x202000         // pg_str     next page unmapped
@@ -42,6 +54,8 @@
 .equ FP_RUN,   0x20C000         // pg_run     next page unmapped
 .equ VA_CODE,  0x20E000         // A: code_v1, B: code_v2
 .equ FP_A0,    0x20F000         // pg_a0      A=0
+.equ FP_SRET,  0x210000         // pg_sret    next page pg_u
+.equ FP_SW,    0x212000         // pg_sw      next page A: code_v1, B: code_v2
 .equ SUM,      (1 << 18)
 
 // PTE for the page at a label.
@@ -96,7 +110,7 @@ _start:
     slli t1, t1, 56
     csrw pmpcfg2, t1
     li t1, ROOT_A
-    li t2, ROOT_A + 0x6000
+    li t2, ROOT_A + 0x9000
 1:  sd x0, 0(t1)
     addi t1, t1, 8
     blt t1, t2, 1b
@@ -120,6 +134,27 @@ _start:
     PTEL L0_A, 14, code_v1, 0x4B
     PTEL L0_A, 15, pg_a0, 0x0B
     PTEL L0_B, 14, code_v2, 0x4B
+    PTEL L0_A, 16, pg_sret, 0x4B
+    PTEL L0_A, 17, pg_u, 0x5B
+    PTEL L0_A, 18, pg_sw, 0x4B
+    PTEL L0_A, 19, code_v1, 0x4B
+    PTEL L0_B, 18, pg_sw, 0x4B
+    PTEL L0_B, 19, code_v2, 0x4B
+    // Space C: VA = PA below 2 MB, but the page behind pg_sw is missing.
+    PTEW ROOT_C, 0, L1_C, 0x01
+    PTEW L1_C, 0, L0_C, 0x01
+    li t1, 0xCF
+    li t2, L0_C
+    li t3, L0_C + 0x1000
+1:  sd t1, 0(t2)
+    addi t1, t1, 0x400
+    addi t2, t2, 8
+    bne t2, t3, 1b
+    la t1, pg_sw_next
+    srli t1, t1, 9
+    li t2, L0_C
+    add t2, t2, t1
+    sd x0, 0(t2)
     la t1, s_log
     la t2, s_log_ptr
     sd t1, 0(t2)
@@ -141,6 +176,11 @@ _start:
     ori t1, t1, ROOT_B >> 12
     la t2, satp_b
     sd t1, 0(t2)
+    li t1, (8 << 60) | (3 << 44) | (ROOT_C >> 12)
+    la t2, satp_c
+    sd t1, 0(t2)
+    li t1, (8 << 60) | (3 << 44) | (ROOT_A >> 12)
+    sd t1, 8(t2)
     la t2, satp_a
     ld t1, 0(t2)
     csrw satp, t1
@@ -330,6 +370,85 @@ after8:
     andi a2, a2, 0x40
     beqz a2, fail_s
 
+    // 11: sret at the end of an S page to the U page behind it.
+    li t0, 11
+    li a7, 1
+    li a6, 0                    // dividend 0, 1, 4, 16, ...: 1 to 34 cycles
+1:  li s3, 0
+    RESUME after11
+    li a1, FP_SRET + 0x1000
+    csrw sepc, a1
+    li a1, (1 << 8)
+    csrc sstatus, a1            // SPP = U
+    sfence.vma
+    li a1, FP_SRET + 0xFF8
+    jalr x0, a1, 0
+after11:
+    CHK_S 8, 0, FP_SRET + 0x1004
+    li a1, 1
+    bne s3, a1, fail_s
+    slli a1, a6, 2
+    seqz a2, a6
+    or a2, a1, a2
+    sltu a1, a6, a2             // until the 1 is shifted out
+    mv a6, a2
+    bnez a1, 1b
+
+    // 12: csrw satp at the end of a page; the next page is missing in
+    // the old space (C). New: B, C's ASID with A's root, Bare.
+    li t0, 12
+    la t1, s_count
+    ld s9, 0(t1)
+    la t1, satp_a
+    ld s4, 0(t1)
+    ld s6, satp_c
+    ld s5, satp_b
+    li s7, 0
+1:  li a6, 0
+2:  li s3, 0
+    csrw satp, s6
+    sfence.vma
+    la a1, pg_sw + 0xFF8
+    jalr ra, a1, 0
+    li a1, 1
+    bne s3, a1, fail_s
+    slli a1, a6, 2
+    seqz a2, a6
+    or a2, a1, a2
+    sltu a1, a6, a2
+    mv a6, a2
+    bnez a1, 2b
+    ld s5, satp_c + 8
+    addi s7, s7, 1
+    li a1, 1
+    beq s7, a1, 1b
+    li s5, 0
+    li a1, 2
+    beq s7, a1, 1b
+    la t1, s_count              // and no trap was taken
+    ld t2, 0(t1)
+    bne t2, s9, fail_s
+
+    // 13: the next page is mapped in both spaces, to different code.
+    li t0, 13
+    ld s5, satp_b
+    li a6, 0
+1:  li a0, 0
+    li a1, FP_SW + 0xFF8
+    jalr ra, a1, 0
+    csrw satp, s4
+    li a1, 2
+    bne a0, a1, fail_s
+    slli a1, a6, 2
+    seqz a2, a6
+    or a2, a1, a2
+    sltu a1, a6, a2
+    mv a6, a2
+    bnez a1, 1b
+    la t1, s_count
+    ld t2, 0(t1)
+    bne t2, s9, fail_s
+
     la a1, pass
     la a2, resume_addr
     sd a1, 0(a2)
@@ -507,11 +626,26 @@ pg_a0:
     addi s3, s3, 1
     ret
     .balign 4096
+pg_sret:
+    .skip 0xFF8, 0
+    divu a5, a6, a7             // +0xFF8
+    sret                        // +0xFFC, then +0x1000 = pg_u
+pg_sw:
+    .skip 0xFF8, 0
+    divu a5, a6, a7             // +0xFF8
+    csrw satp, s5               // +0xFFC
+pg_sw_next:
+    sfence.vma
+    addi s3, s3, 1
+    csrw satp, s4
+    ret
+    .balign 4096
 
     .data
     .align 3
 satp_a:      .quad 0
 satp_b:      .quad 0
+satp_c:      .quad 0, 0          // root C, root A
 s_cause:     .quad 0, 0, 0
 resume_addr: .quad 0
 m_info:      .quad 0, 0, 0, 0

@@ -13,8 +13,8 @@
 // - IF predicts branches, direct jumps and returns (64 two-bit
 //   counters, targets from the instruction, a 4-entry return
 //   stack). All control transfers resolve in EX: a wrong or
-//   missing prediction, xRET, SFENCE and FENCE.I flush IF/ID +
-//   ID/EX.
+//   missing prediction, xRET, SFENCE, FENCE.I and a write to satp
+//   or the PMP flush IF/ID + ID/EX.
 // - CSR writes commit on the EX->MEM edge; CSR reads in EX see
 //   all older writes. Privilege changes only via trap entry
 //   (WB) and xRET (EX), both of which flush, so priv_o always
@@ -148,7 +148,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
   logic        mmu_if_xl, mmu_d_xl;   // translated
   logic        mmu_if_ok, mmu_if_fault, mmu_if_fault_page;
   logic        mmu_d_ok, mmu_d_fault, mmu_d_fault_page;
-  logic        walk_req, walk_we, walk_grant, walk_abandon, walk_lock;
+  logic        walk_req, walk_we, walk_grant, walk_abandon, walk_lock, mmu_abort;
   logic [63:0] walk_addr, walk_wdata;
   logic [1:0]  walk_acc;
   // MMU data lookup port (FPGA_TIMING, #53; see g_dl)
@@ -1661,8 +1661,14 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
   assign ex_fencei = idex_valid_q && !idex_exc_q && !idex_rvc_q &&
                      (idex_instr_q[6:0] == 7'b0001111) &&
                      (idex_instr_q[14:12] == 3'b001);
-  // SFENCE, FENCE.I and xRET serialize: redirect and flush.
-  assign ex_serialize = ex_ret || ex_fencei ||
+  // A write to satp or the PMP: IF and ID hold instructions, or fetch
+  // faults, found under the old state (#231).
+  logic ex_ctx_write;
+  assign ex_ctx_write = ex_csr_write &&
+                        ((idex_imm_q[11:0] == 12'h180) ||  // satp
+                         (idex_imm_q[11:7] == 5'b00111));  // 380-3FF: PMP
+  // These, SFENCE, FENCE.I and xRET serialize: redirect and flush.
+  assign ex_serialize = ex_ret || ex_fencei || ex_ctx_write ||
                         (idex_valid_q && idex_ctrl_q.sfence &&
                          !idex_exc_q && !sys_illegal);
   assign ex_illegal = (idex_ctrl_q.csr ? csr_illegal :
@@ -1715,7 +1721,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
                  !jump_misalign && (ex_mispredict || ex_serialize);
   always_comb begin
     if (ex_ret)                  redirect_pc = xret_pc;
-    else if (idex_ctrl_q.sfence || ex_fencei)
+    else if (idex_ctrl_q.sfence || ex_fencei || ex_ctx_write)
                                  redirect_pc = idex_pc_q + (idex_rvc_q ? 64'd2 : 64'd4);
     else if (idex_ctrl_q.jalr)   redirect_pc = jalr_target;
     else if (idex_ctrl_q.branch && !branch_taken)   // predicted taken
@@ -2248,7 +2254,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
       // preempts), then belongs to no walk: dropping it keeps the
       // next walk (the preempting data walk) from taking it as its
       // own PTE.
-      if ((sfence_fire || trap_take || walk_abandon) &&
+      if ((sfence_fire || mmu_abort || walk_abandon) &&
           ((dq_pend_q && dq_walk_q && !drsp_valid_i) ||
            (walk_issue && dreq_ready_i))) begin
         dq_drop_q <= 1'b1;
@@ -2806,6 +2812,11 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
     assign dl_vld = 1'b0;
   end
 
+  // A satp write can keep the ASID and change the root, which the MMU
+  // cannot tell from its tags: it stops a running walk like a trap. (No
+  // data walk is running then: it would stall MEM.)
+  assign mmu_abort = trap_take || (ex_ctx_write && !mem_stall);
+
   slop_mmu #(.FPGA_TIMING(FPGA_TIMING)) u_mmu (
       .clk_i            (clk_i),
       .rst_ni           (rst_ni),
@@ -2813,7 +2824,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
       .sum_i            (csr_sum),
       .mxr_i            (csr_mxr),
       .flush_i          (sfence_fire),
-      .abort_i          (trap_take),
+      .abort_i          (mmu_abort),
       .if_va_i          (fetch_va),
       .if_priv_i        (priv),
       .if_pa_o          (mmu_if_pa),
@@ -2915,10 +2926,8 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
   // consumes on the same condition that loads IF/ID (or enters a
   // straddle) below; when pc_q moves into the next doubleword, slot
   // 1 becomes slot 0 (if_shift). A flush or trap empties the
-  // buffer, and so does a CSR write that can change the translation
-  // or the PMP (no flush follows it): the buffer holds data fetched,
-  // and verdicts reached, under the old state.
-  logic if_redirect, if_consume, if_jump, ifq_issue, ifq_left, csr_fetch_ctx;
+  // buffer.
+  logic if_redirect, if_consume, if_jump, ifq_issue, ifq_left;
   assign if_redirect = trap_take || (flush && !freeze && !mem_stall);
   assign if_consume = !trap_take && !freeze && !mem_stall && !flush &&
                       !fetch_stall && if_room;
@@ -2932,14 +2941,12 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
   // for an instruction that will execute: it waits (slop_icache)
   // until no older instruction is left that could redirect or trap.
   assign ireq_spec_o = ifid_valid_q || idex_valid_q || exmem_valid_q || memwb_valid_q;
-  assign csr_fetch_ctx = (idex_imm_q[11:0] == 12'h180) ||       // satp
-                         (idex_imm_q[11:7] == 5'b00111);        // 380-3FF: PMP
-  assign fb_kill = if_redirect || if_jump || (csr_we && csr_fetch_ctx);
+  assign fb_kill = if_redirect || if_jump;
   assign ifq_issue = ireq_valid_o && ireq_ready_i;
   assign ifq_left = ifq_pend_q && !irsp_valid_i;  // stays outstanding
   // Target buffer upkeep. Slot 0 is stored while it still holds the
   // doubleword of the last jump's target (tb_tgt_q).
-  assign tb_kill = trap_take || icache_inval_o || (csr_we && csr_fetch_ctx) ||
+  assign tb_kill = trap_take || icache_inval_o ||
                    (if_redirect && !(idex_ctrl_q.branch || idex_ctrl_q.jal ||
                                      idex_ctrl_q.jalr));
   assign tb_alloc = tb_tgt_q && !tb_hit && mmu_if_ok && !fetch_fault &&

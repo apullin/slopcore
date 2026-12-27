@@ -10,8 +10,9 @@
 // Measured region. Software writes a marker to mhpmevent31 (CSR
 // 0x33F). On this core mhpmevent3..31 are legal WARL CSRs whose writes
 // are ignored, so the marker has no architectural effect and costs one
-// ordinary CSR instruction (CSR writes do not flush this pipeline);
-// on hardware it is simply a no-op. The marker value is
+// ordinary CSR instruction (of the CSR writes only those to satp and
+// the PMP flush this pipeline); on hardware it is simply a no-op. The
+// marker value is
 //   [63:16] = 0x5045 ("PE")  [15:8] = region id  [7:0] = 1 begin / 2 end
 // (sw/sdk/include/slop.h: slop_perf_begin() / slop_perf_end()).
 // The window is [cycle of the begin marker's CSR write, cycle of the
