@@ -542,9 +542,11 @@ $(BUILD)/core_tb: $(ROOT)/tb/cpp/core_tb.cpp $(ROOT)/tb/cpp/mbus_model.h $(CPU_R
 	  $(abspath $(ROOT)/tb/cpp/core_tb.cpp)
 
 ## ---- SoC platform harness (Linux/OpenSBI boot, issue #21) --------------
-# Default cacheability: DRAM 0x8000_0000.. only; ROM/CLINT/PLIC/UART are I/O.
+# The RAM of soc_tb and soc_rtl_tb (kRamSize there). Only that is cacheable
+# (#276); ROM/CLINT/PLIC/UART are I/O.
+SOC_RAM := 64'h8000000
 $(BUILD)/soc_tb: $(ROOT)/tb/cpp/soc_tb.cpp $(ROOT)/tb/cpp/mbus_model.h $(CPU_RTL) $(CPU_INC) | $(BUILD) $(OBJ)
-	$(VERILATOR) $(VFLAGS_FAST) $(OBJ)/soc --top-module slop_cpu \
+	$(VERILATOR) $(VFLAGS_FAST) $(OBJ)/soc --top-module slop_cpu "-GC0_SIZE=$(SOC_RAM)" \
 	  -CFLAGS -I$(abspath $(ROOT)/tb/cpp) \
 	  -o $(abspath $(BUILD)/soc_tb) $(CPU_RTL) \
 	  $(abspath $(ROOT)/tb/cpp/soc_tb.cpp)
@@ -577,7 +579,7 @@ SOCFW     := $(abspath $(ROOT)/build/soc-tests)
 # Long firmware runs: no coverage instrumentation (as soc_tb).
 $(BUILD)/soc_rtl_tb: $(ROOT)/tb/cpp/soc_rtl_tb.cpp $(ROOT)/tb/cpp/mbus_model.h $(SOC_RTL) $(CPU_INC) | $(BUILD) $(OBJ)
 	$(VERILATOR) $(VFLAGS_FAST) $(OBJ)/socrtl --top-module slop_soc_top +define+SLOP_COMMIT_TRACE \
-	  -CFLAGS -I$(abspath $(ROOT)/tb/cpp) \
+	  "-GRAM_CACHE_SIZE=$(SOC_RAM)" -CFLAGS -I$(abspath $(ROOT)/tb/cpp) \
 	  -o $(abspath $(BUILD)/soc_rtl_tb) $(SOC_RTL) \
 	  $(abspath $(ROOT)/tb/cpp/soc_rtl_tb.cpp)
 
@@ -585,7 +587,7 @@ $(BUILD)/soc_rtl_tb: $(ROOT)/tb/cpp/soc_rtl_tb.cpp $(ROOT)/tb/cpp/mbus_model.h $
 # model (tools/core-model, docs/CORE_MODEL.md).
 $(BUILD)/soc_trace_tb: $(ROOT)/tb/cpp/soc_rtl_tb.cpp $(ROOT)/tb/cpp/mbus_model.h $(SOC_RTL) $(CPU_INC) | $(BUILD) $(OBJ)
 	$(VERILATOR) $(VFLAGS_FAST) $(OBJ)/soctrace --top-module slop_soc_top +define+SLOP_COMMIT_TRACE \
-	  -CFLAGS -I$(abspath $(ROOT)/tb/cpp) \
+	  "-GRAM_CACHE_SIZE=$(SOC_RAM)" -CFLAGS -I$(abspath $(ROOT)/tb/cpp) \
 	  -o $(abspath $(BUILD)/soc_trace_tb) $(SOC_RTL) \
 	  $(abspath $(ROOT)/tb/cpp/soc_rtl_tb.cpp)
 
@@ -607,6 +609,15 @@ socrtl: $(BUILD)/soc_rtl_tb $(SOCFW)/cpu_soc_test.bin
 	cd $(BUILD) && ./soc_rtl_tb 50000000 $(CORE_RAND_ARGS) $(SOCRTL_ARGS) \
 	  --load 0x80000000=$(SOCFW)/cpu_soc_test.bin \
 	  --exit-string "SOC CPU PASS"
+
+# Both ends of the RAM (#276): the first and the last byte are cached, the
+# bytes next to them are not.
+.PHONY: socrtl-ram-range
+all: socrtl-ram-range
+RAM_RANGE = --load 0x80000000=$(SOCFW)/ram_range_test.bin \
+	  --exit-string "RAM RANGE PASS" --fail-string "RAM RANGE FAIL"
+socrtl-ram-range: $(BUILD)/soc_rtl_tb $(SOCFW)/ram_range_test.bin
+	cd $(BUILD) && ./soc_rtl_tb 1000000 $(CORE_RAND_ARGS) $(RAM_RANGE)
 
 ## ---- SDK example programs (sw/examples, sw/sdk) -----------------------
 # Each example is self-checking and ends with "SLOP TEST PASS <name>"
@@ -769,16 +780,16 @@ $(SOCFW)/fpga_smoke_test.bin: $(ROOT)/sw/fpga-tests/fpga_smoke_test.c \
 	$(RISCV_OBJCOPY) -O binary $(SOCFW)/fpga_smoke_test.elf $@
 
 # F2 platform test firmware (issues #62-#67): RTC, window edges of DDR4
-# and HBM, Linux-style 16-byte UART bursts, finisher; and the F2 memory
-# test (sparse DDR4 + HBM test and load latency).
-$(SOCFW)/f2_%.bin: $(ROOT)/sw/fpga-tests/f2_%.c \
+# and HBM, Linux-style 16-byte UART bursts, finisher; the F2 memory
+# test (sparse DDR4 + HBM test and load latency); ram_range_test.
+$(SOCFW)/%.bin: $(ROOT)/sw/fpga-tests/%.c \
 		$(ROOT)/sw/soc-tests/crt.S $(ROOT)/sw/fpga-tests/link.ld
 	mkdir -p $(SOCFW)
 	$(RISCV_GCC) -march=rv64imafdc_zicsr_zifencei -mabi=lp64 -mcmodel=medany \
 	  -nostdlib -ffreestanding -fno-builtin -O1 \
 	  -T $(ROOT)/sw/fpga-tests/link.ld \
-	  $(ROOT)/sw/soc-tests/crt.S $< -o $(SOCFW)/f2_$*.elf
-	$(RISCV_OBJCOPY) -O binary $(SOCFW)/f2_$*.elf $@
+	  $(ROOT)/sw/soc-tests/crt.S $< -o $(SOCFW)/$*.elf
+	$(RISCV_OBJCOPY) -O binary $(SOCFW)/$*.elf $@
 
 # DDR-like AXI timing for the FPGA-top runs (Shell DDR4 round trips
 # are tens of core cycles; seeded random backpressure on every
@@ -808,6 +819,16 @@ fpgatop-engine: $(BUILD)/fpga_top_tb$(L2X) $(FPGA_FW)
 	cd $(BUILD) && ./fpga_top_tb$(L2X) 50000000 $(FPGA_AXI_ARGS) --engine-test \
 	  --load 0x80000000=$(SOCFW)/cpu_soc_test.bin --exit-string "SOC CPU PASS"
 
+# Both ends of the RAM on both versions of the core: first only accesses
+# inside, with no error on the bus, then outside as well.
+.PHONY: fpgatop-ram-range
+all: fpgatop-ram-range
+fpgatop-ram-range: $(BUILD)/fpga_top_tb$(L2X) $(BUILD)/fpga_top_tb_fpga$(L2X) $(SOCFW)/ram_range_test.bin
+	cd $(BUILD) && for tb in fpga_top_tb$(L2X) fpga_top_tb_fpga$(L2X); do \
+	  ./$$tb 1000000 $(FPGA_AXI_ARGS) $(RAM_RANGE) --poke $(F2_MAILBOX)=0x88000001 && \
+	  ./$$tb 1000000 $(FPGA_AXI_ARGS) $(RAM_RANGE) --expect-err 0x88000000 || exit 1; \
+	done
+
 # Resets while the core runs AES (#233), on the FPGA version: 32 from the
 # host, 8 of them as short as possible, and 8 of the whole FPGA design.
 # After them the answers must still be right, and slop_fpga_top checks that
@@ -827,11 +848,11 @@ fpgatop-aes-reset: $(BUILD)/fpga_top_tb_fpga$(L2X) example-bin-aes
 # the finisher (the pmem-window image kept across it); a disk written, power
 # off, saved by the host, loaded for a second boot and compared there;
 # cpu_soc_test on the 80 GiB window; f2_memtest with a 16 MiB stride
-# (mailbox) over all of DDR4 and HBM.
+# (mailbox) over all of DDR4 and HBM; both ends of the RAM.
 F2_RTC_NS := 1761091200000000000
 F2_MAILBOX := 0x80080000
 fpgatop-f2-quick: $(BUILD)/fpga_top_tb_f2$(L2X) $(SOCFW)/f2_platform_test.bin $(SOCFW)/cpu_soc_test.bin \
-		$(SOCFW)/f2_memtest.bin
+		$(SOCFW)/f2_memtest.bin $(SOCFW)/ram_range_test.bin
 	cd $(BUILD) && ./fpga_top_tb_f2$(L2X) 20000000 $(FPGA_AXI_ARGS) --engine-test --rtc-ns $(F2_RTC_NS) \
 	  --uart-pop 3 --check-bursts 64 --finisher \
 	  --load 0x80000000=$(SOCFW)/f2_platform_test.bin --fail-string "F2 PLATFORM FAIL"
@@ -855,6 +876,10 @@ fpgatop-f2-quick: $(BUILD)/fpga_top_tb_f2$(L2X) $(SOCFW)/f2_platform_test.bin $(
 	  --load 0x80000000=$(SOCFW)/cpu_soc_test.bin --exit-string "SOC CPU PASS"
 	cd $(BUILD) && ./fpga_top_tb_f2$(L2X) 200000000 $(FPGA_AXI_ARGS) --finisher --poke $(F2_MAILBOX)=0x0618 \
 	  --load 0x80000000=$(SOCFW)/f2_memtest.bin --fail-string "F2 MEMTEST FAIL"
+	cd $(BUILD) && ./fpga_top_tb_f2$(L2X) 1000000 $(FPGA_AXI_ARGS) $(RAM_RANGE) \
+	  --poke $(F2_MAILBOX)=0x1480000001
+	cd $(BUILD) && ./fpga_top_tb_f2$(L2X) 1000000 $(FPGA_AXI_ARGS) $(RAM_RANGE) \
+	  --poke $(F2_MAILBOX)=0x1480000000 --expect-err 0x1480000000
 # SDK examples through the FPGA top (64-bit AXI, DDR-like latency):
 # the same binaries and pass/fail strings as `examples`.
 FPGATOP_EXAMPLES ?= $(EXAMPLES)
@@ -888,11 +913,11 @@ fpgatop-f2-examples: $(addprefix fpgatop-f2-example-,$(F2_EXAMPLES))
 # 16 KiB, no more than the L1 has, so that lines are evicted all the time;
 # 1 MiB on the F2 map. The last run has the cache but switched off.
 # The firmware is built here first: the makes below may run side by side.
-L2_FW := $(FPGA_FW) $(addprefix $(SOCFW)/,f2_platform_test.bin f2_memtest.bin) \
+L2_FW := $(FPGA_FW) $(addprefix $(SOCFW)/,f2_platform_test.bin f2_memtest.bin ram_range_test.bin) \
          $(addprefix example-bin-,$(EXAMPLES) $(F2_EXAMPLES))
 fpgatop-l2: fpgatop-l2-16 fpgatop-l2-1024
 fpgatop-l2-16: $(L2_FW)
-	$(MAKE) L2_KIB=16 fpgatop-quick fpgatop-examples fpgatop-aes-reset
+	$(MAKE) L2_KIB=16 fpgatop-quick fpgatop-examples fpgatop-aes-reset fpgatop-ram-range
 fpgatop-l2-1024: $(L2_FW)
 	$(MAKE) L2_KIB=1024 fpgatop-f2-quick fpgatop-f2-examples
 	$(MAKE) L2_KIB=1024 fpgatop-f2-examples FPGA_AXI_ARGS="$(FPGA_AXI_ARGS) --no-l2"
@@ -1110,7 +1135,7 @@ $(BUILD)/core_tb_%: $(ROOT)/tb/cpp/core_tb.cpp $(ROOT)/tb/cpp/mbus_model.h $(CPU
 
 $(BUILD)/soc_rtl_tb_%: $(ROOT)/tb/cpp/soc_rtl_tb.cpp $(ROOT)/tb/cpp/mbus_model.h $(SOC_RTL) $(CPU_INC) \
                      $$(SRAM_MOD_$$*) | $(BUILD) $(OBJ)
-	$(VERILATOR) $(VFLAGS_FAST) $(OBJ)/socrtl_$* --top-module slop_soc_top \
+	$(VERILATOR) $(VFLAGS_FAST) $(OBJ)/socrtl_$* --top-module slop_soc_top "-GRAM_CACHE_SIZE=$(SOC_RAM)" \
 	  $(SRAM_DEF_$*) $(SRAM_GEO_$*) $(SRAM_MOD_$*) \
 	  -CFLAGS -I$(abspath $(ROOT)/tb/cpp) \
 	  -o $(abspath $@) $(SOC_RTL) \
