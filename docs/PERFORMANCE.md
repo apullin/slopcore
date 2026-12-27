@@ -149,6 +149,25 @@ Tree search and the interpreter, which hardly write, stay within 0.03%.
 The mean of all ten is 1.059x. CoreMark fits into the cache and takes the
 same number of cycles.
 
+Both first-level caches then got 32 KiB with eight ways (#176,
+[CORE.md](CORE.md#32-kib-at-the-same-clock)); before, it was 8 KiB with two ways
+for code and 16 KiB with four for data. Memory answers after 40 cycles again:
+
+| Cycles, `programs` | Before | After | Speedup |
+|---|---:|---:|---:|
+| `large`: tree search | 4,187,298 | 3,230,947 | 1.30x |
+| `large`: compression | 8,591,108 | 8,143,384 | 1.05x |
+| `large`: hash table | 11,790,488 | 11,291,443 | 1.04x |
+| `large`: quicksort | 22,894,061 | 22,092,953 | 1.04x |
+| `scalar`: hash table | 105,484 | 96,086 | 1.10x |
+| `scalar`: compression | 347,069 | 342,093 | 1.01x |
+| `scalar`: quicksort | 625,156 | 617,767 | 1.01x |
+
+The interpreter and the small tree search fit into the old cache and stay within
+0.05%. The code of all five fits into 8 KiB, so they say nothing about the
+instruction cache. Real programs gain far more
+([Sizes for real programs](#sizes-for-real-programs)).
+
 The hash and field engine ("accelerator") was removed on 2026-12-26.
 Its rows in §11–14 are kept as the record of what was measured;
 `sha256chain` and `sha256chain_bulk` now cover plain C, Zknh and RVV
@@ -249,6 +268,7 @@ memory, same binary throughout. Release notes quote this table.
 | Smaller carry-less multiply (#209) | 5,312,743 | 3.76 | 0.982x | 2.70x |
 | Branches guessed from the ones before them (#180) | 5,095,855 | 3.92 | 1.043x | 2.81x |
 | Indirect jumps guessed, return stack of 8 (#182) | 5,082,976 | 3.93 | 1.003x | 2.82x |
+| Caches of 32 KiB (#176) | 5,082,976 | 3.93 | unchanged | 2.82x |
 
 #207 and #209 are losses, accepted for a smaller core. GCC 16 computes
 CoreMark's checksum with `clmul`. Since #207 the next instruction waits one

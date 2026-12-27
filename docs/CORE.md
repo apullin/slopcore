@@ -435,6 +435,33 @@ buffer. Four changes keep it short (#176):
   store buffer and of the victim load every time, and only a valid bit says
   whether they count.
 
+Each cache alone between registers, F2 build (Yosys; place and route was not run):
+
+| Ways, size | I$ before: levels, LUTs + as RAM | I$ now | D$ before | D$ now | Block RAMs of 18 Kb |
+|---|---:|---:|---:|---:|---:|
+| 2, 8 KiB | 6, 495 + 88 | 6, 433 + 90 | 8, 2,000 + 88 | 7, 1,336 + 92 | 4 |
+| 4, 16 KiB | 7, 866 + 176 | 7, 803 + 180 | 10, 4,011 + 176 | 8, 1,849 + 184 | 8 |
+| 8, 32 KiB | 7, 1,687 + 352 | **7, 1,500 + 360** | 12, 7,237 + 352 | **9, 2,995 + 368** | 16 |
+
+The whole core, same tool:
+
+| F2 build | Caches of 8 and 16 KiB | 32 KiB each, old circuit | 32 KiB each, now |
+|---|---:|---:|---:|
+| Logic levels, longest path | 28 | 29 | 30 |
+| through the I$, through the D$ | 26, 26 | 27, 25 | 28, 26 |
+| LUTs + as RAM | 54,950 + 952 | 59,448 + 1,392 | 55,339 + 1,416 |
+| Registers | 17,757 | 19,101 | 18,623 |
+| Block RAMs of 18 Kb | 32 | 52 | 52 |
+
+The 30 levels, and the 29, are in the floating-point unit, which is the same in all
+three. The tool maps it in another way each time, so one or two levels between two
+cores say little. The paths through the I$ go on through the fetch unit. They are
+two levels longer than before, as long as the longest path of the core was then.
+
+FENCE.I takes 81 cycles if nothing is dirty (273 before) and 20 for each dirty
+line, as before, so 10,321 instead of 5,393 when all of the D$ is dirty (memory
+that answers after 1 cycle; 59 for each line after 40 cycles).
+
 ### Which line has to go
 
 A miss takes the first empty way of the set. If there is none, it takes the
