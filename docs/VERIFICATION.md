@@ -777,6 +777,8 @@ run it (#189).
 
 | Promise | Where | Also proven |
 |---|---|---|
+| Rename gets the instructions of one path of the program, in order and each once. After a wrong guess the next one is from the right path | decode (#188) | no |
+| No instruction that is illegal, an AMO, LR or SC, or needs a CSR, the FPU or the vector unit goes into the window: the head does it | decode (#192) | no |
 | Instructions retire in program order, each once, and none that a wrong guess or a trap has removed | reorder buffer (#188) | done, `fv_ooo_rob.sv` |
 | An instruction retires only when it is done, and nothing younger than a trap retires with it | reorder buffer (#188) | done, `fv_ooo_rob.sv` |
 | Nobody is told too early that nothing older can fail any more | reorder buffer (#188) | done, `fv_ooo_rob.sv` |
