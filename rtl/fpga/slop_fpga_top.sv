@@ -88,9 +88,9 @@
 module slop_fpga_top #(
     // SoC L1 geometry (slop_soc_top defaults).
     parameter int unsigned IC_SETS = 64,
-    parameter int unsigned IC_WAYS = 2,
+    parameter int unsigned IC_WAYS = 8,
     parameter int unsigned DC_SETS = 64,
-    parameter int unsigned DC_WAYS = 4,
+    parameter int unsigned DC_WAYS = 8,
     // AXI4 master towards DDR. F2 Shell DDR4: 512-bit data.
     parameter int unsigned AXI_ID_W   = 16,
     parameter int unsigned AXI_ADDR_W = 64,
