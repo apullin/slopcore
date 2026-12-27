@@ -15,7 +15,9 @@
 // the unit computes on whatever passes by, except that each part keeps
 // its registers still when no instruction of its own does.
 `default_nettype none
-module slop_crypto_pipe import slop_bext_pkg::*; (
+module slop_crypto_pipe import slop_bext_pkg::*; #(
+    parameter bit FPGA_TIMING = 1'b0      // S-box of slop_aes in block RAM
+) (
     input  wire         clk_i,
     input  wire         en_i,
     input  wire         req_i,        // one of the unit's instructions is in EX
@@ -33,7 +35,7 @@ module slop_crypto_pipe import slop_bext_pkg::*; (
   assign req_lo = req_i && !bop_wb(op_i);
 
   logic [63:0] clmul;
-  slop_aes u_aes (
+  slop_aes #(.FPGA_TIMING(FPGA_TIMING)) u_aes (
       .clk_i    (clk_i),
       .en_i     (en_i),
       .req_i    (req_aes),

@@ -315,9 +315,16 @@ $(BUILD)/crypto_pipe_tb: $(ROOT)/tb/cpp/crypto_pipe_tb.cpp $(ROOT)/tb/cpp/bext_g
 	$(VERILATOR) $(VFLAGS) $(OBJ)/crypto_pipe --top-module slop_crypto_pipe \
 	  -o $(abspath $(BUILD)/crypto_pipe_tb) $(CRYPTO_RTL) \
 	  $(abspath $(ROOT)/tb/cpp/crypto_pipe_tb.cpp)
+# FPGA_TIMING form (#208): the S-box of AES in block RAM.
+$(BUILD)/crypto_pipe_tb_fpga: $(ROOT)/tb/cpp/crypto_pipe_tb.cpp $(ROOT)/tb/cpp/bext_golden.h \
+                         $(CRYPTO_RTL) | $(BUILD) $(OBJ)
+	$(VERILATOR) $(VFLAGS) $(OBJ)/crypto_pipe_fpga --top-module slop_crypto_pipe "-GFPGA_TIMING=1'b1" \
+	  -o $(abspath $(BUILD)/crypto_pipe_tb_fpga) $(CRYPTO_RTL) \
+	  $(abspath $(ROOT)/tb/cpp/crypto_pipe_tb.cpp)
 
-crypto_pipe: $(BUILD)/crypto_pipe_tb
+crypto_pipe: $(BUILD)/crypto_pipe_tb $(BUILD)/crypto_pipe_tb_fpga
 	cd $(BUILD) && COV_FILE=cov_crypto_pipe.dat ./crypto_pipe_tb
+	cd $(BUILD) && COV_FILE=nocov_crypto_pipe_fpga.dat ./crypto_pipe_tb_fpga
 
 ## ---- RVC decompressor unit test --------------------------------------------
 $(BUILD)/rvc_tb: $(ROOT)/tb/cpp/rvc_tb.cpp $(RTL)/slop_rvc.sv | $(BUILD) $(OBJ)
