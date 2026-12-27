@@ -262,3 +262,5 @@ seed=$((seed + 1))
 run fs_dirty_load fs_dirty_load_directed.bin
 # Wrong-path fetches never reach an I/O device (#57).
 run spec_fetch_io spec_fetch_io_directed.bin
+# Shifts and rotates in both lanes, every amount (#211).
+run shift shift_directed.bin
