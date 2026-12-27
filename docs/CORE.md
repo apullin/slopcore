@@ -526,14 +526,24 @@ operands than for others.
 - **Changing a stage.** `bop_pipe` and `bop_wb` in `slop_bext_pkg.sv` say
   which instructions the unit does and which of them are ready in WB. The
   core follows them.
+- **AES S-box.** `slop_aes` has two versions, chosen by `FPGA_TIMING`.
+  Chips and the default simulation compute the S-box in MEM. The FPGA
+  looks it up in block RAM (#208): four 18 Kb blocks, each for two bytes
+  per cycle. A block samples its address at the end of EX and loads its
+  output register at the end of MEM, so both versions have the same
+  timing and the core does not know which one it has. Yosys counts 395
+  LUTs and the four blocks, against 1,381 LUTs for the logic version. Not
+  checked in Vivado yet (#233). The table is filled from `aes_sbox_fi`,
+  the function of the other version, and is only read for an AES
+  instruction.
 - **SHA** is eight separate XORs, 435 LUTs in Yosys. Sharing the
   rotations between the instructions (#210) was tried in three forms:
   407, 445 and 691 LUTs. The best one saves 28 LUTs, needs one more
   level, and is larger once the FPGA's wide multiplexers are used.
 - **Unused parts keep still.** The registers of AES, `clmul`, `xperm` and
   the rest are only written for an instruction of their own.
-- **Tests:** `crypto_pipe_tb.cpp` (results and latency, against a golden
-  model), `crypto_pipe_directed.S`, `crypto_irq_directed.S`.
+- **Tests:** `crypto_pipe_tb.cpp` (results and latency of both versions,
+  against a golden model), `crypto_pipe_directed.S`, `crypto_irq_directed.S`.
 
 ## M unit: `slop_mul_pipe` and `slop_muldiv_mc`
 
