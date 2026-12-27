@@ -202,13 +202,13 @@ enter:
     ld t6, 0(t1)
     csrc mstatus, t2
     bnez s7, 8f
-    // Evict page B's PTE line: 8 conflict loads in its set.
+    // Evict page B's PTE line: 24 conflict loads in its set.
     srli t1, t4, 6
     andi t1, t1, 63
     slli t1, t1, 6
     li t2, EVICT0
     add t1, t1, t2
-    li t6, 8
+    li t6, 24
 7:  ld t2, 0(t1)
     li t2, 0x1000
     add t1, t1, t2

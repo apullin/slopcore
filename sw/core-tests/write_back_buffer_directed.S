@@ -7,21 +7,23 @@
 //   3 AMOs                           7 vector loads and stores with a stride
 //   4 LR/SC, also with the line      8 page walks that read a PTE from it and
 //     replaced between the two         write its A and D bits
-// Each round makes the four lines of one set dirty (`fill`), loads a fifth one,
-// which replaces one of them, and then goes through the four at once. Which one
-// is replaced changes from round to round, and each access to a line that is gone
-// replaces the next dirty one while the buffer is still full.
+// Each round makes eight lines of one set dirty (`fill`), one for each way of the
+// D$, loads a ninth one, which replaces one of them, and then goes through the
+// first four at once. Which one is replaced changes from round to round, and each
+// access to a line that is gone replaces the next dirty one while the buffer is
+// still full.
 // t0 holds the failing part's number (see tb/cpp/core_tb.cpp).
     .option arch, +v
     .option norvc
     .text
     .globl _start
 
-.equ ROUNDS, 12
+.equ ROUNDS, 32
+.equ WAYS,   8
 .equ PGROOT, 0x100000
 .equ PGL1,   0x101000
-.equ LINES,  0x110400     // the four lines, one set: 4 KiB apart. Part 8: PTEs
-.equ OTHERS, 0x114400     // four more of the same set
+.equ LINES,  0x110400     // the lines, one set: 4 KiB apart. Part 8: PTEs
+.equ OTHERS, LINES + WAYS * 0x1000  // four more of the same set
 .equ PAGES,  0x120000     // part 8: two times four pages with data
 .equ DEV,    0x20000000   // device of core_tb: +0 counts reads, +8 the writes to +16
 .equ VA,     0x280000     // part 8: page 0x80 of the 2 MiB behind the first ones
@@ -303,12 +305,11 @@ fail_s:
     li a7, 1
     ecall
 
-// Makes the four lines dirty with a0, a0 + a1, ... in their first and last
-// word. A miss may throw out one of the four, so it goes round until all are in.
+// Makes the lines dirty with a0, a0 + a1, ... in their first and last word.
+// Once around puts all of them in, and in another order of ways each time.
 fill:
-    li t1, 4
-1:  mv t2, s3
-    li t3, 4
+    mv t2, s3
+    li t3, WAYS
     mv t4, a0
 2:  sd t4, 0(t2)
     sd t4, 56(t2)
@@ -316,8 +317,6 @@ fill:
     add t2, t2, s1
     addi t3, t3, -1
     bnez t3, 2b
-    addi t1, t1, -1
-    bnez t1, 1b
     ret
 
     .align 2

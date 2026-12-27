@@ -140,7 +140,7 @@ s_main:
     li t3, 2
     bne a0, t3, fail_s
 
-    // 5: L0[0] -> P1 again, evict the PTE's line (8 stores
+    // 5: L0[0] -> P1 again, evict the PTE's line (24 stores
     //    aliasing its D$ set), then SFENCE and reload.
     li t0, 5
     li t1, PA_P1
@@ -148,7 +148,7 @@ s_main:
     ori t1, t1, 0xC7
     li t2, PGL0
     sd t1, 0(t2)
-    li t3, 8
+    li t3, 24
     li t4, PGL0
 1:  li t5, D_WAY_BYTES
     add t4, t4, t5

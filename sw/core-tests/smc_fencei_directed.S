@@ -54,8 +54,8 @@ inline_tgt:
     bne a0, a1, fail
 
     // 4: build a function in a buffer, then evict its dirty
-    //    lines from the D$ by storing to 9 aliasing lines (twice
-    //    the ways plus one), so the new code reaches memory by
+    //    lines from the D$ by storing to 24 aliasing lines (three
+    //    times the ways), so the new code reaches memory by
     //    write-back eviction rather than by the FENCE.I clean.
     li t0, 4
     la t1, code_buf
@@ -63,7 +63,7 @@ inline_tgt:
     sw t2, 0(t1)
     li t2, 0x00008067          // ret
     sw t2, 4(t1)
-    li t3, 9
+    li t3, 24
     mv t4, t1
 1:  li t5, D_WAY_BYTES
     add t4, t4, t5

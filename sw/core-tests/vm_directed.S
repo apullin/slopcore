@@ -100,6 +100,7 @@ _start:
     sw t2, 0(t1)
     li t2, 0x00008067                     // ret
     sw t2, 4(t1)
+    fence.i                               // both are code
     // Delegate page faults (and U ecalls) to S; turn on Sv39.
     li t1, 0xB100
     csrw medeleg, t1
