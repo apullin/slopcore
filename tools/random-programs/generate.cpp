@@ -10,22 +10,16 @@
 // core must retire the same instructions. With `device` a program needs the
 // test device of core_tb and has no LR/SC, so that interrupts from outside
 // change nothing.
-//
-// A seed gives the same program everywhere. For that, draw no two numbers in
-// the arguments of one call: C++ does not say which comes first. In a list in
-// braces it does.
 #include <algorithm>
-#include <initializer_list>
-#include <random>
 #include <utility>
 
 #include "programs.h"
+#include "writer.h"
 
 namespace {
 
 using std::string;
 using std::to_string;
-using Words = std::vector<string>;
 
 // s0: 64 bytes everybody fights for, s1: 256 bytes of data, s2: random
 // numbers, s8: device, s9/s10: its reads and writes so far, s11: loops left,
@@ -50,30 +44,13 @@ const Words kFences = {"fence", "fence rw, w", "fence.i", "sfence.vma"};
 string at(int offset, const string& base) { return to_string(offset) + "(" + base + ")"; }
 string l(int label) { return "L" + to_string(label); }
 
-struct Generator {
-  std::mt19937_64 random;
+struct Generator : Writer {
   bool device;
-  string out;
-  string tables = {};  // data and code that nothing runs into
-  int labels = 0;
+  string tables = {};    // data and code that nothing runs into
   bool with_fp = false;  // this block
 
-  // ---- drawing and writing ----
-  int from(int lo, int hi) { return lo + int(random() % uint64_t(hi - lo)); }  // without hi
-  string number(int lo, int hi) { return to_string(from(lo, hi)); }
-  bool chance(int percent) { return from(0, 100) < percent; }
-  string one(const Words& words) { return words[size_t(from(0, int(words.size())))]; }
   string reg() { return one(kPool); }
   string freg() { return "f" + number(0, 16); }
-  int label() { return ++labels; }
-
-  // One instruction: its name, then the operands.
-  void put(std::initializer_list<string> words) {
-    int n = 0;
-    for (const string& w : words) out += (n == 0 ? "\t" : n == 1 ? " " : ", ") + w, n++;
-    out += "\n";
-  }
-  void place(int label) { out += l(label) + ":\n"; }
 
   // ---- single instructions ----
   void quick(const string& rd, const string& rs) {
@@ -505,9 +482,9 @@ trap_handler:
 
 }  // namespace
 
-string Generate(uint64_t seed, bool device) {
+string GenerateWindow(uint64_t seed, bool device) {
   constexpr int kBlocks = 60, kLoops = 8;
-  Generator g{std::mt19937_64(seed), device, kStart};
+  Generator g{{std::mt19937_64(seed), kStart}, device};
   g.put({"li", "s2", to_string(g.random() | 1)});
   g.put({"li", "s11", to_string(kLoops)});
   for (const string& r : kPool)

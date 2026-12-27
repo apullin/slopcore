@@ -122,15 +122,21 @@ all: alu muldiv muldiv_mc decoder regfile csr plic mmu fpu fpu-ds1 bext crypto_p
 riscv-tests: $(BUILD)/core_tb
 	CORE_TB_ARGS="$(CORE_RAND_ARGS)" bash $(ROOT)/sim/run_riscv_tests.sh
 
-## ---- Random programs that fill the window (#193) ----------------------
-# The same programs on three builds of the core, and on Spike with
-# SPIKE=path. SEEDS=7 or 1-20, JOBS=4; docs/VERIFICATION.md.
+## ---- Random programs (#193, #254) -------------------------------------
+# The same programs on three builds of the core (or BUILDS), and on Spike with
+# SPIKE=path. SEEDS=7 or 1-20, JOBS=4. random-programs fails if some kind of
+# instruction or situation never came up, or if only the traces in COVERS=DIR
+# have it. random-directed: the programs written by hand. docs/VERIFICATION.md.
 RANDOM_SRC := $(wildcard $(ROOT)/tools/random-programs/*.cpp) \
   $(addprefix $(ROOT)/tools/core-model/,trace.cpp predictor.cpp inorder.cpp ooo.cpp)
-.PHONY: random-programs
-random-programs: $(BUILD)/random-programs $(BUILD)/core_tb $(BUILD)/core_tb_single $(BUILD)/core_tb_fpga
-	RISCV_GCC=$(RISCV_GCC) $< seeds=$(or $(SEEDS),1-20) jobs=$(JOBS) \
-	  out=$(BUILD)/../random-programs $(if $(SPIKE),spike=$(SPIKE)) $(filter-out $<,$^)
+BUILDS ?= core_tb core_tb_single core_tb_fpga
+.PHONY: random-programs random-directed
+random-programs: $(BUILD)/random-programs $(addprefix $(BUILD)/,$(BUILDS))
+	RISCV_GCC=$(RISCV_GCC) $< seeds=$(or $(SEEDS),1-20) jobs=$(JOBS) out=$(BUILD)/../random-programs \
+	  $(if $(SPIKE),spike=$(SPIKE)) $(if $(COVERS),covers=$(COVERS)) $(filter-out $<,$^)
+random-directed: $(BUILD)/random-programs $(addprefix $(BUILD)/,$(BUILDS))
+	RISCV_GCC=$(RISCV_GCC) $< seeds=$(or $(SEEDS),1) jobs=$(JOBS) out=$(BUILD)/../random-directed \
+	  $(if $(SPIKE),spike=$(SPIKE)) directed=$(ROOT)/sim/riscv-dv/directed $(filter-out $<,$^)
 $(BUILD)/random-programs: $(RANDOM_SRC) $(wildcard $(ROOT)/tools/random-programs/*.h $(ROOT)/tools/core-model/*.h) | $(BUILD)
 	$(CXX) -std=c++17 -O2 -Wall -Wextra -pthread $(RANDOM_SRC) -o $@
 
