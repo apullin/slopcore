@@ -3,9 +3,10 @@
 # (rtl/core/) running in the C++ Verilator harness
 # (tb/cpp/core_tb.cpp ELF mode). Halt is the HTIF tohost write
 # the harness watches (1 = pass); console stores to 0x1000_0000
-# land in harness RAM and are otherwise ignored. Macros copied
-# unchanged from sw/act4-cva6/ (upstream riscv-arch-test CVA6
-# macros at 6af53584) because the same conventions apply.
+# land in harness RAM and are otherwise ignored. Copied from
+# sw/act4-cva6/ (upstream riscv-arch-test CVA6 macros at 6af53584)
+# because the same conventions apply; only the interrupt macros at
+# the end are our own.
 # SPDX-License-Identifier: Apache-2.0
 
 #ifndef _RVMODEL_MACROS_H
@@ -88,7 +89,7 @@
 
 // #define RVMODEL_ACCESS_FAULT_ADDRESS 0x50000000
 
-##### Machine Interrupts #####
+##### Interrupts #####
 #define RVMODEL_MAX_CYCLES_PER_TIMER_TICK 1
 
 // Interrupt latency configuration
@@ -96,18 +97,28 @@
 
 #define RVMODEL_TIMER_INT_SOON_DELAY 10000
 
-##### Machine Timer #####
+// Registers of core_tb.cpp (kIrqCtlAddr and after it): the interrupt
+// pins, one bit each at its place in mip, and the machine timer.
+#define CORE_TB_IRQ_CTL 0x10000008
+#define RVMODEL_MTIMECMP_ADDRESS 0x10000010
+#define RVMODEL_MTIME_ADDRESS 0x10000018
 
-##### Machine Interrupts #####
+// The tests are built for rv64i without the A extension.
+#define CORE_TB_IRQ_AMO(_OP, _R1, _R2, _MASK) \
+  li _R1, _MASK              ;\
+  li _R2, CORE_TB_IRQ_CTL    ;\
+  .option push               ;\
+  .option arch, +zaamo       ;\
+  _OP x0, _R1, (_R2)         ;\
+  .option pop                ;
 
-#define RVMODEL_SET_MEXT_INT(_R1, _R2)
+#define RVMODEL_SET_MEXT_INT(_R1, _R2) CORE_TB_IRQ_AMO(amoor.d, _R1, _R2, 1 << 11)
+#define RVMODEL_CLR_MEXT_INT(_R1, _R2) CORE_TB_IRQ_AMO(amoand.d, _R1, _R2, ~(1 << 11))
 
-#define RVMODEL_CLR_MEXT_INT(_R1, _R2)
+#define RVMODEL_SET_MSW_INT(_R1, _R2) CORE_TB_IRQ_AMO(amoor.d, _R1, _R2, 1 << 3)
+#define RVMODEL_CLR_MSW_INT(_R1, _R2) CORE_TB_IRQ_AMO(amoand.d, _R1, _R2, ~(1 << 3))
 
-##### Supervisor Interrupts #####
-
-#define RVMODEL_SET_SEXT_INT(_R1, _R2)
-
-#define RVMODEL_CLR_SEXT_INT(_R1, _R2)
+#define RVMODEL_SET_SEXT_INT(_R1, _R2) CORE_TB_IRQ_AMO(amoor.d, _R1, _R2, 1 << 9)
+#define RVMODEL_CLR_SEXT_INT(_R1, _R2) CORE_TB_IRQ_AMO(amoand.d, _R1, _R2, ~(1 << 9))
 
 #endif // _RVMODEL_MACROS_H

@@ -6,10 +6,6 @@
 // - flat binary (directed tests): loaded at PA 0, boot PC 0, a
 //   store to EXIT_ADDR ends the test (0 = pass, nonzero =
 //   failing test number); --expect-trap freezes at the first trap.
-//   A store to IRQ_CTL_ADDR drives the external interrupt pins
-//   from the next cycle on (mip bit positions: 3 MSIP, 5 STIP,
-//   7 MTIP, 9 SEIP, 11 MEIP), so directed tests can raise and
-//   drop level interrupts at known points.
 // - ELF64 (riscv-tests, ACT): PT_LOAD segments are placed
 //   at their physical addresses, boot PC = entry point, and the
 //   run ends on the HTIF convention: a write to `tohost` of 1 =
@@ -18,6 +14,11 @@
 //   word 0x0101_0000: device 1, cmd 1, as the ACT signature-mode
 //   ELFs built with sail_macros.h print) are echoed as "HTIF: <line>"
 //   and cleared, and the halt decision waits for the high-word store.
+//
+// Programs of both modes can raise and drop level interrupts at known
+// points. A store to IRQ_CTL_ADDR drives the interrupt pins from the
+// next cycle on (mip bit positions: 3 MSIP, 5 STIP, 7 MTIP, 9 SEIP,
+// 11 MEIP). MTIP is also high while MTIME >= MTIMECMP, as with a CLINT.
 //
 // Stores are observed at the core's data port (dbg_st_*), so
 // test exit and HTIF work even though tohost is cacheable and a
@@ -56,6 +57,8 @@
 namespace {
 constexpr uint64_t kExitAddr = 0x10000000ULL;
 constexpr uint64_t kIrqCtlAddr = 0x10000008ULL;
+constexpr uint64_t kMtimecmpAddr = 0x10000010ULL;
+constexpr uint64_t kMtimeAddr = 0x10000018ULL;
 constexpr uint64_t kDevBase = 0x20000000ULL;  // side-effect test device
 
 
@@ -207,6 +210,7 @@ int main(int argc, char** argv) {
   // Any burst or instruction fetch into the device window is a
   // harness error (it must never be cached).
   uint64_t dev_reads = 0, dev_writes = 0;
+  uint64_t mtime = 0;  // counts cycles, the time CSR shows it
   bool dev_bad = false;
   auto in_dev = [](uint64_t a) { return a >= kDevBase && a < kDevBase + 0x100; };
   MbusModel bus(
@@ -221,6 +225,7 @@ int main(int argc, char** argv) {
           if ((a & ~7ull) == kDevBase + 8) return dev_writes;
           return 0;
         }
+        if ((a & ~7ull) == kMtimeAddr) return mtime;
         return mem.R64(a & ~7ull);
       },
       [&](uint64_t a, uint8_t be, uint64_t wdata) {
@@ -291,6 +296,7 @@ int main(int argc, char** argv) {
   dut->irq_s_ext_i = 0;
   bool irq_active = false;
   uint64_t irq_ctl = 0;  // pins driven by stores to kIrqCtlAddr
+  uint64_t mtimecmp = ~0ull;
   // Pulse every IRQ pin once while still in reset (mie = 0, so no
   // trap can be taken) so the level inputs exercised only by the
   // unit testbench still toggle through the core pins.
@@ -312,7 +318,7 @@ int main(int argc, char** argv) {
   // HTIF verdict held while --drain cycles run (rc < 0: none yet).
   int htif_rc = -1;
   uint64_t drain_end = 0;
-  for (uint64_t cycle = 0; cycle < max_cycles; ++cycle) {
+  for (uint64_t cycle = 0; cycle < max_cycles; ++cycle, ++mtime) {
     if (htif_rc >= 0 && cycle >= drain_end) return finish(htif_rc);
     if (irq_timer_after >= 0 &&
         cycle >= static_cast<uint64_t>(irq_timer_after) && !irq_active) {
@@ -328,14 +334,12 @@ int main(int argc, char** argv) {
       irq_active = false;
       irq_timer_after = -1;
     }
-    if (!elf_mode) {
-      dut->irq_m_soft_i = (irq_ctl >> 3) & 1;
-      dut->irq_s_timer_i = (irq_ctl >> 5) & 1;
-      if (!irq_active) dut->irq_m_timer_i = (irq_ctl >> 7) & 1;
-      dut->irq_s_ext_i = (irq_ctl >> 9) & 1;
-      dut->irq_m_ext_i = (irq_ctl >> 11) & 1;
-    }
-    dut->time_i = cycle;
+    dut->time_i = mtime;
+    dut->irq_m_soft_i = (irq_ctl >> 3) & 1;
+    dut->irq_s_timer_i = (irq_ctl >> 5) & 1;
+    if (!irq_active) dut->irq_m_timer_i = ((irq_ctl >> 7) & 1) || mtime >= mtimecmp;
+    dut->irq_s_ext_i = (irq_ctl >> 9) & 1;
+    dut->irq_m_ext_i = (irq_ctl >> 11) & 1;
     // Clock-low phase: drive the bus slave outputs, settle.
     dut->clk_i = 0;
     MbusDrive(&bus, dut.get());
@@ -390,13 +394,15 @@ int main(int argc, char** argv) {
                     static_cast<unsigned long long>(cycle + 1));
         return finish(1);
       }
-      if (!elf_mode && daddr == kIrqCtlAddr) irq_ctl = wdata;
+      if (daddr == kIrqCtlAddr) irq_ctl = wdata;
       const uint64_t base = daddr & ~7ull;
       for (int i = 0; i < 8; ++i) {
         if ((be & (1u << i)) != 0) {
           arch.Wb(base + uint64_t(i), static_cast<uint8_t>(wdata >> (8 * i)));
         }
       }
+      if (base == kMtimecmpAddr) mtimecmp = arch.R64(base);
+      if (base == kMtimeAddr) mtime = arch.R64(base);
       // htif_live: no HTIF verdict yet (after it, --drain only clocks on).
       const bool htif_live = elf_mode && htif_rc < 0;
       if (htif_live && htif_console && base == tohost_addr && (be & 0xF0) == 0) {
