@@ -1,6 +1,6 @@
 // Formal proofs of single units (docs/VERIFICATION.md, "Formal proofs").
 //
-//   make -C sim formal [PROOFS="dcache bpred"] [JOBS=2]
+//   make -C sim formal [PROOFS="dcache bpred"] [JOBS=2] [LARGE=1]
 //
 // Three steps for each unit, and all of them must succeed:
 //   prove   every promise (a_*) holds in every cycle, however long it runs:
@@ -13,8 +13,8 @@
 //           one, which needs many cycles, does it soon after some state in
 //           which all promises and facts hold
 //
-// Yosys turns a unit and its harness into formulas, Bitwuzla, Yices and ABC
-// answer them.
+// Yosys turns a unit and its harness into formulas, Bitwuzla and ABC answer
+// them.
 #include <fnmatch.h>
 #include <sys/wait.h>
 
@@ -58,6 +58,7 @@ struct Proof {
   bool flat;               // the state with all memories as one bit vector:
                            // faster unless there is a large memory
   vector<Bug> bugs;
+  vector<string> large = {};  // more configs, for many minutes: only with LARGE=1
 };
 
 const vector<Proof> kProofs = {
@@ -117,6 +118,43 @@ const vector<Proof> kProofs = {
        "train_no_q <= ex_q;"},
       {"the direction that leaves the 64-bit history is a wrong one", "old_q[H1 - (k % 5)]",
        "old_q[H1 - 1 - (k % 5)]", true}}},
+    {"ooo_iq",
+     {"rtl/ooo/slop_ooo_count.sv", "rtl/ooo/slop_ooo_iq.sv"},
+     {},
+     {"-G ENTRIES=4 -G TAG_W=3 -G BRANCHES=2", "-G ENTRIES=8 -G TAG_W=4 -G BRANCHES=4"},
+     10,
+     true,
+     {{"an operand counts as there although its entry did not start",
+       "if (waits[j] && !picked[j]) over", "if (waits[j] && !picked[j] && (j != 1)) over"},
+      {"a result that comes from outside in this cycle is missed",
+       "busy_q[r] && !woken(r, wake_dst_i)", "busy_q[r]"},
+      {"an instruction behind a wrong guess stays", "valid_q[i] && !killed[i] && (branch_q",
+       "valid_q[i] && (branch_q"},
+      {"two of one group count as equally old", "valid_q | earlier[lane_of[i]]", "valid_q"},
+      {"the group that comes in now does not count for the room", "free[LANES+c-p]", "free[LANES-p]"},
+      {"a branch keeps the bit of one that was guessed right", "mask_q[i] <= mask_q[i] & ~resolve_i",
+       "mask_q[i] <= mask_q[i]"}},
+     {"-G LANES=3 -G ENTRIES=8 -G TAG_W=4 -G BRANCHES=4",
+      "-G ENTRIES=12 -G TAG_W=6 -G BRANCHES=8 -G WAKES=2"}},
+    {"ooo_rename",
+     {"rtl/ooo/slop_ooo_rename.sv"},
+     {},
+     {"-G BRANCHES=4"},
+     30,
+     true,
+     {{"after a wrong guess the branch's own result is lost", "last(writes, in_dst_i, l + 1)",
+       "last(writes, in_dst_i, l)"},
+      {"a number given out behind the wrong guess is lost", "advance(take_q, ones(writes, l + 1))",
+       "advance(take_q, ones(writes, LANES))", true},
+      {"two that finish together free the same register",
+       "if (frees[m] && (com_dst_i[m] == com_dst_i[l])) replaced", "if (1'b0) replaced", true},
+      {"a branch that was guessed right is open again after a flush",
+       "open_q <= older_q[i] & ~resolve_i", "open_q <= older_q[i]"},
+      {"after a trap the numbers of the dropped ones are lost", "take_q <= trap_i ? trap_place",
+       "take_q <= trap_i ? take_d", true},
+      {"a source reads the map although an earlier lane writes it",
+       "if (writes[m] && (in_dst_i[m] == in_src_i[l][s])) src", "if (1'b0) src"}},
+     {"-G BRANCHES=8", "-G LANES=4 -G TAG_W=7 -G BRANCHES=4"}},
 };
 
 string tools, build;
@@ -306,7 +344,7 @@ Answer prove(const Step& s) {
   if (!proven) return {false, "NOT PROVEN" + open};
   return {true, to_string(count(base.asserts, 'a')) + " promises, " +
                     to_string(count(base.asserts, 'h')) + " facts, " +
-                    to_string(base.assumes.size()) + " assumptions"};
+                    to_string(count(base.assumes, 'm')) + " assumptions"};
 }
 
 Answer cover(const Step& s) {
@@ -322,7 +360,7 @@ Answer cover(const Step& s) {
   }
   write(s.dir + "/cover.smt2", q.text);
   std::set<string> open(names.begin(), names.end());
-  run(tools + "/bin/yices-smt2 --incremental --timeout=" + to_string(limit) + " " + s.dir + "/cover.smt2",
+  run(tools + "/bin/bitwuzla -t " + to_string(limit * 1000) + " " + s.dir + "/cover.smt2",
       nullptr, [&](const string& out) {
         const vector<string> got = lines_of(out);
         if (got.back() == "sat") open.erase(names[(got.size() - 1) % names.size()]);
@@ -404,9 +442,12 @@ int main(int argc, char** argv) {
   if (proofs.empty() || (argc > 5 && int(proofs.size()) != argc - 5)) fail("no such unit");
   check_workflow(proofs);
 
+  const char* wish = std::getenv("LARGE");
+  const bool large = wish && *wish;
   vector<Step> steps;
   for (const Proof* p : proofs) {
     for (const string& c : p->configs) steps.push_back({p, "prove", c});
+    if (large) for (const string& c : p->large) steps.push_back({p, "prove", c});
     steps.push_back({p, "cover", p->configs[0]});
     for (const Bug& b : p->bugs) steps.push_back({p, "bug", p->configs[0], &b});
   }
@@ -424,7 +465,7 @@ int main(int argc, char** argv) {
       const std::chrono::duration<double> took = std::chrono::steady_clock::now() - start;
       failed += !a.ok;
       const std::lock_guard<std::mutex> lock(print);
-      std::printf("%s %-8s %-5s %5.0f s  %s%s\n", a.ok ? "ok  " : "FAIL", s.proof->name.c_str(),
+      std::printf("%s %-10s %-5s %5.0f s  %s%s\n", a.ok ? "ok  " : "FAIL", s.proof->name.c_str(),
                   s.kind.c_str(), took.count(), a.text.c_str(),
                   s.kind == "prove" && !s.config.empty() ? (" (" + s.config + ")").c_str() : "");
       std::fflush(stdout);
