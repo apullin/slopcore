@@ -218,7 +218,7 @@ Pipeline behaviour:
   counts only for the VA, privilege and ASID its walk was made for. A
   CSR write to `satp` or the PMP flushes the instructions fetched behind
   it, like SFENCE, and stops a running walk, because the new root can
-  come with the same ASID (`vm_fetch_directed.S`, tests 11 to 13).
+  come with the same ASID (`vm_fetch_directed.S`, tests 11 to 15).
 - **Branch prediction** (#57). When IF hands an instruction to ID, it
   also picks the next `pc_q`:
   - a conditional branch follows its two-bit counter (64 counters,
@@ -327,7 +327,7 @@ Pipeline behaviour:
 - **Page-table walker** requests share the data port and go
   through the D$ (coherent with PTE stores by construction;
   A/D updates are D$ stores). MEM has priority; an MMU
-  flush/abort (SFENCE.VMA, trap, `satp` write) while a walker
+  flush/abort (SFENCE.VMA, trap, `satp` or PMP write) while a walker
   request is out drops its response, and so does a walk the MMU
   abandons itself (`walk_abandon_o`: a data-TLB miss preempting a
   fetch walk), including a read issued in the abandoning cycle (issue

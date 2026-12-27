@@ -28,6 +28,12 @@
 //  12: csrw satp; the next page is mapped only in the new space:
 //      another ASID, the same ASID with another root, Bare.
 //  13: csrw satp; the next page holds other code in the new space.
+//  14-15: the same in M mode with a PMP write as the last word of a
+//      cache line.
+//  14: csrw pmpcfg0 locks an entry without X over the next word: it
+//      must fault (1), also if it was fetched before.
+//  15: csrw pmpaddr7 moves an entry that lets M through in front of
+//      such a lock: no fault.
 // t0 = test number; exit store 0 = pass.
     .option norvc
     .text
@@ -85,6 +91,47 @@
     ld t2, 16(t1)
     li t3, \epc
     bne t2, t3, fail_s
+.endm
+// Write t2 to a PMP CSR in the last word of a cache line, behind a
+// divide of \div by 1. 5: is the word behind it.
+.macro PMP_WRITE csr, div
+    li a6, \div
+    li a7, 1
+    j 4f
+    .balign 64
+    .skip 56, 0
+4:  divu a5, a6, a7
+    csrw \csr, t2
+5:
+.endm
+// PMP entry n = locked, readable, not executable, 8 bytes at 5:.
+.macro PMP_DENY n, div
+    la t1, 5f
+    srli t1, t1, 2
+    csrw pmpaddr\n, t1
+    csrr t2, pmpcfg0
+    li t1, 0x99 << (8 * \n)
+    or t2, t2, t1
+    la s8, 6f
+    PMP_WRITE pmpcfg0, \div
+    j fail
+    nop
+6:  li t1, 1
+    bne s6, t1, fail
+    la t1, 5b
+    bne s7, t1, fail
+.endm
+// Entry n as above, then entry 7 (no rights, not locked) over it.
+.macro PMP_ALLOW n, div
+    csrw pmpaddr7, x0
+    la t2, 5f
+    srli t2, t2, 2
+    csrw pmpaddr\n, t2
+    li t1, 0x99 << (8 * (\n - 8))
+    csrs pmpcfg2, t1
+    PMP_WRITE pmpaddr7, \div
+    nop
+    nop
 .endm
 .macro RESUME label
     la t1, \label
@@ -449,11 +496,38 @@ after11:
     ld t2, 0(t1)
     bne t2, s9, fail_s
 
-    la a1, pass
+    la a1, m_main
     la a2, resume_addr
     sd a1, 0(a2)
     ecall
     j fail_s
+
+// ---- M-mode body ------------------------------------------------
+m_main:
+    la t1, handler_pmp
+    csrw mtvec, t1
+    // 14: X taken away from the next word.
+    li t0, 14
+    PMP_DENY 0, 0
+    PMP_DENY 1, 1
+    PMP_DENY 2, 0xF
+    PMP_DENY 3, 0xFF
+    PMP_DENY 4, 0xFFFF
+    PMP_DENY 5, 0xFFFFFFFF
+    PMP_DENY 6, 0x7FFFFFFFFFFFFFFF
+
+    // 15: X given to the next word.
+    li t0, 15
+    la s8, fail
+    li t1, 0x18 << 56
+    csrs pmpcfg0, t1
+    PMP_ALLOW 8, 0
+    PMP_ALLOW 9, 1
+    PMP_ALLOW 10, 0xF
+    PMP_ALLOW 11, 0xFF
+    PMP_ALLOW 12, 0xFFFF
+    PMP_ALLOW 13, 0xFFFFFFFF
+    PMP_ALLOW 14, 0x7FFFFFFFFFFFFFFF
 
 pass:
     li t1, EXIT
@@ -500,6 +574,12 @@ handler_m:
     ld t2, 8(sp)
     csrrw sp, mscratch, sp
     mret
+
+// Tests 14 and 15: go on at s8.
+handler_pmp:
+    csrr s6, mcause
+    csrr s7, mepc
+    jr s8
 
 // S: log and count; resume in S at s_resume if set, else skip.
 handler_s:
