@@ -16,7 +16,7 @@ slop_host: slop_host.c
 
 # Host-side test without an FPGA or the SDK (#75): slop_host.c built
 # against test/slop_host_mock.c (a mock of the SDK and of the Slopcore CL),
-# then test/test_slop_host.py runs the F2 Linux flow on it with
+# then test/test_slop_host.c runs the F2 Linux flow on it with
 # relative and absolute image paths. Linux: the real host build (mmap,
 # copy threads); other hosts: the co-simulation seam (-DSV_TEST).
 TEST_BUILD ?= ../../build/host-test
@@ -25,8 +25,12 @@ $(TEST_BUILD)/slop_host_mock: slop_host.c test/slop_host_mock.c $(wildcard test/
 	mkdir -p $(TEST_BUILD)
 	$(CC) -Itest/mock $(TEST_CFLAGS) -o $@ test/slop_host_mock.c -lpthread
 
-test: $(TEST_BUILD)/slop_host_mock
-	python3 test/test_slop_host.py $(abspath $(TEST_BUILD)/slop_host_mock)
+$(TEST_BUILD)/test_slop_host: test/test_slop_host.c
+	mkdir -p $(TEST_BUILD)
+	$(CC) $(TEST_CFLAGS) -o $@ $<
+
+test: $(TEST_BUILD)/slop_host_mock $(TEST_BUILD)/test_slop_host
+	$(TEST_BUILD)/test_slop_host $(TEST_BUILD)/slop_host_mock
 
 clean:
 	rm -f slop_host

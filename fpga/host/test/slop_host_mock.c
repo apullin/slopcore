@@ -6,7 +6,7 @@
 // without an FPGA or the SDK. On Linux it is the real host build (BAR4
 // mmap'd, multi-threaded copies, mmap'd image files); elsewhere the
 // co-simulation seam (SV_TEST: SDK burst calls, no mmap). Driven by
-// test_slop_host.py (make -C fpga/host test).
+// test_slop_host.c (make -C fpga/host test).
 //
 // Environment:
 //   MOCK_LOG=F           append one line per SDK / CL event to F
