@@ -1,18 +1,31 @@
-// Testbench of register read, forwarding and ALUs (rtl/ooo/slop_ooo_exec.sv).
-// The reference computes every instruction at once on a plain array of
-// registers. The testbench starts instructions as the queue would: a
-// result of the own pair may be used one cycle after its instruction
-// started, one of the other pair after two, one from outside in the cycle
-// it comes. Most operands are used at the first moment they may be.
+// Testbench of registers, ALUs and branches (rtl/ooo/slop_ooo_exec.sv).
+//
+// It plays everybody around the block: rename gives out registers, the queues
+// start what has its operands, mostly in the first cycle in which that is
+// possible, and a load pipe announces results and delivers them. The reference
+// is a plain array of values: an instruction is computed when it starts, and
+// its operands and its result must come out of the block on time.
+//
+// Cycle t is the one in which an instruction reads its registers (G):
+//   result of an ALU       started in t, used from t + 1 on
+//   result of the load pipe  in M2 in t. Used in t if it was announced two
+//                          cycles before, not in t + 1, and from t + 2 on
+// A flush in t removes what started in t and t - 1, and the results of the
+// load pipe that have not been in M2 before t - 1.
+#include <algorithm>
 #include <deque>
+#include <set>
 #include <vector>
 
 #include "Vslop_ooo_exec_top.h"
 #include "ooo_tb.h"
 
-// The size of this build, from sim/Makefile: LANES, NEAR (lanes per pair),
-// REGS, TAG_W, EXT.
-constexpr uint64_t kNever = ~uint64_t(0);
+// The sizes in slop_ooo_pkg.sv.
+constexpr int kLanes = 2, kRegs = 64, kTag = 6, kBank = 2, kRob = 32, kPlace = 5, kBranch = 4;
+constexpr int kOpBits = 7;
+constexpr int kLoad = kLanes;                    // the bank of the load pipe
+constexpr int kSlow = 2 * kLanes, kAddr = kSlow + 2, kData = kSlow + 3, kHead = kSlow + 4;
+constexpr int kPorts = kHead + 3;                // operands: lanes, slow units, address, data, head
 
 // The order of op_e in slop_ooo_pkg.sv.
 enum Op {
@@ -89,194 +102,385 @@ static uint64_t Golden(int op, uint64_t a, uint64_t b) {
   }
 }
 
-struct Insn {
-  bool valid = false, use_imm = false;
-  int op = 0, src[2] = {0, 0}, dst = 0;
-  uint32_t imm = 0;
-  uint64_t result = 0;
-};
+static bool Taken(int funct3, uint64_t a, uint64_t b) {
+  switch (funct3) {
+    case 0: return a == b;
+    case 1: return a != b;
+    case 4: return int64_t(a) < int64_t(b);
+    case 5: return int64_t(a) >= int64_t(b);
+    case 6: return a < b;
+    default: return a >= b;
+  }
+}
+
+// ---- Registers. x: 0 to 63, f: 64 to 127 ----
+enum State { FREE, GIVEN, WRITTEN };             // FREE: nobody knows what is in it
 struct Reg {
+  State state = FREE;
   uint64_t value = 0;
-  uint64_t written = 0;               // cycle in which its instruction started or it came
-  uint64_t usable[LANES / NEAR] = {};  // first cycle in which a pair may start a user
-  bool outside = false;
+  int bank = 0;
+  uint64_t made = 0;                             // cycle of its instruction, or in M2
+  bool announced = false;
 };
+static Reg regs[2 * kRegs];
+static std::vector<int> given;                   // given out, and nobody has started to write them
+static std::vector<int> recent;                  // the newest results
 
-static Vslop_ooo_exec_top* dut;
-static Reg regs[REGS];
-static std::deque<std::vector<Insn>> on_the_way;  // started, result not compared yet
-// How often an operand was used so many cycles after its instruction
-// started: own pair, other pair, outside; the last column is 5 and more.
-static long used_after[3][6];
-
+static bool Usable(int r, uint64_t now) {
+  const Reg& x = regs[r];
+  if (r == 0) return true;
+  if (x.state != WRITTEN) return false;
+  if (x.bank != kLoad) return now > x.made;
+  return now == x.made ? x.announced : now > x.made + 1;
+}
 static uint64_t Value() {
   static const uint64_t edges[] = {0, 1, ~0ULL, 1ULL << 63, ~0ULL >> 1, 1ULL << 31, 1ULL << 32,
       0xFFFFFFFFULL, 0x7FFFFFFFULL, 0xFFFFFFFF80000000ULL, 63, 64, 31, 32, 0x80, 0x8000};
-  switch (Rnd(4)) {
-    case 0: return edges[Rnd(sizeof edges / sizeof *edges)];
-    case 1: return rng() >> Rnd(64);
+  // One like another, or nearly: for comparisons.
+  const uint64_t other = recent.empty() ? 0 : regs[recent[Rnd(recent.size())]].value;
+  switch (Rnd(6)) {
+    case 0: case 1: return edges[Rnd(sizeof edges / sizeof *edges)];
+    case 2: return rng() >> Rnd(64);
+    case 3: return other;
+    case 4: return other ^ uint64_t(1) << Rnd(64);
     default: return rng();
   }
 }
 
-// A register that nothing on its way writes any more.
-static int FreeReg(uint64_t now) {
-  for (;;) {
-    const int r = 1 + int(Rnd(REGS - 1));
-    if (regs[r].written + 4 < now) return r;
-  }
-}
+// ---- What starts ----
+struct Insn {
+  bool valid = false, branch = false, jalr = false, use_konst = false, guess = false;
+  int op = 0, dst = 0, number = 0;
+  uint64_t age = 0;                              // its place in program order
+  uint64_t konst = 0, offset = 0, target = 0;
+  bool taken = false, wrong = false, redirect = false;  // expected
+  uint64_t result = 0, pc = 0;
+};
+struct Cycle {
+  bool dead = false;                             // removed by a flush
+  Insn lane[kLanes];
+  bool reads[kPorts] = {};
+  int src[kPorts] = {};
+  uint64_t value[kPorts] = {};
+};
+struct Slot {                                    // of the load pipe
+  int reg = -1;                                  // 0: nobody wants the result
+  uint64_t value = 0;
+  bool announced = false;
+};
+static Vslop_ooo_exec_top* dut;
+static uint64_t now = 100;
+static std::deque<Cycle> past;                   // [0]: this cycle, [1]: the one before
+static Slot slots[4];                            // in M2: [2] in two cycles, [0] now, [3] one ago
+static uint64_t oldest = 1000, wrong_age = 0;    // 0: no wrong guess known
+static std::set<uint64_t> branches;              // their places
+struct Mix { unsigned busy, late, flush; };      // percent
 
-static void Cycle(uint64_t now, std::vector<Insn> start, const std::vector<int>& come) {
-  start.resize(LANES);
-  for (int e = 0; e < EXT; e++) {
-    const int r = e < int(come.size()) ? come[size_t(e)] : 0;
-    Put(dut->ext_dst_i, e * TAG_W, TAG_W, uint64_t(r));
-    Put(dut->ext_data_i, e * 64, 64, r ? regs[r].value : rng());
-  }
-  for (int l = 0; l < LANES; l++) {
-    Insn& x = start[size_t(l)];
-    if (x.valid) {
-      uint64_t v[2];
-      for (int s = 0; s < 2; s++) {
-        const Reg& r = regs[x.src[s]];
-        v[s] = x.src[s] ? r.value : 0;
-        if (x.src[s] && !(s && x.use_imm)) {
-          const uint64_t d = now - r.written;
-          const int from = r.outside ? 2 : r.usable[l / NEAR] == r.written + 1 ? 0 : 1;
-          used_after[from][d < 5 ? d : 5]++;
-        }
-      }
-      if (x.use_imm) v[1] = uint64_t(int64_t(int32_t(x.imm)));
-      x.result = Golden(x.op, v[0], v[1]);
-    }
-    Put(dut->valid_i, l, 1, x.valid);
-    Put(dut->op_i, l * 6, 6, x.valid ? uint64_t(x.op) : Rnd(64));
-    for (int s = 0; s < 2; s++)
-      Put(dut->src_i, (2 * l + s) * TAG_W, TAG_W, x.valid ? uint64_t(x.src[s]) : Rnd(REGS));
-    Put(dut->dst_i, l * TAG_W, TAG_W, x.valid ? uint64_t(x.dst) : Rnd(REGS));
-    Put(dut->use_imm_i, l, 1, x.use_imm);
-    Put(dut->imm_i, l * 32, 32, x.imm);
-  }
-  // Only now: nobody uses a result in the cycle in which it starts.
-  for (int l = 0; l < LANES; l++) {
-    const Insn& x = start[size_t(l)];
-    if (!x.valid || !x.dst) continue;
-    Reg& r = regs[x.dst];
-    r.value = x.result;
-    r.written = now;
-    r.outside = false;
-    for (int p = 0; p < LANES / NEAR; p++) r.usable[p] = now + 1 + (p != l / NEAR);
-  }
-  on_the_way.push_back(start);
-  Clock(dut);
-  // Started here: input registers. Then READ, ALU, result register.
-  if (on_the_way.size() < 3) return;
-  const std::vector<Insn>& done = on_the_way.front();
-  for (int l = 0; l < LANES; l++) {
-    const Insn& x = done[size_t(l)];
-    Check("valid", l, Get(dut->res_valid_o, l, 1), x.valid);
-    if (!x.valid) continue;
-    Check("dst", l, Get(dut->res_dst_o, l * TAG_W, TAG_W), uint64_t(x.dst));
-    Check("result of op", x.op, Get(dut->res_data_o, l * 64, 64), x.result);
-  }
-  on_the_way.pop_front();
-}
+// How often: an operand came from [the bus of a bank, its RAM in the first
+// possible cycle, later], for x and f registers
+static long ways[kPorts][2][kLanes + 1][3], zeros[kPorts], konsts[kLanes], ops[kOps];
+static long takeovers, ignored, jalr_right, jalr_near, flushed_branch, all_write;
 
-static int Outside(uint64_t now, uint64_t value) {
-  const int r = FreeReg(now);
-  regs[r].value = value;
-  regs[r].written = now;
-  regs[r].outside = true;
-  for (uint64_t& u : regs[r].usable) u = now;
+static int Take(std::vector<int>* from, size_t i) {
+  const int r = (*from)[i];
+  from->erase(from->begin() + long(i));
   return r;
+}
+// A register that waits for somebody to write it, or 0.
+static int NewResult(bool fp) {
+  std::vector<size_t> fits;
+  for (size_t i = 0; i < given.size(); i++) if ((given[i] >= kRegs) == fp) fits.push_back(i);
+  return fits.empty() ? 0 : Take(&given, fits[Rnd(fits.size())]);
+}
+
+static void Read(Cycle* c, int port, bool fp, const Mix& mix) {
+  int r = 0;
+  if (!fp && Percent(5)) r = 0;
+  else if (!Percent(mix.late)) {                 // the newest that fits
+    for (size_t k = recent.size(); k-- > 0 && !r;)
+      if ((recent[k] >= kRegs) == fp && Usable(recent[k], now) && Percent(70)) r = recent[k];
+  }
+  for (int i = 0; i < 30 && !r; i++) {
+    const int any = int(fp ? kRegs + Rnd(kRegs) : 1 + Rnd(kRegs - 1));
+    if (Usable(any, now)) r = any;
+  }
+  if (fp && !r) return;
+  c->reads[port] = true;
+  c->src[port] = r;
+  c->value[port] = r ? regs[r].value : 0;
+  if (!r) {
+    zeros[port]++;
+    return;
+  }
+  const uint64_t age = now - regs[r].made, first = regs[r].bank == kLoad ? 0 : 1;
+  ways[port][fp][regs[r].bank][age == first ? 0 : age == 2 ? 1 : 2]++;
+}
+
+static void Start(Cycle* c, int l, const Mix& mix) {
+  Insn& x = c->lane[l];
+  x.valid = true;
+  do x.age = oldest + Rnd(kRob); while (branches.count(x.age));
+  const uint64_t kind = l == 0 ? Rnd(100) : 99;
+  Read(c, 2 * l, false, mix);
+  const uint64_t a = c->value[2 * l];
+  x.offset = Rnd(1 << 12);
+  x.number = int(Rnd(1 << kBranch));
+  x.guess = Percent(50);
+  x.target = rng();
+  if (kind < 25) {
+    static const int conditions[] = {0, 1, 4, 5, 6, 7};
+    x.branch = true;
+    x.op = conditions[Rnd(6)];
+    Read(c, 1, false, mix);
+    x.taken = Taken(x.op, a, c->value[1]);
+    x.wrong = x.taken != x.guess;
+    x.pc = x.target;
+  } else if (kind < 40) {
+    x.jalr = x.use_konst = x.taken = true;
+    x.op = int(Rnd(1 << kOpBits));               // does not count
+    x.konst = x.result = rng();                  // the address behind it
+    x.pc = (a + x.offset - (x.offset >> 11 << 12)) & ~uint64_t(1);
+    x.target = Percent(50) ? x.pc
+               : Percent(80) ? x.pc ^ uint64_t(2) << Rnd(63) : x.pc + 2 - 4 * Rnd(2);
+    x.wrong = x.target != x.pc;
+    (x.wrong ? jalr_near : jalr_right)++;
+  } else {
+    x.op = int(Rnd(kOps));
+    x.use_konst = Percent(25);
+    x.konst = Value();
+    if (!x.use_konst) Read(c, 2 * l + 1, false, mix);
+    else konsts[l]++;
+    x.result = Golden(x.op, a, x.use_konst ? x.konst : c->value[2 * l + 1]);
+    ops[x.op]++;
+  }
+  if (x.branch || x.jalr) branches.insert(x.age);
+  if (!x.branch && Percent(95)) x.dst = NewResult(false);
+}
+
+// Everything around the block for one cycle, then the clock, then the checks.
+static void Step(const Mix& mix) {
+  past.emplace_front();
+  Cycle& c = past.front();
+  if (past.size() < 3) past.resize(3);
+  const bool flush = Percent(mix.flush) || (wrong_age && oldest == wrong_age && Percent(20));
+
+  // Load pipe: something new, two cycles before M2.
+  slots[3] = slots[0];
+  slots[0] = slots[1];
+  slots[1] = slots[2];
+  slots[2] = Slot();
+  if (Percent(mix.busy)) {
+    const Slot& s = slots[2] = {NewResult(Percent(35)), Value(), Percent(60)};
+    if (s.reg) regs[s.reg] = {WRITTEN, s.value, kLoad, now + 2, s.announced};
+  }
+  if (slots[0].reg > 0) recent.push_back(slots[0].reg);
+
+  // Queues, slow units, head.
+  const bool slow = Percent(15), head = Percent(15);
+  if (slow) for (int s = 0; s < 2; s++) Read(&c, kSlow + s, false, mix);
+  if (head) {
+    Read(&c, kHead, Percent(50), mix);
+    Read(&c, kHead + 1, Percent(50), mix);
+    if (Percent(50)) Read(&c, kHead + 2, true, mix);
+  }
+  if (!head && Percent(mix.busy)) Read(&c, kAddr, false, mix);
+  if (!head && Percent(mix.busy)) Read(&c, kData, Percent(40), mix);
+  for (int l = 0; l < kLanes; l++)
+    if (Percent(mix.busy) && branches.size() < kRob && !(slow && l == kLanes - 1))
+      Start(&c, l, mix);
+
+  // ---- Inputs ----
+  dut->flush_i = flush;
+  for (int l = 0; l < kLanes; l++) {
+    const Insn& x = c.lane[l];
+    Put(dut->alu_valid_i, l, 1, x.valid);
+    Put(dut->alu_rob_i, l * (kPlace + 1), kPlace + 1,
+        x.valid ? (x.age / kRob % 2) << kPlace | x.age % kRob : rng());
+    Put(dut->alu_branch_i, l, 1, x.valid ? x.branch || x.jalr : Rnd(2));
+    Put(dut->alu_jalr_i, l, 1, x.branch || x.jalr ? x.jalr : Rnd(2));
+    Put(dut->alu_op_i, l * kOpBits, kOpBits, x.valid ? uint64_t(x.op) : rng());
+    Put(dut->alu_dst_i, l * kTag, kTag, x.valid ? uint64_t(x.dst) : rng());
+    Put(dut->alu_use_konst_i, l, 1, x.valid ? x.use_konst : Rnd(2));
+    Put(dut->alu_konst_i, l * 64, 64, x.use_konst ? x.konst : rng());
+  }
+  dut->offset_i = uint16_t(c.lane[0].offset);
+  dut->target_i = c.lane[0].target;
+  dut->guess_i = c.lane[0].guess;
+  dut->branch_i = uint8_t(c.lane[0].number);
+  dut->slow_valid_i = c.reads[kSlow];
+  dut->mem_valid_i = c.reads[kAddr];
+  dut->data_valid_i = c.reads[kData];
+  dut->head_valid_i = head;
+  for (int p = 0; p < kPorts; p++) {
+    // The third one of the head, or one that did not find a register: none.
+    const bool none = !c.reads[p] && head && p >= kHead;
+    const uint64_t r = c.reads[p] ? uint64_t(c.src[p]) : none ? 0 : Rnd(2 * kRegs);
+    const bool lane = p < kAddr;
+    Put(dut->src_fp_i, p, 1, lane ? 0 : r / kRegs);
+    Put(dut->src_tag_i, p * kTag, kTag, r % kRegs);
+    Put(dut->src_bank_i, p * kBank, kBank, r / kRegs && !lane ? kLoad : regs[r % kRegs].bank);
+  }
+  dut->bet_i = slots[2].announced;
+  dut->bet_fp_i = slots[2].reg >= 0 ? slots[2].reg >= kRegs : Rnd(2);
+  dut->bet_tag_i = uint8_t(slots[2].reg >= 0 ? slots[2].reg % kRegs : Rnd(kRegs));
+  dut->m2_data_i = slots[0].reg >= 0 ? slots[0].value : rng();
+  dut->load_valid_i = slots[3].reg >= 0;
+  dut->load_fp_i = slots[3].reg >= 0 ? slots[3].reg >= kRegs : Rnd(2);
+  dut->load_tag_i = uint8_t(slots[3].reg >= 0 ? slots[3].reg % kRegs : Rnd(kRegs));
+  dut->load_data_i = slots[3].reg >= 0 ? slots[3].value : rng();
+  // Rename: new registers for instructions to come. What was in them is gone.
+  std::vector<int> fresh;
+  auto free = [&](int r) {
+    const Reg& x = regs[r];
+    return !std::count(fresh.begin(), fresh.end(), r) &&
+           (x.state == FREE || (x.state == WRITTEN && now > x.made + 4));
+  };
+  for (int l = 0; l < kLanes; l++) {
+    int r = 0;
+    for (int i = 0; i < 10 && !r; i++) {
+      const int any = int(Percent(75) ? 1 + Rnd(kRegs - 1) : kRegs + Rnd(kRegs));
+      if (given.size() + fresh.size() < 24 && free(any)) r = any;
+    }
+    if (r) fresh.push_back(r);
+    Put(dut->new_valid_i, l, 1, r != 0);
+    Put(dut->new_fp_i, l, 1, uint64_t(r / kRegs));
+    Put(dut->new_tag_i, l * kTag, kTag, uint64_t(r % kRegs));
+  }
+  Clock(dut);
+
+  // ---- The reference ----
+  int writes = slots[3].reg > 0;
+  for (int l = 0; l < kLanes; l++)
+    if (const int r = c.lane[l].dst) {
+      regs[r] = {WRITTEN, c.lane[l].result, l, now, true};
+      recent.push_back(r);
+      writes += !past[1].dead && past[1].lane[l].dst;
+    }
+  all_write += writes == kLanes + 1;
+  for (int r : fresh) {
+    regs[r].state = GIVEN;
+    recent.erase(std::remove(recent.begin(), recent.end(), r), recent.end());
+  }
+  given.insert(given.end(), fresh.begin(), fresh.end());
+  Insn& b = past[1].lane[0];                     // it is in X
+  if (flush) {
+    flushed_branch += !past[1].dead && (b.branch || b.jalr) && b.wrong;
+    for (int i = 0; i < 2; i++) {
+      for (const Insn& x : past[size_t(i)].lane)
+        if (x.dst && !past[size_t(i)].dead) regs[x.dst].state = FREE;
+      past[size_t(i)].dead = true;
+    }
+    for (Slot& s : slots) {
+      if (s.reg > 0) regs[s.reg].state = FREE;
+      s = Slot();
+    }
+    for (int r : given) regs[r].state = FREE;
+    given.clear();
+    recent.erase(std::remove_if(recent.begin(), recent.end(),
+                                [](int r) { return regs[r].state == FREE; }), recent.end());
+    wrong_age = 0;
+    branches.clear();
+    oldest += Rnd(kRob);
+  } else {
+    if (!past[1].dead && b.wrong) {
+      b.redirect = !wrong_age || b.age < wrong_age;
+      (b.redirect ? takeovers : ignored) += wrong_age != 0;
+      if (b.redirect) wrong_age = b.age;
+    }
+    // The oldest ones leave, but not past a branch that has not reported or was wrong.
+    uint64_t next = oldest + Rnd(3);
+    if (wrong_age) next = std::min(next, wrong_age);
+    for (int i = 0; i < 2; i++)
+      for (const Insn& x : past[size_t(i)].lane) if (x.valid) next = std::min(next, x.age);
+    oldest = std::max(oldest, next);
+    branches.erase(branches.begin(), branches.lower_bound(oldest));
+  }
+  if (recent.size() > 16) recent.erase(recent.begin(), recent.end() - 16);
+
+  // ---- The block ----
+  const Cycle& ran = past[1];                    // in X now, if nothing removed it
+  if (!ran.dead) {
+    for (int s = 0; s < 2; s++)
+      if (ran.reads[kSlow + s])
+        Check("operand of a slow unit", s, Get(dut->slow_opnd_o, s * 64, 64),
+              ran.value[kSlow + s]);
+    if (ran.reads[kAddr]) Check("address", 0, Get(dut->opnd_o, 0, 64), ran.value[kAddr]);
+    if (ran.reads[kData]) Check("store data", 0, Get(dut->opnd_o, 64, 64), ran.value[kData]);
+    for (int s = 0; s < 3; s++)
+      if (ran.reads[kHead + s])
+        Check("operand of the head", s, Get(dut->opnd_o, s * 64, 64), ran.value[kHead + s]);
+  }
+  const Cycle& done = past[2];
+  for (int l = 0; l < kLanes; l++) {
+    const Insn& x = done.lane[l];
+    const bool alive = x.valid && !done.dead;
+    Check("result valid", l, Get(dut->res_valid_o, l, 1), alive && x.dst);
+    Check("report valid", l, Get(dut->rep_valid_o, l, 1), alive);
+    if (!alive) continue;
+    if (x.dst) {
+      Check("result register", l, Get(dut->res_tag_o, l * kTag, kTag), uint64_t(x.dst));
+      Check("result of op", x.jalr ? 100 : x.op, Get(dut->res_data_o, l * 64, 64), x.result);
+    }
+    Check("place", l, Get(dut->rep_at_o, l * kPlace, kPlace), x.age % kRob);
+    Check("done", l, Get(dut->rep_done_o, l, 1), 1);
+    Check("cannot fail any more", l, Get(dut->rep_shut_o, l, 1), !x.wrong);
+    Check("failed", l, Get(dut->rep_fail_o, l, 1), x.wrong);
+  }
+  const Insn& j = done.lane[0];
+  const bool jumped = (j.branch || j.jalr) && !done.dead;
+  Check("branch valid", 0, dut->br_valid_o, jumped);
+  if (jumped) {
+    Check("branch number", 0, dut->br_branch_o, uint64_t(j.number));
+    Check("branch taken", j.jalr ? 100 : j.op, dut->br_taken_o, j.taken);
+    Check("redirect", 0, dut->br_redirect_o, j.redirect);
+    if (j.jalr || j.wrong) Check("goes to", j.jalr, dut->br_pc_o, j.pc);
+  }
+  past.resize(3);
+  now++;
 }
 
 int main(int argc, char** argv) {
   VerilatedContext context;
   context.commandArgs(argc, argv);
+  context.randReset(2);                          // what nobody has written is random
   dut = new Vslop_ooo_exec_top{&context};
   dut->rst_ni = 0;
-  uint64_t now = 10;
-  for (int i = 0; i < 3; i++) Cycle(now++, {}, {});
+  dut->flush_i = dut->new_valid_i = dut->alu_valid_i = 0;  // nothing comes in yet
+  dut->slow_valid_i = dut->mem_valid_i = dut->data_valid_i = dut->head_valid_i = 0;
+  dut->bet_i = dut->load_valid_i = 0;
+  past.resize(3);
+  for (int i = 0; i < 3; i++) Clock(dut);
   dut->rst_ni = 1;
-  for (int i = 0; i < 3; i++) Cycle(now++, {}, {});
+  for (int i = 0; i < 3; i++) Clock(dut);
 
-  // Every register written once, by a lane and from outside.
-  for (int from_lane = 0; from_lane < 2; from_lane++)
-    for (int r = 1; r < REGS; r++) {
-      Insn x;
-      if (from_lane) {
-        x = {true, true, ADD, {0, 0}, r, uint32_t(rng()), 0};
-        Cycle(now, {x}, {});
-      } else {
-        regs[r].value = rng();
-        regs[r].written = now;
-        regs[r].outside = true;
-        Cycle(now, {}, {r});
-      }
-      now++;
-    }
-  now += 5;
-  for (int i = 0; i < 5; i++) Cycle(now++, {}, {});
-
-  // Every operation with pairs of hard operands.
-  for (int op = 0; op < kOps; op++)
-    for (int i = 0; i < 150; i += LANES) {
-      const int a = Outside(now, Value()), b = Outside(now, Value());
-      std::vector<Insn> start;
-      for (int l = 0; l < LANES; l++)
-        start.push_back({true, l == 1 && i % 8 == 0, op, {a, b}, 0, uint32_t(Value()), 0});
-      if (a != b) Cycle(now, start, {a, b});
-      now++;
-    }
-  // All together, with long chains.
-  std::vector<int> recent;
-  for (int phase = 0; phase < 4; phase++) {
-    const unsigned busy = phase & 1 ? 95 : 50, late = phase & 2 ? 50 : 10;
-    for (int i = 0; i < 12000; i++, now++) {
-      std::vector<int> come;
-      std::vector<Insn> start(LANES);
-      for (int e = 0; e < EXT; e++)
-        if (Percent(20)) {
-          come.push_back(Outside(now, Value()));
-          recent.push_back(come.back());
-        }
-      if (recent.size() > 24) recent.erase(recent.begin(), recent.end() - 24);
-      std::vector<int> made;
-      for (int l = 0; l < LANES; l++) {
-        if (!Percent(busy)) continue;
-        Insn& x = start[size_t(l)];
-        x.valid = true;
-        x.op = int(Rnd(kOps));
-        x.use_imm = Percent(25);
-        x.imm = uint32_t(Value());
-        for (int& s : x.src) {
-          // The newest one that this pair may use, or any older one.
-          for (size_t k = recent.size(); k-- > 0;)
-            if (regs[recent[k]].usable[l / NEAR] <= now && !Percent(late)) {
-              s = recent[k];
-              break;
-            }
-          if (!s && Percent(70)) {
-            const int r = 1 + int(Rnd(REGS - 1));
-            if (regs[r].usable[l / NEAR] <= now) s = r;
-          }
-        }
-        if (Percent(90)) {
-          x.dst = FreeReg(now);
-          regs[x.dst].written = now;   // taken
-          for (uint64_t& u : regs[x.dst].usable) u = kNever;
-          made.push_back(x.dst);
-        }
-      }
-      Cycle(now, start, come);
-      recent.insert(recent.end(), made.begin(), made.end());
-    }
+  // Full and half empty, results used at once and late; flushes never, now and
+  // then, often, and in every cycle.
+  static const unsigned flushes[] = {0, 3, 30, 1};
+  for (int round = 0; round < 16; round++) {
+    const Mix mix = {round & 1 ? 95u : 50u, round & 2 ? 60u : 5u, flushes[round / 4]};
+    for (int i = 0; i < 40000; i++) Step(mix);
+    for (int i = 0; i < 50; i++) Step({95, 5, 100});
   }
-  // Nothing is worth anything if some way to an operand was never taken.
-  for (int from = 0; from < 3; from++)
-    for (int d = from == 0 ? 1 : from == 1 ? 2 : 0; d < 6 && (from != 1 || LANES > NEAR); d++)
-      Check("operand never used after n cycles, n =", d, used_after[from][d] > 0, 1);
-  return Finish(dut, "register read and ALUs");
+
+  // Nothing is worth anything if something never happened.
+  long least = 1L << 40;
+  for (int p = 0; p < kPorts; p++) {
+    const bool f = p == kData || p >= kHead, x = p != kHead + 2;
+    for (int b = 0; b <= kLanes; b++)
+      for (int w = 0; w < 3; w++) {
+        if (x) least = std::min(least, ways[p][0][b][w]);
+        if (f && b == kLoad) least = std::min(least, ways[p][1][b][w]);
+      }
+    if (x) least = std::min(least, zeros[p]);
+  }
+  Happened("times at least: an operand from every bus and bank, at once and later, and 0", least);
+  Happened("times at least: every operation", *std::min_element(ops, ops + kOps));
+  Happened("times at least: a constant in every lane", *std::min_element(konsts, konsts + kLanes));
+  Happened("cycles in which every bank is written", all_write);
+  Happened("wrong guesses older than the one that is known", takeovers);
+  Happened("wrong guesses younger than the one that is known", ignored);
+  Happened("wrong guesses in X in the cycle of a flush", flushed_branch);
+  Happened("JALR guessed right", jalr_right);
+  Happened("JALR guessed wrong, mostly by one bit", jalr_near);
+  return Finish(dut, "registers, ALUs and branches");
 }
