@@ -1051,7 +1051,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
   /* verilator lint_on UNUSEDSIGNAL */
   logic [63:0]   csr_vl, csr_vstart, csr_vset_vl;
   logic [63:0]   vec_scalar;
-  logic          vec_illegal, vec_align_bad;
+  logic          vec_illegal;
   logic          ex_vstart0_op;  // illegal when vstart != 0
   logic [2:0]    vec_wlmul;
   logic [63:0]   vset_avl, vset_vtype_raw, vec_vlmax;
@@ -1186,86 +1186,22 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
     endcase
     vec_vlmax = group_bits >> (csr_vtype[5:3] + 3'd3);
   end
-  // Per-class group geometry for legality and write width.
-  // vmv.s.x / vmv.x.s / vcpop / vfirst touch one register or
-  // a scalar, so group rules do not apply; vmv<nr>r.v copies
-  // whole registers independent of vtype (legal even with
-  // vill set) and is handled by its own alignment rule.
-  logic ex_is_wide, ex_is_narrow, ex_is_mask_dest;
-  logic signed [3:0] ex_lmul_log2, ex_vd_log2, ex_vs2_log2, ex_vs1_log2;
-  assign ex_is_wide =
-      ((idex_ctrl_q.bext_op >= VOP_WADD) &&
-       (idex_ctrl_q.bext_op <= VOP_WMACCUS)) ||
-      (idex_ctrl_q.bext_op == VOP_FBINW) ||
-      (idex_ctrl_q.bext_op == VOP_FMACCW) ||
-      ((idex_ctrl_q.bext_op == VOP_FCVT) &&
-       (idex_imm_q[4:0] >= 5'd8) && (idex_imm_q[4:0] < 5'd16));
-  assign ex_is_narrow =
-      ((idex_ctrl_q.bext_op >= VOP_NSRL) &&
-       (idex_ctrl_q.bext_op <= VOP_NCLIPU)) ||
-      ((idex_ctrl_q.bext_op == VOP_FCVT) &&
-       (idex_imm_q[4:0] >= 5'd16));
-  assign ex_is_mask_dest = (idex_ctrl_q.bext_op == VOP_MADC) ||
-      (idex_ctrl_q.bext_op == VOP_MSBC) ||
-      ((idex_ctrl_q.bext_op >= VOP_CMPEQ) &&
-       (idex_ctrl_q.bext_op <= VOP_CMPGT)) ||
-      (idex_ctrl_q.bext_op == VOP_MLOG) ||
-      (idex_ctrl_q.bext_op == VOP_MSBIT) ||
-      (idex_ctrl_q.bext_op == VOP_FCMP);
-  always_comb begin
-    logic signed [3:0] mvr_log2;
-    unique case (csr_vtype[2:0])
-      3'd5: ex_lmul_log2 = -4'sd3;
-      3'd6: ex_lmul_log2 = -4'sd2;
-      3'd7: ex_lmul_log2 = -4'sd1;
-      default: ex_lmul_log2 = 4'(signed'({1'b0, csr_vtype[2:0]}));
-    endcase
-    mvr_log2 = (idex_instr_q[19:15] == 5'd1) ? 4'sd1 :
-               (idex_instr_q[19:15] == 5'd3) ? 4'sd2 :
-               (idex_instr_q[19:15] == 5'd7) ? 4'sd3 : 4'sd0;
-    if (idex_ctrl_q.bext_op == VOP_MVR) begin
-      ex_vd_log2 = mvr_log2;
-      ex_vs2_log2 = mvr_log2;
-    end else if (ex_is_wide) begin
-      ex_vd_log2 = ex_lmul_log2 + 4'sd1;
-      ex_vs2_log2 = ((idex_ctrl_q.bext_op == VOP_WADDW) ||
-                     (idex_ctrl_q.bext_op == VOP_WADDUW) ||
-                     (idex_ctrl_q.bext_op == VOP_WSUBW) ||
-                     (idex_ctrl_q.bext_op == VOP_WSUBUW) ||
-                     ((idex_ctrl_q.bext_op == VOP_FBINW) &&
-                      idex_imm_q[7]))
-                    ? (ex_lmul_log2 + 4'sd1) : ex_lmul_log2;
-    end else if (ex_is_narrow) begin
-      ex_vd_log2 = ex_lmul_log2;
-      ex_vs2_log2 = ex_lmul_log2 + 4'sd1;
-    end else if (ex_is_mask_dest ||
-                 (idex_ctrl_q.bext_op == VOP_RED) ||
-                 (idex_ctrl_q.bext_op == VOP_WRED) ||
-                 (idex_ctrl_q.bext_op == VOP_FRED) ||
-                 (idex_ctrl_q.bext_op == VOP_FWRED)) begin
-      ex_vd_log2 = -4'sd3;  // single register: no constraint
-      // Mask-register sources (logicals, vmsbf family) are
-      // single registers; data sources use the full group.
-      ex_vs2_log2 = ((idex_ctrl_q.bext_op == VOP_MLOG) ||
-                     (idex_ctrl_q.bext_op == VOP_MSBIT))
-                    ? -4'sd3 : ex_lmul_log2;
-    end else if (idex_ctrl_q.bext_op == VOP_IOTA) begin
-      ex_vd_log2 = ex_lmul_log2;
-      ex_vs2_log2 = -4'sd3;  // vs2 is a mask register
-    end else if (idex_ctrl_q.bext_op == VOP_EXT) begin
-      ex_vd_log2 = ex_lmul_log2;
-      // imm[2:1]: 01=/8, 10=/4, 11=/2
-      ex_vs2_log2 = ex_lmul_log2 -
-                    (4'sd4 - 4'(signed'({2'b00, idex_imm_q[2:1]})));
-    end else begin
-      ex_vd_log2 = ex_lmul_log2;
-      ex_vs2_log2 = ex_lmul_log2;
-    end
-    ex_vs1_log2 = (idex_ctrl_q.bext_op == VOP_GATHEREI16)
-        ? (ex_lmul_log2 + 4'sd1 -
-           4'(signed'({1'b0, csr_vtype[5:3]})))
-        : ex_lmul_log2;
-  end
+  // Legality, judged in EX (ex_vstart0_op: see vec_ex_stall).
+  slop_vlegal u_vlegal (
+      .ctrl_i    (idex_ctrl_q),
+      .instr_i   (idex_instr_q),
+      .imm_i     (idex_imm_q[7:0]),
+      .rd_i      (idex_rd_q),
+      .vill_i    (csr_vtype[63]),
+      .sew_i     (csr_vtype[5:3]),
+      .lmul_i    (csr_vtype[2:0]),
+      .vstart_i  (csr_vstart),
+      .vs_i      (csr_vec_vs),
+      .fs_i      (csr_fs),
+      .frm_i     (csr_frm),
+      .illegal_o (vec_illegal),
+      .vstart0_o (ex_vstart0_op)
+  );
   // RVV vector-scalar FP operand: with SEW=32 an f register that
   // does not hold a NaN-boxed single is read as the canonical NaN
   // (RVV 1.0 sec. 13 / "NaN boxing"), for every .vf form, including
@@ -1275,198 +1211,10 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
   assign vec_frs1 = ((csr_vtype[5:3] == 3'd2) &&
                      (ex_frs1[63:32] != 32'hffff_ffff))
                     ? 64'hffff_ffff_7fc0_0000 : ex_frs1;
-  // Register-number bits inside a group of 2^log2n registers
-  // (none for a single register or a fractional group).
-  function automatic logic [4:0] grp_mask(input logic signed [3:0] log2n);
-    grp_mask = (log2n == 4'sd1) ? 5'b00001 :
-               (log2n == 4'sd2) ? 5'b00011 :
-               (log2n >= 4'sd3) ? 5'b00111 : 5'b00000;
-  endfunction
-  function automatic logic align_bad(
-      input logic [4:0] regno, input logic signed [3:0] log2n);
-    align_bad = |(regno & grp_mask(log2n));
-  endfunction
-  // viota.m: vs2 inside the vd group breaks the overlap rule
-  // (RVV 1.0 sec. 15.8 / 5.2: reserved); trapped, as Spike does.
-  // vd is LMUL-aligned here (else illegal anyway), so vs2 is in
-  // the group iff it equals vd above the in-group bits.
-  logic ex_iota_overlap;
-  assign ex_iota_overlap = (idex_ctrl_q.bext_op == VOP_IOTA) &&
-      (((idex_instr_q[24:20] ^ idex_rd_q) & ~grp_mask(ex_lmul_log2)) == 5'd0);
-  // Instructions that raise illegal-instruction when vstart != 0
-  // (RVV 1.0): reductions (sec. 14), vcpop.m, vfirst.m, vmsbf.m,
-  // vmsif.m, vmsof.m (15.2-15.6), viota.m (15.8), vcompress.vm
-  // (16.5). Held in EX while a vector load/store is in MEM (see
-  // vec_ex_stall) so the check sees the vstart it leaves behind.
-  assign ex_vstart0_op = (idex_ctrl_q.bext_op == VOP_RED) ||
-      (idex_ctrl_q.bext_op == VOP_WRED) ||
-      (idex_ctrl_q.bext_op == VOP_FRED) ||
-      (idex_ctrl_q.bext_op == VOP_FWRED) ||
-      (idex_ctrl_q.bext_op == VOP_CPOP) ||
-      (idex_ctrl_q.bext_op == VOP_FIRST) ||
-      (idex_ctrl_q.bext_op == VOP_MSBIT) ||
-      (idex_ctrl_q.bext_op == VOP_IOTA) ||
-      (idex_ctrl_q.bext_op == VOP_COMPRESS);
-  assign vec_align_bad =
-      (idex_ctrl_q.bext_op != VOP_MVSX) &&
-      (idex_ctrl_q.bext_op != VOP_MVXS) &&
-      (idex_ctrl_q.bext_op != VOP_FMVFS) &&
-      (idex_ctrl_q.bext_op != VOP_CPOP) &&
-      (idex_ctrl_q.bext_op != VOP_FIRST) &&
-      !(idex_ctrl_q.mem_read || idex_ctrl_q.mem_write) &&
-      (align_bad(idex_rd_q, ex_vd_log2) ||
-       // vs2/vs1 group fields (vs1 only in VV form; the vs2
-       // slot holds a stride/index group for LS, excluded)
-       align_bad(idex_instr_q[24:20], ex_vs2_log2) ||
-       ((idex_ctrl_q.fpu_aux == VFORM_VV) &&
-        (idex_ctrl_q.bext_op != VOP_RED) &&
-        (idex_ctrl_q.bext_op != VOP_WRED) &&
-        (idex_ctrl_q.bext_op != VOP_FRED) &&
-        (idex_ctrl_q.bext_op != VOP_FWRED) &&
-        (idex_ctrl_q.bext_op != VOP_EXT) &&
-        (idex_ctrl_q.bext_op != VOP_MSBIT) &&
-        (idex_ctrl_q.bext_op != VOP_MLOG) &&
-        (idex_ctrl_q.bext_op != VOP_COMPRESS) &&
-        (idex_ctrl_q.bext_op != VOP_IOTA) &&
-        // FCVT/FUNARY carry a sub-op in the vs1 field, not
-        // a register group.
-        (idex_ctrl_q.bext_op != VOP_FCVT) &&
-        (idex_ctrl_q.bext_op != VOP_FUNARY) &&
-        (idex_ctrl_q.bext_op != VOP_ID) &&
-        (idex_ctrl_q.bext_op != VOP_MVR) &&
-        align_bad(idex_instr_q[19:15], ex_vs1_log2)) ||
-       // Masked destination may not overlap the v0 register,
-       // except mask-register destinations (compares and
-       // friends), which may write v0 under its own mask.
-       (idex_ctrl_q.vec_rd && !idex_instr_q[25] &&
-        !ex_is_mask_dest &&
-        // Reductions write a single element and may target
-        // v0 under a mask.
-        (idex_ctrl_q.bext_op != VOP_RED) &&
-        (idex_ctrl_q.bext_op != VOP_WRED) &&
-        (idex_ctrl_q.bext_op != VOP_FRED) &&
-        (idex_ctrl_q.bext_op != VOP_FWRED) &&
-        (idex_ctrl_q.bext_op != VOP_ADC) &&
-        (idex_ctrl_q.bext_op != VOP_SBC) &&
-        (idex_ctrl_q.bext_op != VOP_MERGE) &&
-        (idex_ctrl_q.bext_op != VOP_MADC) &&
-        (idex_ctrl_q.bext_op != VOP_MSBC) &&
-        (idex_rd_q < (5'd1 << ((ex_vd_log2 < 0) ? 3'd0
-                                                : ex_vd_log2[2:0])))));
-  // Widening needs SEW < ELEN and LMUL < 8; narrowing needs
-  // 2*LMUL <= 8; extends need SEW >= 8*ratio.
-  logic ex_vec_bad;
-  assign ex_vec_bad =
-      (ex_is_wide && ((csr_vtype[5:3] == 3'd3) ||
-                      (ex_lmul_log2 == 4'sd3))) ||
-      // Widening reductions: 2*SEW dest, any LMUL.
-      (((idex_ctrl_q.bext_op == VOP_WRED) ||
-        (idex_ctrl_q.bext_op == VOP_FWRED)) &&
-       (csr_vtype[5:3] == 3'd3)) ||
-      (ex_is_narrow && ((csr_vtype[5:3] == 3'd3) ||
-                        (ex_lmul_log2 == 4'sd3))) ||
-      ((idex_ctrl_q.bext_op == VOP_EXT) &&
-       (4'(signed'({1'b0, csr_vtype[5:3]})) <
-        (4'sd4 - 4'(signed'({2'b00, idex_imm_q[2:1]})))));
-  // FP vector legality (stage 9): FS must be enabled, SEW
-  // must name a supported FP width (32/64; no Zvfh/Zvfhmin),
-  // and rounding forms need a legal dynamic frm. FPU op codes
-  // ride in imm[4:0]: ADD/SUB/MUL/DIV are 0..3. At SEW=16 the
-  // int16 <-> f32 conversions are defined by Zve32f/Zve64d
-  // (their FP operand is EEW=32): vfwcvt.f.xu.v / f.x.v (sub-op
-  // 10/11) and vfncvt.xu.f.w / x.f.w / rtz.xu.f.w / rtz.x.f.w
-  // (16/17/22/23).
-  logic ex_fp_vec, ex_fp_rounds, ex_fp_bad, ex_fp_cvt16;
-  assign ex_fp_cvt16 = (csr_vtype[5:3] == 3'd1) &&
-      (idex_ctrl_q.bext_op == VOP_FCVT) &&
-      ((idex_imm_q[4:1] == 4'b0101) ||
-       (idex_imm_q[4:1] == 4'b1000) ||
-       (idex_imm_q[4:1] == 4'b1011));
-  assign ex_fp_vec =
-      ((idex_ctrl_q.bext_op >= VOP_FBIN) &&
-       (idex_ctrl_q.bext_op <= VOP_FMVFS)) ||
-      (idex_ctrl_q.vec && idex_ctrl_q.fp_rs1 &&
-       !idex_ctrl_q.mem_read && !idex_ctrl_q.mem_write);
-  assign ex_fp_rounds =
-      (((idex_ctrl_q.bext_op == VOP_FBIN) ||
-        (idex_ctrl_q.bext_op == VOP_FBINW)) &&
-       (idex_imm_q[4:0] <= 5'd3)) ||
-      (idex_ctrl_q.bext_op == VOP_FMACC) ||
-      (idex_ctrl_q.bext_op == VOP_FMACCW) ||
-      ((idex_ctrl_q.bext_op == VOP_FUNARY) &&
-       (idex_imm_q[1:0] != 2'd1)) ||
-      (((idex_ctrl_q.bext_op == VOP_FRED) ||
-        (idex_ctrl_q.bext_op == VOP_FWRED)) &&
-       (idex_imm_q[1:0] < 2'd2)) ||
-      ((idex_ctrl_q.bext_op == VOP_FCVT) &&
-       (idex_imm_q[2:0] < 3'd6));
-  assign ex_fp_bad = ex_fp_vec &&
-      ((csr_fs == 2'b00) || ((csr_vtype[5:3] < 3'd2) && !ex_fp_cvt16) ||
-       (ex_fp_rounds && (csr_frm > 3'd4)));
   // vmv<nr>r.v register count (log2) for the vector unit.
   assign vec_wlmul = (idex_instr_q[19:15] == 5'd1) ? 3'd1 :
                      (idex_instr_q[19:15] == 5'd3) ? 3'd2 :
                      (idex_instr_q[19:15] == 5'd7) ? 3'd3 : 3'd0;
-  // Vector LS legality in EX, by class (bext_op = VLS_*):
-  // data EMUL in [1/8, 8] with group alignment; masked loads
-  // may not overwrite v0. For indexed forms funct3 is the
-  // index EEW and the data EEW is SEW; whole-register forms
-  // align to the register count and must be unmasked.
-  logic [2:0] ex_eew_code;
-  logic signed [3:0] ex_emul_log2, ex_idx_emul_log2;
-  logic ex_vls_bad;
-  assign ex_eew_code = (idex_ctrl_q.funct3 == 3'b000) ? 3'd0 :
-                       (idex_ctrl_q.funct3 == 3'b101) ? 3'd1 :
-                       (idex_ctrl_q.funct3 == 3'b110) ? 3'd2 : 3'd3;
-  always_comb begin
-    ex_emul_log2 = (idex_ctrl_q.bext_op == VLS_INDEXED)
-        ? ex_lmul_log2
-        : (4'(signed'({1'b0, ex_eew_code})) -
-           4'(signed'({1'b0, csr_vtype[5:3]})) + ex_lmul_log2);
-    ex_idx_emul_log2 = 4'(signed'({1'b0, ex_eew_code})) -
-                       4'(signed'({1'b0, csr_vtype[5:3]})) +
-                       ex_lmul_log2;
-  end
-  always_comb begin
-    logic signed [3:0] whole_log2;
-    whole_log2 = (idex_instr_q[31:29] == 3'd1) ? 4'sd1 :
-                 (idex_instr_q[31:29] == 3'd3) ? 4'sd2 :
-                 (idex_instr_q[31:29] == 3'd7) ? 4'sd3 : 4'sd0;
-    if (idex_ctrl_q.bext_op == VLS_MASK) begin
-      ex_vls_bad = !idex_instr_q[25];  // vlm/vsm are unmasked-only
-    end else if (idex_ctrl_q.bext_op == VLS_WHOLE) begin
-      ex_vls_bad = !idex_instr_q[25] ||
-                   align_bad(idex_rd_q, whole_log2);
-    end else begin
-      ex_vls_bad = (ex_emul_log2 > 4'sd3) ||
-          (ex_emul_log2 < -4'sd3) ||
-          // Segment span NFIELDS*EMUL must not exceed 8 regs.
-          ((idex_instr_q[31:29] != 3'd0) &&
-           (({1'b0, idex_instr_q[31:29]} + 4'd1) <<
-            ((ex_emul_log2 < 0) ? 3'd0 : ex_emul_log2[2:0])) > 5'd8) ||
-          align_bad(idex_rd_q, ex_emul_log2) ||
-          ((idex_ctrl_q.bext_op == VLS_INDEXED) &&
-           ((ex_idx_emul_log2 > 4'sd3) ||
-            (ex_idx_emul_log2 < -4'sd3) ||
-            align_bad(idex_instr_q[24:20], ex_idx_emul_log2))) ||
-          (idex_ctrl_q.mem_read && !idex_instr_q[25] &&
-           (idex_rd_q < (5'd1 << ((ex_emul_log2 < 0) ? 3'd0
-                                                     : ex_emul_log2[2:0]))));
-    end
-  end
-  assign vec_illegal = idex_ctrl_q.vec &&
-      ((csr_vec_vs == 2'b00) ||
-       // vmv<nr>r.v and whole-register transfers are legal
-       // even with vill set.
-       (!idex_ctrl_q.vset && csr_vtype[63] &&
-        (idex_ctrl_q.bext_op != VOP_MVR) &&
-        (idex_ctrl_q.bext_op != VLS_WHOLE)) ||
-       (!idex_ctrl_q.vset && vec_align_bad) ||
-       (!idex_ctrl_q.vset && ex_vec_bad) ||
-       (!idex_ctrl_q.vset && ex_fp_bad) ||
-       (!idex_ctrl_q.vset && ex_iota_overlap) ||
-       (!idex_ctrl_q.vset && ex_vstart0_op && (csr_vstart != 64'd0)) ||
-       ((idex_ctrl_q.mem_read || idex_ctrl_q.mem_write) && ex_vls_bad));
   assign vset_avl = (idex_ctrl_q.fpu_aux == 2'd1)
       ? {59'd0, idex_instr_q[19:15]} : ex_rs1;
   assign vset_vtype_raw = (idex_ctrl_q.fpu_aux == 2'd0)
