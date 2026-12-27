@@ -2015,7 +2015,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
       .rst_ni        (rst_ni),
       .boot_pc_i     (boot_pc_i),
       .go_i          (!freeze && !mem_stall),
-      .room1_i       (!rem1),
+      .room1_i       (Dual ? !rem1 : !rem0),   // without lane 1 only the older entry is used
       .room2_i       (!rem0),
       .give1_o       (if_give1),
       .instr1_o      (fetch1),
