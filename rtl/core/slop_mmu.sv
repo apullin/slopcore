@@ -38,7 +38,7 @@ module slop_mmu #(
     input  wire        sum_i,
     input  wire        mxr_i,
     input  wire        flush_i,        // SFENCE commits: clear TLB + walk
-    input  wire        abort_i,        // trap taken: kill walk + fault state
+    input  wire        abort_i,        // trap or satp write: kill walk + fault state
     // Fetch lookup (priv = current privilege, access = execute)
     input  wire [63:0] if_va_i,
     input  wire [1:0]  if_priv_i,
@@ -222,19 +222,13 @@ module slop_mmu #(
   // ------------------------------------------------------------
   // Lookups
   // ------------------------------------------------------------
-  // Recorded walk fault (held until the core consumes it; killed
-  // by abort/flush, and only ever matched against the faulting VA).
-  logic        wf_valid_q, wf_is_data_q, wf_page_q;
-  logic [63:0] wf_va_q;
-
   logic        if_trans, d_trans;
   assign if_trans = satp_sv39 && (if_priv_i != 2'b11);
   assign d_trans  = satp_sv39 && (d_priv_i != 2'b11);
 
   // A port's verdict for one access (FPGA_TIMING; fault gated by
   // valid): main's fetch and data port logic as a function of a
-  // lookup, the port (data) choosing which recorded walk fault
-  // applies.
+  // lookup and of whether the recorded walk fault is this access's.
   typedef struct packed {
     logic [63:0] pa;
     logic        ok, fault, page;
@@ -242,7 +236,7 @@ module slop_mmu #(
 
   /* verilator lint_off UNUSEDSIGNAL */  // only the PA fields of .e are read
   function automatic dres_t port_result(
-      input logic [63:0] va, input logic valid, input logic data,
+      input logic [63:0] va, input logic valid, input logic wf,
       input logic trans, input lookup_t lk);
     dres_t r;
     r.pa = va;
@@ -253,7 +247,7 @@ module slop_mmu #(
       r.ok = 1'b1;
     end else if (!canonical(va)) begin
       r.fault = valid;
-    end else if (wf_valid_q && (wf_is_data_q == data) && (wf_va_q == va)) begin
+    end else if (wf) begin
       // A recorded walk fault supersedes a stale TLB hit that
       // triggered the re-walk (a store with D=0 whose PTE changed).
       r.fault = valid;
@@ -284,6 +278,16 @@ module slop_mmu #(
   logic [1:0]  req_acc_q, req_priv_q, level_q;
   logic [15:0] req_asid_q;
   logic [63:0] pte_addr_q, pte_q;
+
+  // Recorded walk fault: the last walk ended in one, and req_* still
+  // hold what it was for (the next walk drops the record). It is held
+  // until the core consumes it, killed by abort/flush, and reported
+  // only for the access it was found for: the same VA and, for a
+  // fetch, the same privilege and ASID, because an xRET can go to the
+  // very address IF was already fetching (#231).
+  logic        wf_valid_q, wf_page_q, wf_if;
+  assign wf_if = wf_valid_q && !req_is_data_q && (req_va_q == if_va_i) &&
+                 (req_priv_q == if_priv_i) && (req_asid_q == satp_asid);
 
   assign walk_req_o = (state_q != W_IDLE);
   assign walk_addr_o = pte_addr_q;
@@ -392,7 +396,7 @@ module slop_mmu #(
     /* verilator lint_on UNUSEDSIGNAL */
     assign if_lk = lookup_1h(if_va_i, satp_asid, if_priv_i, 2'd2, sum_i, mxr_i);
     assign ctx = {if_priv_i, satp_i[63:60], satp_asid};
-    assign if_res = port_result(if_va_i, 1'b1, 1'b0, if_trans, if_lk);
+    assign if_res = port_result(if_va_i, 1'b1, wf_if, if_trans, if_lk);
     assign ichg_d = flush_i || abort_i ||
                     ((state_q != W_IDLE) && walk_grant_i);
     always_ff @(posedge clk_i or negedge rst_ni) begin
@@ -462,7 +466,7 @@ module slop_mmu #(
         if_ok_o = 1'b1;
       end else if (!canonical(if_va_i)) begin
         if_fault_o = 1'b1;
-      end else if (wf_valid_q && !wf_is_data_q && (wf_va_q == if_va_i)) begin
+      end else if (wf_if) begin
         // A recorded walk fault supersedes a stale TLB hit that
         // triggered the re-walk.
         if_fault_o = 1'b1;
@@ -500,8 +504,8 @@ module slop_mmu #(
     /* verilator lint_on UNUSEDSIGNAL */
     assign dl_acc = dl_write_i ? 2'd1 : 2'd0;
     assign d_lk = lookup_1h(dl_va_i, satp_asid, d_priv_i, dl_acc, sum_i, mxr_i);
-    assign dl_res = port_result(dl_va_i, 1'b1, 1'b1, d_trans, d_lk);
-    assign dl_wf = wf_valid_q && wf_is_data_q && (wf_va_q == dl_va_i);
+    assign dl_res = port_result(dl_va_i, 1'b1, dl_wf, d_trans, d_lk);
+    assign dl_wf = wf_valid_q && req_is_data_q && (req_va_q == dl_va_i);
     // Every TLB write and every walk fault is on a walker grant.
     assign chg_d = flush_i || abort_i ||
                    ((state_q != W_IDLE) && walk_grant_i);
@@ -538,8 +542,8 @@ module slop_mmu #(
     logic    mt_wf_q, mt_mem_q, wf_mem;
     assign dl_ref = lookup_idx(dl_va_i, satp_asid, d_priv_i, dl_acc, sum_i, mxr_i);
     assign s_lk = lookup_idx(d_va_i, satp_asid, d_priv_i, d_acc, sum_i, mxr_i);
-    assign s_res = port_result(d_va_i, 1'b1, 1'b1, d_trans, s_lk);
-    assign wf_mem = wf_valid_q && wf_is_data_q && (wf_va_q == d_va_i);
+    assign s_res = port_result(d_va_i, 1'b1, wf_mem, d_trans, s_lk);
+    assign wf_mem = wf_valid_q && req_is_data_q && (req_va_q == d_va_i);
     always_ff @(posedge clk_i) begin
       if (dl_ld_i) begin
         mt_wf_q <= dl_wf;
@@ -569,7 +573,7 @@ module slop_mmu #(
         d_ok_o = 1'b1;
       end else if (!canonical(d_va_i)) begin
         d_fault_o = d_valid_i;
-      end else if (wf_valid_q && wf_is_data_q && (wf_va_q == d_va_i)) begin
+      end else if (wf_valid_q && req_is_data_q && (req_va_q == d_va_i)) begin
         d_fault_o = d_valid_i;
         d_fault_page_o = wf_page_q;
       end else if (f[5]) begin
@@ -617,9 +621,7 @@ module slop_mmu #(
       level_q <= 2'd0;
       pte_addr_q <= 64'd0;
       pte_q <= 64'd0;
-      wf_is_data_q <= 1'b0;
       wf_page_q <= 1'b1;
-      wf_va_q <= 64'd0;
       for (int i = 0; i < 32; i++) tlb_q[i] <= '0;
     end else if (flush_i || abort_i) begin
       state_q <= W_IDLE;
@@ -629,13 +631,12 @@ module slop_mmu #(
       end
     end else begin
       // A recorded fault lives only while its port still presents
-      // the faulting VA; anything else would negative-cache it. A
+      // the faulting access; anything else would negative-cache it. A
       // data fault also ends with its instruction (d_done_i): after a
       // fault-only-first trim, which does not trap, the next one can
       // present the same VA in another translation context.
       if (wf_valid_q &&
-          ((wf_is_data_q && (d_done_i || (d_va_i != wf_va_q))) ||
-           (!wf_is_data_q && (if_va_i != wf_va_q)))) begin
+          (req_is_data_q ? (d_done_i || (d_va_i != req_va_q)) : !wf_if)) begin
         wf_valid_q <= 1'b0;
       end
       unique case (state_q)
@@ -677,9 +678,7 @@ module slop_mmu #(
               // Implicit-access PMP denial, or a page fault.
               state_q <= W_IDLE;
               wf_valid_q <= 1'b1;
-              wf_is_data_q <= req_is_data_q;
               wf_page_q <= walk_pmp_allow_i;
-              wf_va_q <= req_va_q;
             end else if (!pte_leaf) begin
               level_q <= level_q - 2'd1;
               pte_addr_q <= pte_addr(walk_rdata_i[53:10], req_va_q,
@@ -699,9 +698,7 @@ module slop_mmu #(
             state_q <= W_IDLE;
             if (!walk_pmp_allow_i) begin
               wf_valid_q <= 1'b1;
-              wf_is_data_q <= req_is_data_q;
               wf_page_q <= 1'b0;
-              wf_va_q <= req_va_q;
             end else begin
               // Rebuild the fill entry from the stored PTE.
               tlb_q[fill_idx].valid <= 1'b1;

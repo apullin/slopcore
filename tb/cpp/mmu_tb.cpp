@@ -34,8 +34,8 @@ constexpr uint64_t kRootPa = 0x10000;   // root table (ppn 0x10)
 constexpr uint64_t kL1Pa = 0x11000;
 constexpr uint64_t kL0Pa = 0x12000;
 uint64_t Pte(uint64_t pa, uint64_t flags) { return (pa >> 2) | flags; }
-uint64_t Satp(uint16_t asid) {
-  return (8ull << 60) | (uint64_t(asid) << 44) | (kRootPa >> 12);
+uint64_t Satp(uint16_t asid, uint64_t root = kRootPa) {
+  return (8ull << 60) | (uint64_t(asid) << 44) | (root >> 12);
 }
 }  // namespace
 
@@ -347,6 +347,48 @@ int main(int argc, char** argv) {
   CHECK(d->d_ok_o && d->d_pa_o == 0x2a000ull);
   d->d_valid_i = 0;
   CHECK(xlate_if(0x408000ull, 1, &pa) == 0 && pa == 0x29000ull);
+
+  // The privilege or satp changes while the fetch VA stays (#231: an
+  // xRET or a satp write at the end of a page). A fetch walk started n
+  // cycles before, still running or already ended in a fault, counts
+  // only for the context it started in.
+  const uint64_t kRootB = 0x14000, kL1B = 0x15000, kL0B = 0x16000;
+  wr64(kRootB + 0 * 8, Pte(kL1B, kV));
+  wr64(kL1B + 2 * 8, Pte(kL0B, kV));
+  wr64(kL0B + 8 * 8, Pte(0x2b000, kV | kX | kA | kD));
+  wr64(kL0B + 10 * 8, Pte(0x2c000, kV | kX | kA | kD));
+  auto fetch_ahead = [&](uint64_t va, int cycles) {
+    d->satp_i = Satp(0);
+    flush_tlb();
+    d->if_va_i = va;
+    d->if_priv_i = 1;
+    for (int i = 0; i < cycles; ++i) tick();
+    d->eval();
+  };
+  for (int n = 0; n < 10; ++n) {
+    // S reads ahead into a U page, then U runs it.
+    fetch_ahead(0x401000ull, n);
+    CHECK(n < 8 || d->if_fault_o);
+    CHECK(xlate_if(0x401000ull, 0, &pa) == 0 && pa == 0x21000ull);
+    // Not mapped here, mapped in the space of ASID 1; and back.
+    fetch_ahead(0x40a000ull, n);
+    CHECK(n < 8 || d->if_fault_o);
+    d->satp_i = Satp(1, kRootB);
+    CHECK(xlate_if(0x40a000ull, 1, &pa) == 0 && pa == 0x2c000ull);
+    d->satp_i = Satp(0);
+    CHECK(xlate_if(0x40a000ull, 1, &pa) == 1);
+    // Mapped in both: the TLB entry belongs to the old ASID.
+    fetch_ahead(0x408000ull, n);
+    d->satp_i = Satp(1, kRootB);
+    CHECK(xlate_if(0x408000ull, 1, &pa) == 0 && pa == 0x2b000ull);
+    d->satp_i = Satp(0);
+    CHECK(xlate_if(0x408000ull, 1, &pa) == 0 && pa == 0x29000ull);
+    // The same ASID with another root: the core sends an abort.
+    fetch_ahead(0x40a000ull, n);
+    consume_fault();
+    d->satp_i = Satp(0, kRootB);
+    CHECK(xlate_if(0x40a000ull, 1, &pa) == 0 && pa == 0x2c000ull);
+  }
 
   d->final();
   if (cov_path != nullptr) context.coveragep()->write(cov_path);
