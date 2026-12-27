@@ -1,0 +1,18 @@
+/* The F2 board with 128 MiB of RAM and a disk of 32 MiB, for a simulated boot. */
+/include/ "slop.dtsi"
+/ {
+	chosen {
+		bootargs = "console=ttyS0,115200 earlycon=sbi root=/dev/pmem0 rootfstype=ext4 rw rootwait no4lvl cryptomgr.notests loglevel=6";
+	};
+	cpus {
+		timebase-frequency = <62500000>;
+	};
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x0 0x80000000 0x0 0x08000000>;
+	};
+	pmem@c80000000 {
+		compatible = "pmem-region";
+		reg = <0xc 0x80000000 0x0 0x02000000>;
+	};
+};

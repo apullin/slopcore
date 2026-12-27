@@ -186,15 +186,17 @@ void slop_cosim_exit(int code) {
 int main(int argc, char** argv) {
   AxiConfig cfg;
   std::vector<std::string> pos;
+  std::vector<char*> raw;
   for (int i = 1; i < argc; ++i) {
     if (const int n = cfg.Parse(argc, argv, i)) i += n - 1;
+    else if (std::string(argv[i]) == "--") { raw.assign(argv + i, argv + argc + 1); break; }
     else pos.push_back(argv[i]);
   }
-  if (pos.size() != 2) {
+  if (raw.empty() && pos.size() != 2) {
     std::fprintf(stderr, "usage: %s PROGRAM DISK_KIB [--axi-...]\n", argv[0]);
     return 2;
   }
-  disk_kib = uint32_t(std::stoul(pos[1]));
+  if (raw.empty()) disk_kib = uint32_t(std::stoul(pos[1]));
   setenv("SLOP_LOCK_DIR", "/nonexistent", 1);  // this FPGA is ours alone
   ram.AddRegion(0, kDdrSize);
   ram.AddRegion(kDdrSize, kHbmSize);
@@ -203,6 +205,12 @@ int main(int argc, char** argv) {
   Harness harness(&axi, 1000000000);
   h = &harness;
   for (int i = 0; i < 8; ++i) h->Tick();
+  if (!raw.empty()) {
+    if (setjmp(exit_jmp) == 0) exit_code = slop_host_main(int(raw.size()) - 1, raw.data());
+    std::fflush(stdout);
+    std::fprintf(stderr, "%s, %llu memory writes, %d harness errors\n", axi.Stats().c_str(), (unsigned long long)mem_writes, fails);
+    return fails ? 99 : exit_code;
+  }
   ctrl = h->Rd(R_CTRL);
   h->Check("CTRL after reset (switch off)", ctrl, 0x3u);
   h->Check("CAPS", h->Rd(R_CAPS), L2_KIB << 16 | 0x2u);

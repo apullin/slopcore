@@ -1,0 +1,86 @@
+name: TMP Linux disk with the second-level cache
+"on":
+  push:
+    branches: [tmp-l2-linux]
+permissions:
+  contents: read
+jobs:
+  boot:
+    name: Linux disk (${{ matrix.l2 }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - l2: with
+            args: --l2
+            boots: 1 2
+          - l2: without
+            args: ""
+            boots: 1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y verilator build-essential clang device-tree-compiler gcc-riscv64-linux-gnu gcc-riscv64-unknown-elf qemu-system-misc e2fsprogs
+      - name: Kernel, OpenSBI, device trees, disk
+        run: |
+          mkdir -p build/linux root/sbin root/dev
+          cd build/linux
+          R=https://github.com/bubblebabyboi/slopcore/releases/download/slop-linux-f2-2026-12-26
+          curl -fsSL --retry 5 --remote-name-all $R/{fw_jump.bin,Image,SHA256SUMS}
+          sha256sum -c --ignore-missing --strict SHA256SUMS
+          cd ../..
+          T=tmp/linux-disk
+          dtc -q -i sw/linux/dts -I dts -O dtb -p 4096 -o build/linux/board.dtb $T/board.dts
+          sed 's/<62500000>/<10000000>/' $T/board.dts | dtc -q -i sw/linux/dts -I dts -O dtb -p 4096 -o build/linux/slop-qemu.dtb -
+          riscv64-linux-gnu-gcc -static -O2 -Wall -o root/sbin/init $T/init.c
+          gcc -O2 -Wall -o write_files $T/write_files.c
+          truncate -s 32M disk.ext4
+          mkfs.ext4 -q -F -d root disk.ext4
+          cat > check.sh <<'EOS'
+          #!/bin/bash
+          # check.sh DISK: the file system is clean and has every file, byte for byte
+          set -e
+          e2fsck -fn "$1"
+          rm -rf want got; mkdir want got
+          ./write_files want
+          debugfs -R "rdump /files got" "$1" 2> /dev/null
+          rm got/files/done
+          diff -r want got/files
+          echo "$1: $(ls want | wc -l) files, $(du -sb want | cut -f1) bytes, all equal"
+          EOS
+      - name: The same disk in QEMU first
+        run: |
+          cp disk.ext4 qemu.ext4
+          for i in 1 2; do timeout 600 bash scripts/qemu_slop_boot.sh --disk "$PWD/qemu.ext4" < /dev/null | tee qemu$i.log; done
+          grep -q "48 files written, 0 bad" qemu1.log
+          grep -q "48 files compared, 0 bad" qemu2.log
+          truncate -s 32M qemu.ext4
+          bash check.sh qemu.ext4
+      - name: Build
+        run: |
+          make -C sim BJOBS=4 L2_KIB=1024 ../build/sim/slop_host_tb_l2_1024 \
+            VERILATOR="verilator --threads 2 --compiler clang -MAKEFLAGS CXX=clang++ -MAKEFLAGS LINK=clang++"
+      - name: Boot
+        shell: bash
+        run: |
+          set -o pipefail
+          disk=disk.ext4
+          for i in ${{ matrix.boots }}; do
+            /usr/bin/time -f "%e s" build/sim/slop_host_tb_l2_1024 --axi-lat 38:38 -- slop_host ${{ matrix.args }} --scrub never \
+              --linux --fw build/linux/fw_jump.bin --image build/linux/Image --dtb build/linux/board.dtb \
+              --load 0xC80000000=$disk --save 0xC80000000=saved$i.ext4:32M --timeout 14 2>&1 | tee boot$i.log
+            bash check.sh saved$i.ext4 | tee -a boot$i.log
+            disk=saved$i.ext4
+            grep -aE "LINUX DISK|result:|second-level|core cycles|all equal|^AXI| s$" boot$i.log | sed 's/^/    /' >> "$GITHUB_STEP_SUMMARY"
+          done
+          grep -aq "48 files written, 0 bad" boot1.log
+          [ "${{ matrix.boots }}" = 1 ] || grep -aq "48 files compared, 0 bad" boot2.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-disk-${{ matrix.l2 }}
+          path: "*.log"
