@@ -37,27 +37,31 @@ LUT levels / LUTs, from `make -C sim ooo-levels`:
 | before #189: x only | 64 / 80 / 96 registers, 8 / 12 / 12 snapshots | 7 / 2,196 | 7 / 4,357 | 7 / 4,858 | |
 | Load against stores | 8 stores, 1 load per cycle | 6 / 817 | | | |
 | before #191 | 8 / 12 / 16 stores, 1 / 2 / 2 loads per cycle | 7 / 1,334 | 7 / 5,731 | 8 / 8,201 | |
-| Registers, ALUs and branches | 64 / 80 / 96 registers | 8 / 6,533 | **9** / 14,908 | **9** / 21,618 | |
+| Registers, ALUs and branches | 64 / 80 / 96 registers | 8 / 6,533 | **9** / 14,904 | **9** / 21,629 | |
 | before #189: x registers and ALUs only | 64 / 80 / 96 registers | 8 / 7,090 | 8 / 17,672 | **9** / 26,203 | 8 / 24,847 |
 | Reorder buffer | 32 places | 6 / 1,497 | | | |
 | Slow units, the queue with today's units | queue of 3 | **10** / 6,677 | | | |
 | Memory queue and load pipe | 8 places, 64 pages | 6 / 1,840 | | | |
 | Decode | two groups of two decoded instructions wait | 7 / 2,618 | | | |
 
-LUTs used as RAM are included. The one queue for all lanes, the old rename and the
-old store queue are gone; commit e0c63a6 has them. The one queue handed through 16 bits per instruction, the new queues also the constants
+LUTs used as RAM are included. The circuits in the rows with "before" are gone; commit
+e0c63a6 has them. The command gives only the values for two lanes. For three and four
+lanes the registers and ALUs were measured with `NUM_LANES`, `WINDOW` (48, 64) and
+`NUM_REGS` (80, 96) changed in [`slop_ooo_pkg.sv`](../rtl/ooo/slop_ooo_pkg.sv).
+
+The one queue handed through 16 bits per instruction, the new queues also the constants
 (153 bits), and it knew nothing of f registers. Its size of 16 for three lanes is
 mapped with a simpler script, because the usual one fails on it. That script gave one
 level more for the queue of 16 for four lanes, so 8 may be one too many here.
 
 **What this says.** With two lanes every circuit but the slow units, measured
-alone, stays within the 7 to 8 levels that 300 MHz allows. Together with the queues, reading the registers
-[may take 9](#registers-alus-and-branches). With three or four lanes the ALU loop
-has 9 by itself. Two things brought the first version with four lanes to 8. One was
-to build the four lanes as two pairs, which also made the one queue a third smaller.
-The other was to give shift-and-add (`sh1add` to `sh3add`, `add.uw`) a second cycle.
-The smaller queues save LUTs but hardly any levels, so there is no reason to give up
-speed for them.
+alone, stays within the 7 to 8 levels that 300 MHz allows. Joined, the ALU loop keeps
+its 8, but [a load that wakes the queues has 9](#registers-alus-and-branches). With three
+or four lanes the ALU loop has 9 by itself. Two things brought the first version with
+four lanes to 8. One was to build the four lanes as two pairs, which also made the one
+queue a third smaller. The other was to give shift-and-add (`sh1add` to `sh3add`,
+`add.uw`) a second cycle. The smaller queues save LUTs but hardly any levels, so there
+is no reason to give up speed for them.
 
 **What a level is.** One step through a LUT, the FPGA's basic logic cell, on
 the longest way from one register to the next. Reading a small RAM counts as
@@ -197,11 +201,17 @@ guess is right is seen without adding (Cortadella and Llaberia, 1992), so it tak
 longer than any other branch. A wrong guess sends fetch elsewhere in the next cycle,
 unless an older one has done so already.
 
-**In the core it may be 9 levels.** The registers in front of this circuit stand for
-the LUT RAM of the queues. With that RAM in front (a scratch copy, not in git) Yosys
-counts 9 levels, and the longest way is then reading the registers, not the ALU loop.
-With trivial ALUs in the same copy, that way has 6. So Yosys probably gives levels
-away there, but only place and route can tell.
+**Behind the real queues it stays at 8 levels.** The registers in front of this circuit
+stand for the queues. Joined with the ALU queues, the slow queue without its units, the
+memory queue with its load pipe and the store queue (a scratch copy, not in git), the
+longest way to an operand is still the ALU loop. The slow queue has to stay as it is for
+that. It reads through the ports of ALU 1 and keeps its instructions in registers. With
+LUT RAM there Yosys counts 9 levels for reading the registers.
+
+**The longest way of the joined blocks has 9 levels and lies elsewhere:** in M2 a load
+hears from the store queue that it has its data, and tells all queues, which may start
+its users in the next cycle. The early wakeup takes this way apart (step 10 of the
+[design](OOO_DESIGN.md#build-order)). The data cache was not part of this measurement.
 
 ## Reorder buffer
 
