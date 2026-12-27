@@ -1,0 +1,641 @@
+// Loads and stores of the planned out-of-order core (#191; "Memory" in
+// docs/OOO_DESIGN.md): the queue in which they wait, and the pipe that adds the
+// address, finds the page and gets the data of a load.
+//
+//   Q   uop_i     go into the queue
+//   S             the oldest one that can start does: it has its address
+//                 operand, and all older stores have been started once
+//   G   go_o      the registers read that operand
+//   X   ask_o     operand + offset. The data cache reads its RAMs in M1
+//   M1  search_o  small TLB; the store queue looks for older stores
+//   M2  leave_o   what becomes of it, always after the same time:
+//                 M_DATA   a load has its data, a store its page. It leaves
+//                 M_REDO   it leaves, and the head has to do it
+//                 M_LATER  it stays, and starts again when something happens
+//                          that may help, or after 16 cycles
+//   +1  write_o, report_o
+//
+// Results of the slow units and of the head take the slot of a load (book_t):
+// nothing starts in that cycle, and four cycles later their data go through the
+// same registers. A flush empties everything here.
+//
+// Only an instruction that nothing older can remove asks the MMU for a page. It
+// stays in the window until it has the answer, and nothing younger may ask
+// before that. So there is never more than one question, and no flush meets it.
+`default_nettype none
+
+// The memory queue, and the order of the store data. Two lanes.
+module slop_ooo_memq
+  import slop_ooo_pkg::*;
+#(
+    parameter int unsigned PLACES = MEMQ,
+    parameter int unsigned STORES = NUM_STORES
+) (
+    input  wire                             clk_i,
+    input  wire                             rst_ni,
+    input  wire                             flush_i,
+    /* verilator lint_off UNUSEDSIGNAL */   // no PC, no constants, ...
+    input  wire uop_t    [NUM_LANES-1:0]    uop_i,
+    input  wire wait_t   [NUM_LANES-1:0][1:0] wait_i,
+    input  wire progress_t                  progress_i,
+    input  wire places_t                    places_i,
+    /* verilator lint_on UNUSEDSIGNAL */
+    input  wire wake_t                      wake_i,
+    input  wire                             pause_i,     // the head borrows the read ports,
+    input  wire                             booked_i,    // or the slot is taken
+    // What happens in this cycle: a page came; the data cache has something
+    // new; the store queue has. In M2: which of them can help the one there,
+    // and whether it was certain.
+    input  wire  [2:0]                      event_i,
+    input  wire  [2:0]                      helps_i,
+    input  wire                             certain_i,
+    input  wire leave_t                     leave_i,
+    output mem_go_t                         go_o,
+    output data_go_t                        data_go_o,
+    output mem_left_t                       left_o
+);
+  localparam int unsigned AT_W   = $clog2(PLACES);
+  localparam int unsigned RING_W = $clog2(STORES);
+  typedef logic [PLACES-1:0]              spots_t;     // one bit for each place
+  typedef logic [NUM_LANES-1:0][ALUQ-1:0] alu_spots_t;
+  typedef struct packed {                  // what an operand waits for
+    alu_spots_t alu;                       // an instruction in this place of an ALU queue
+    logic       load;                      // the load pipe,
+    logic       hold;                      // the same, but not in the cycle after its bet
+    logic       fp;                        // the register
+    tag_t       tag;                       // 0: nothing to read
+  } need_t;
+
+  spots_t              valid_q, store_q;
+  spots_t [PLACES-1:0] before_q;           // [i][j], i < j: place i was filled before place j
+  need_t  [PLACES-1:0] need_q;             // the address
+  spots_t [PLACES-1:0] stores_q;           // a load: older stores that have not been started
+  spots_t              tried_q;            // started at least once
+  spots_t              away_q;             // it has started, and its answer is not here
+  spots_t              rest_q;             // that was M_LATER, and nothing has happened since
+  spots_t [2:0]        helps_q;            // what it rests for
+  spots_t              certain_q;          // the last try was a certain one
+  spots_t              known_q;            // its page is in page_ram
+  rob_t   [PLACES-1:0] rob_q;
+
+  // ---- Pick: the oldest one that waits for nothing ----
+  spots_t ready, start;
+  always_comb begin
+    for (int i = 0; i < int'(PLACES); i++)
+      ready[i] = valid_q[i] && !away_q[i] && !rest_q[i] && !need_q[i].hold && (need_q[i].alu == '0) &&
+                 (stores_q[i] == '0);
+    for (int i = 0; i < int'(PLACES); i++) begin
+      start[i] = ready[i] && !pause_i && !booked_i;
+      for (int j = 0; j < int'(PLACES); j++)
+        if (ready[j] && ((j < i) ? before_q[j][i] : (j > i) && !before_q[i][j])) start[i] = 1'b0;
+    end
+  end
+
+  // ---- Places for the new ones: lane 0 from below, lane 1 from above ----
+  logic   [NUM_LANES-1:0] enters, is_store;
+  spots_t [NUM_LANES-1:0] place;
+  spots_t                 fresh;
+  always_comb begin
+    logic below, above;                    // a free place nearer to that end
+    for (int l = 0; l < int'(NUM_LANES); l++) begin
+      enters[l] = uop_i[l].d.valid && (uop_i[l].d.unit inside {U_LOAD, U_STORE});
+      is_store[l] = uop_i[l].d.unit == U_STORE;
+    end
+    below = 1'b0;
+    above = 1'b0;
+    for (int i = 0; i < int'(PLACES); i++) begin
+      place[0][i] = enters[0] && !valid_q[i] && !below;
+      below |= !valid_q[i];
+    end
+    for (int i = int'(PLACES) - 1; i >= 0; i--) begin
+      place[1][i] = enters[1] && !valid_q[i] && !above;
+      above |= !valid_q[i];
+    end
+    fresh = place[0] | place[1];
+  end
+
+  // ---- Who rests wakes up ----
+  // What happens while an instruction is on its way may come too late for it:
+  // seen_q[4] has all since its start when its answer is in late_q.
+  typedef struct packed {
+    logic            valid;
+    logic [AT_W-1:0] at;
+    logic [2:0]      helps;
+    logic            certain;
+  } late_t;
+  late_t           late_q;
+  logic [4:0][2:0] seen_q;
+  logic [3:0]      timer_q;
+  spots_t          late, wakes;
+  always_comb
+    for (int i = 0; i < int'(PLACES); i++) begin
+      logic [2:0] helps, seen;
+      logic       tried_certain;
+      late[i] = late_q.valid && (late_q.at == AT_W'(i));
+      for (int e = 0; e < 3; e++) helps[e] = late[i] ? late_q.helps[e] : helps_q[e][i];
+      seen = late[i] ? seen_q[4] | event_i : event_i;
+      tried_certain = late[i] ? late_q.certain : certain_q[i];
+      wakes[i] = (timer_q == '1) || ((helps & seen) != '0) ||
+                 (certain(progress_i.any_open, progress_i.open, rob_q[i]) && !tried_certain);
+    end
+
+  always_ff @(posedge clk_i or negedge rst_ni)
+    if (!rst_ni) begin
+      valid_q <= '0;
+      late_q  <= '0;
+      timer_q <= '0;
+      seen_q  <= '0;
+    end else begin
+      for (int i = 0; i < int'(PLACES); i++)
+        valid_q[i] <= !flush_i && (fresh[i] || (valid_q[i] &&
+            !(leave_i.valid && (leave_i.answer != M_LATER) && (AT_W'(leave_i.at) == AT_W'(i)))));
+      late_q  <= '{valid: leave_i.valid && (leave_i.answer == M_LATER) && !flush_i,
+                   at: AT_W'(leave_i.at), helps: helps_i, certain: certain_i};
+      timer_q <= timer_q + 4'd1;
+      seen_q  <= {seen_q[3:0] | {4{event_i}}, event_i};
+    end
+
+  // ---- What the operands wait for ----
+  // wait_i does not count what ends in this cycle, but for a bet. That holds
+  // for the next cycle only, and later the result has to be sure.
+  function automatic logic same(input logic fp_a, input tag_t a, input logic fp_b, input tag_t b);
+    return !(|({fp_a, a} ^ {fp_b, b}));
+  endfunction
+  need_t  [NUM_LANES-1:0][1:0] need;
+  spots_t [NUM_LANES-1:0]      need_stores;
+  always_comb begin
+    // Guessing about stores without an address would bring less than 1%
+    // (docs/CORE_MODEL.md), so a load waits for the first try of each.
+    need_stores[0] = is_store[0] ? '0 : valid_q & store_q & ~tried_q;
+    need_stores[1] = is_store[1] ? '0 : (valid_q & store_q & ~tried_q) | (is_store[0] ? place[0] : '0);
+    for (int l = 0; l < int'(NUM_LANES); l++)
+      for (int s = 0; s < 2; s++) begin
+        need[l][s].alu  = wait_i[l][s].place & ~places_i.started;
+        need[l][s].load = wait_i[l][s].load;
+        need[l][s].fp   = (s == 1) && uop_i[l].src[s].used && uop_i[l].src[s].from.fp;
+        need[l][s].tag  = uop_i[l].src[s].used ? uop_i[l].src[s].from.tag : '0;
+        need[l][s].hold = wait_i[l][s].load &&
+            !(wake_i.bet && same(need[l][s].fp, need[l][s].tag, wake_i.bet_fp, wake_i.bet_tag));
+      end
+  end
+  // The same for one that waits already.
+  function automatic need_t still(input need_t n, input alu_spots_t started, input wake_t wake);
+    still = n;
+    still.alu = n.alu & ~started;
+    still.load = n.load && !(wake.sure && same(n.fp, n.tag, wake.sure_fp, wake.sure_tag));
+    still.hold = still.load && !(wake.bet && same(n.fp, n.tag, wake.bet_fp, wake.bet_tag));
+  endfunction
+
+  always_ff @(posedge clk_i)
+    for (int i = 0; i < int'(PLACES); i++) begin
+      away_q[i]  <= !fresh[i] && (start[i] || (away_q[i] && !late[i]));
+      rest_q[i]  <= !fresh[i] && (rest_q[i] || late[i]) && !wakes[i];
+      tried_q[i] <= !fresh[i] && (start[i] || tried_q[i]);
+      known_q[i] <= !fresh[i] &&
+                    ((leave_i.valid && leave_i.known && (AT_W'(leave_i.at) == AT_W'(i))) || known_q[i]);
+      if (late[i]) begin
+        for (int e = 0; e < 3; e++) helps_q[e][i] <= late_q.helps[e];
+        certain_q[i] <= late_q.certain;
+      end
+      need_q[i]  <= place[1][i] ? need[1][0] : place[0][i] ? need[0][0]
+                                : still(need_q[i], places_i.started, wake_i);
+      stores_q[i] <= (place[1][i] ? need_stores[1] : place[0][i] ? need_stores[0] : stores_q[i]) & ~start;
+      for (int j = i + 1; j < int'(PLACES); j++)
+        if (fresh[i] || fresh[j]) before_q[i][j] <= fresh[j];  // two at once: lane 0 has place i
+      if (fresh[i]) begin
+        store_q[i] <= place[1][i] ? is_store[1] : is_store[0];
+        rob_q[i]   <= place[1][i] ? uop_i[1].rob : uop_i[0].rob;
+      end
+    end
+
+  // ---- To the registers and the pipe. What they need is in LUT RAM ----
+  // Each lane has a copy, and lane_q says which one counts.
+  typedef struct packed {
+    logic        is_store;
+    store_t      store;
+    rob_t        rob;
+    reg_t        base;
+    logic [11:0] offset;
+    logic [2:0]  funct3;
+    logic        fp;                       // the destination of a load, always in BANK_L
+    tag_t        tag;
+  } item_t;
+  logic [AT_W-1:0]        go_at_q, start_at;
+  logic                   go_q;
+  spots_t                 lane_q;
+  item_t [NUM_LANES-1:0]  items;
+  item_t                  item;
+  logic [43:0]            page;
+  for (genvar l = 0; l < int'(NUM_LANES); l++) begin : g_item
+    (* ram_style = "distributed" *) item_t ram_q [0:PLACES-1];
+    logic [AT_W-1:0] at;
+    item_t           in;
+    always_comb begin
+      at = '0;
+      for (int i = 0; i < int'(PLACES); i++) if (place[l][i]) at |= AT_W'(i);
+      in = '{is_store: is_store[l], store: uop_i[l].store, rob: uop_i[l].rob,
+             base: '{fp: 1'b0, bank: uop_i[l].src[0].from.bank, tag: need[l][0].tag},
+             offset: uop_i[l].d.offset, funct3: uop_i[l].d.op[2:0],
+             fp: uop_i[l].d.writes && uop_i[l].dst.fp,
+             tag: uop_i[l].d.writes ? uop_i[l].dst.tag : '0};
+    end
+    always_ff @(posedge clk_i) if (enters[l]) ram_q[at] <= in;
+    assign items[l] = ram_q[go_at_q];
+  end
+  (* ram_style = "distributed" *) logic [43:0] page_ram_q [0:PLACES-1];
+  always_ff @(posedge clk_i)
+    if (leave_i.valid && leave_i.known) page_ram_q[AT_W'(leave_i.at)] <= leave_i.page;
+  assign page = page_ram_q[go_at_q];
+  always_comb begin
+    start_at = '0;
+    for (int i = 0; i < int'(PLACES); i++) if (start[i]) start_at |= AT_W'(i);
+    item = items[lane_q[go_at_q]];
+    go_o = '{valid: go_q, rob: item.rob, at: MEMQ_W'(go_at_q), is_store: item.is_store,
+             store: item.store, base: item.base, offset: item.offset, funct3: item.funct3,
+             dst: '{fp: item.fp, bank: BANK_W'(BANK_L), tag: item.tag}, known: known_q[go_at_q],
+             page: page};
+  end
+  always_ff @(posedge clk_i or negedge rst_ni)
+    if (!rst_ni) go_q <= 1'b0;
+    else         go_q <= (start != '0) && !flush_i;
+  always_ff @(posedge clk_i) begin
+    go_at_q <= start_at;
+    for (int i = 0; i < int'(PLACES); i++) if (fresh[i]) lane_q[i] <= place[1][i];
+  end
+
+  // ---- Store data, in program order: a ring ----
+  typedef struct packed {
+    store_t store;
+    reg_t   src;
+  } data_t;
+  typedef logic [RING_W-1:0] ring_t;
+  // The next place, if `go` is set. Not "+": Yosys would take a carry chain for it.
+  function automatic ring_t behind(input ring_t p, input logic go);
+    logic carry;
+    carry = go;
+    for (int i = 0; i < int'(RING_W); i++) begin
+      behind[i] = p[i] ^ carry;
+      carry &= p[i];
+    end
+  endfunction
+  logic       [STORES-1:0]    data_valid_q, data_ready;
+  need_t      [STORES-1:0]    data_need_q;
+  ring_t                      put_q, take_q, data_at_q;
+  ring_t      [NUM_LANES-1:0] put;
+  logic       [NUM_LANES-1:0] puts;
+  data_t      [NUM_LANES-1:0] datas;
+  logic       [STORES-1:0]    data_lane_q;
+  logic                       data_start, data_go_q;
+  always_comb begin
+    puts = enters & is_store;
+    put[0] = put_q;
+    put[1] = behind(put_q, puts[0]);
+    for (int i = 0; i < int'(STORES); i++)
+      data_ready[i] = data_valid_q[i] && !data_need_q[i].hold && (data_need_q[i].alu == '0);
+    data_start = data_ready[take_q] && !pause_i;
+  end
+  for (genvar l = 0; l < int'(NUM_LANES); l++) begin : g_data
+    (* ram_style = "distributed" *) data_t ram_q [0:STORES-1];
+    data_t in;
+    assign in = '{store: uop_i[l].store,
+                  src: '{fp: need[l][1].fp, bank: uop_i[l].src[1].from.bank, tag: need[l][1].tag}};
+    always_ff @(posedge clk_i) if (puts[l]) ram_q[put[l]] <= in;
+    assign datas[l] = ram_q[data_at_q];
+  end
+  assign data_go_o = '{valid: data_go_q, store: datas[data_lane_q[data_at_q]].store,
+                       src: datas[data_lane_q[data_at_q]].src};
+  always_ff @(posedge clk_i or negedge rst_ni)
+    if (!rst_ni) begin
+      data_valid_q <= '0;
+      data_go_q    <= 1'b0;
+      put_q        <= '0;
+      take_q       <= '0;
+    end else if (flush_i) begin
+      data_valid_q <= '0;
+      data_go_q    <= 1'b0;
+      put_q        <= '0;
+      take_q       <= '0;
+    end else begin
+      data_go_q <= data_start;
+      take_q    <= behind(take_q, data_start);
+      put_q     <= behind(put[1], puts[1]);
+      if (data_start) data_valid_q[take_q] <= 1'b0;
+      for (int l = 0; l < int'(NUM_LANES); l++) if (puts[l]) data_valid_q[put[l]] <= 1'b1;
+    end
+  always_ff @(posedge clk_i) begin
+    data_at_q <= take_q;
+    for (int i = 0; i < int'(STORES); i++) begin
+      logic by_0, by_1;
+      by_0 = puts[0] && (put[0] == ring_t'(i));
+      by_1 = puts[1] && (put[1] == ring_t'(i));
+      data_need_q[i] <= by_1 ? need[1][1] : by_0 ? need[0][1]
+                             : still(data_need_q[i], places_i.started, wake_i);
+      if (by_0 || by_1) data_lane_q[i] <= by_1;
+    end
+  end
+
+  // ---- To the head: the oldest load without data ----
+  // One cycle late, but a load that enters counts at once.
+  spots_t loads;
+  logic   new_load;
+  rob_t   old_rob, new_rob;
+  always_comb begin
+    loads = valid_q & ~store_q;
+    old_rob = '0;
+    for (int i = 0; i < int'(PLACES); i++) begin
+      logic oldest;
+      oldest = loads[i];
+      for (int j = 0; j < int'(PLACES); j++)
+        if (loads[j] && ((j < i) ? before_q[j][i] : (j > i) && !before_q[i][j])) oldest = 1'b0;
+      if (oldest) old_rob |= rob_q[i];
+    end
+    new_load = |(enters & ~is_store);
+    new_rob = (enters[0] && !is_store[0]) ? uop_i[0].rob : uop_i[1].rob;
+  end
+  always_ff @(posedge clk_i or negedge rst_ni)
+    if (!rst_ni) left_o <= '0;
+    else         left_o <= '{load: ((loads != '0) || new_load) && !flush_i,
+                             load_rob: (loads != '0) ? old_rob : new_rob, store: '0};
+
+`ifndef SYNTHESIS
+  // What the queue promises (docs/VERIFICATION.md), and what it relies on.
+  int unsigned chk_rest_q [PLACES];        // cycles since it began to rest
+  logic        chk_flushed_q;
+  always @(posedge clk_i or negedge rst_ni)
+    if (!rst_ni) begin
+      chk_flushed_q <= 1'b0;
+      for (int i = 0; i < int'(PLACES); i++) chk_rest_q[i] <= 0;
+    end else begin
+      chk_flushed_q <= flush_i;
+      if (chk_flushed_q && (go_o.valid || data_go_o.valid || (valid_q != '0) || (data_valid_q != '0) ||
+                            late_q.valid || left_o.load))
+        $error("slop_ooo_memq: something is left after a flush");
+      if (!$onehot0(start)) $error("slop_ooo_memq: two started at once");
+      if (!flush_i) begin
+        for (int l = 0; l < int'(NUM_LANES); l++) begin
+          if (enters[l] && (place[l] == '0)) $error("slop_ooo_memq: no room for a load or store");
+          if (puts[l] && data_valid_q[put[l]]) $error("slop_ooo_memq: no room for the data of a store");
+        end
+        if ((place[0] & place[1]) != '0) $error("slop_ooo_memq: one place for two instructions");
+        if (leave_i.valid && !(valid_q[AT_W'(leave_i.at)] && away_q[AT_W'(leave_i.at)]))
+          $error("slop_ooo_memq: an answer for an instruction that is not on its way");
+      end
+      for (int i = 0; i < int'(PLACES); i++) begin
+        chk_rest_q[i] <= (valid_q[i] && rest_q[i]) ? chk_rest_q[i] + 1 : 0;
+        if (chk_rest_q[i] > 16) $error("slop_ooo_memq: an instruction rests for more than 16 cycles");
+      end
+    end
+`endif
+endmodule
+
+module slop_ooo_mem
+  import slop_ooo_pkg::*;
+#(
+    parameter int unsigned PLACES = MEMQ,        // fewer of each in the proof
+    parameter int unsigned STORES = NUM_STORES,
+    parameter int unsigned PAGES  = NUM_PAGES,
+    parameter int unsigned EARLY  = 32'(LINES_EARLY)
+) (
+    input  wire                               clk_i,
+    input  wire                               rst_ni,
+    /* verilator lint_off UNUSEDSIGNAL */     // not every field is for this block
+    input  wire flush_t                       flush_i,
+    input  wire progress_t                    progress_i,
+    // Q
+    input  wire uop_t    [NUM_LANES-1:0]      uop_i,
+    input  wire wait_t   [NUM_LANES-1:0][1:0] wait_i,        // of the address, and of the data of a store
+    // S
+    input  wire places_t                      places_i,
+    input  wire pause_t                       pause_i,
+    input  wire book_t   [1:0]                book_i,        // [0] slow units; [1] head, if [0] is not valid
+    /* verilator lint_on UNUSEDSIGNAL */
+    // G
+    output mem_go_t                           go_o,
+    output data_go_t                          data_go_o,
+    // X
+    input  wire  [63:0]                       base_i,        // the operand that go_o asked for
+    output cache_ask_t                        ask_o,
+    // M1
+    output search_t                           search_o,
+    // M2
+    input  wire found_t                       found_i,
+    input  wire  [1:0][63:0]                  book_data_i,   // as book_i
+    output cache_page_t                       cache_page_o,
+    input  wire cache_tell_t                  cache_tell_i,
+    output leave_t                            leave_o,       // this and the next two: not from registers
+    output logic                              gone_o,        // one place of the queue is free in the next cycle
+    output wake_t                             wake_o,
+    // The cycle after
+    output write_t                            write_o,
+    output report_t                           report_o,
+    // MMU
+    output page_ask_t                         page_ask_o,
+    input  wire page_t                        page_i,
+    // Head
+    output mem_left_t                         left_o         // the loads; store is 0
+);
+  localparam int unsigned IDX_W = $clog2(PAGES);
+  localparam int unsigned VPN_W = 27;            // of Sv39
+
+  // What a slot of the pipe carries.
+  typedef struct packed {
+    logic              booked;                   // a result of a slow unit or of the head,
+    logic              which;                    // and of which: as book_i
+    logic              is_store;
+    logic [MEMQ_W-1:0] at;
+    rob_t              rob;
+    store_t            store;
+    logic [2:0]        funct3;
+    logic              writes;                   // a register:
+    logic              fp;
+    tag_t              tag;
+    logic              known;                    // it had its page before,
+    logic [43:0]       page;                     // and this is it. In M2 in any case
+  } slot_t;
+  logic  book_valid_q, x_valid_q, m1_valid_q, m2_valid_q;
+  slot_t book_q, g, x_q, m1_q;
+  /* verilator lint_off UNUSEDSIGNAL */
+  slot_t m2_q;
+  /* verilator lint_on UNUSEDSIGNAL */
+
+  // ---- S, G: the queue, or a result that is booked ----
+  logic       booked, gets_page, m2_certain_q;
+  logic [2:0] helps;
+  assign booked = book_i[0].valid || book_i[1].valid;
+  slop_ooo_memq #(.PLACES(PLACES), .STORES(STORES)) u_queue (
+      .clk_i, .rst_ni, .flush_i(flush_i.valid), .uop_i, .wait_i, .progress_i, .places_i,
+      .wake_i(wake_o), .pause_i(pause_i.mem), .booked_i(booked),
+      .event_i({data_go_o.valid || gets_page, cache_tell_i.again, page_i.valid}),
+      .helps_i(helps), .certain_i(m2_certain_q), .leave_i(leave_o), .go_o, .data_go_o, .left_o);
+  always_ff @(posedge clk_i) begin
+    book_q <= '0;
+    book_q.booked <= 1'b1;
+    book_q.which  <= !book_i[0].valid;
+    book_q.funct3 <= 3'b011;                     // all 8 bytes, at offset 0
+    {book_q.rob, book_q.fp, book_q.tag} <= book_i[0].valid
+        ? {book_i[0].rob, book_i[0].dst.fp, book_i[0].dst.tag}
+        : {book_i[1].rob, book_i[1].dst.fp, book_i[1].dst.tag};
+  end
+  always_comb begin
+    g = book_valid_q ? book_q
+        : '{booked: 1'b0, which: 1'b0, is_store: go_o.is_store, at: go_o.at, rob: go_o.rob,
+            store: go_o.store, funct3: go_o.funct3, writes: 1'b0, fp: go_o.dst.fp,
+            tag: go_o.dst.tag, known: go_o.known, page: go_o.page};
+    g.writes = g.fp || (g.tag != '0);
+  end
+
+  // ---- X: the address ----
+  logic [11:0] offset_q;
+  logic [63:0] sum;
+  logic [7:0]  bytes;
+  always_comb begin
+    sum = base_i + {{52{offset_q[11]}}, offset_q};
+    if (x_q.booked) sum[11:0] = '0;
+    unique case (x_q.funct3[1:0])
+      2'd0: bytes = 8'h01;
+      2'd1: bytes = 8'h03;
+      2'd2: bytes = 8'h0f;
+      2'd3: bytes = 8'hff;
+    endcase
+    bytes <<= sum[2:0];
+    ask_o = '{valid: x_valid_q && !x_q.is_store, offset: sum[11:0], funct3: x_q.funct3,
+              ones: x_q.fp && (x_q.funct3 == 3'b010)};
+  end
+
+  // ---- M1: the page ----
+  typedef struct packed {
+    logic [VPN_W-1:IDX_W] tag;
+    logic [43:0]          page;
+    logic                 load_ok, store_ok, store_no;
+  } entry_t;
+  (* ram_style = "distributed" *) entry_t tlb_q [0:PAGES-1];
+  logic [PAGES-1:0] tlb_valid_q;
+  logic [63:0]      addr_q;
+  logic [7:0]       bytes_q;
+  entry_t           entry;
+  logic             whole, here, allowed, refused;
+  always_comb begin
+    entry = tlb_q[addr_q[12+:IDX_W]];
+    here = tlb_valid_q[addr_q[12+:IDX_W]] && !(|(entry.tag ^ addr_q[12+IDX_W+:VPN_W-IDX_W]));
+    allowed = here && (m1_q.is_store ? entry.store_ok : entry.load_ok);
+    refused = here && (m1_q.is_store ? entry.store_no : !entry.load_ok);
+    // Aligned, and an address of Sv39. In machine mode others are right, too,
+    // but there is no memory: the head may find that out.
+    unique case (m1_q.funct3[1:0])
+      2'd0: whole = 1'b1;
+      2'd1: whole = !addr_q[0];
+      2'd2: whole = !(|addr_q[1:0]);
+      2'd3: whole = !(|addr_q[2:0]);
+    endcase
+    whole &= (&addr_q[63:38]) || !(|addr_q[63:38]);
+    search_o = '{valid: m1_valid_q && !m1_q.booked, is_store: m1_q.is_store, store: m1_q.store,
+                 rob: m1_q.rob, offset: addr_q[11:0], bytes: bytes_q};
+  end
+  always_ff @(posedge clk_i or negedge rst_ni)
+    if (!rst_ni) tlb_valid_q <= '0;
+    else if (flush_i.valid && flush_i.steer && !flush_i.to_head) tlb_valid_q <= '0;
+    else if (page_i.valid) tlb_valid_q[page_i.vpage[IDX_W-1:0]] <= 1'b1;
+  always_ff @(posedge clk_i)
+    if (page_i.valid)
+      tlb_q[page_i.vpage[IDX_W-1:0]] <= '{tag: page_i.vpage[VPN_W-1:IDX_W], page: page_i.page,
+                                          load_ok: page_i.load_ok, store_ok: page_i.store_ok,
+                                          store_no: page_i.store_no};
+
+  // ---- M2: the answer ----
+  logic             allowed_q, redo_q;           // it has its page; the head has to do it
+  logic [VPN_W-1:0] vpage_q;
+  logic             hit, data;
+  always_comb begin
+    hit = found_i.overlap ? found_i.covers && (found_i.page == m2_q.page) : cache_tell_i.hit;
+    data = m2_q.booked || (allowed_q && !m2_q.is_store && hit);
+    gets_page = m2_valid_q && allowed_q && m2_q.is_store;
+    cache_page_o = '{ok: m2_valid_q && allowed_q && !m2_q.is_store,
+                     fetch: m2_valid_q && allowed_q && !m2_q.is_store && !found_i.overlap &&
+                            ((EARLY != 0) || m2_certain_q),
+                     page: m2_q.page, other: m2_q.booked || found_i.overlap,
+                     data: m2_q.booked ? book_data_i[m2_q.which] : found_i.data};
+    leave_o = '{valid: m2_valid_q && !m2_q.booked, at: m2_q.at,
+                answer: redo_q ? M_REDO : (data || (allowed_q && m2_q.is_store)) ? M_DATA : M_LATER,
+                known: allowed_q, page: m2_q.page};
+    gone_o = leave_o.valid && (leave_o.answer != M_LATER);
+    // What it waits for if it stays: {the store queue, the cache, a page}.
+    helps = !allowed_q ? 3'b001 : found_i.overlap ? 3'b110 : 3'b010;
+    wake_o = '{bet: x_valid_q && x_q.booked && x_q.writes, bet_fp: x_q.fp, bet_tag: x_q.tag,
+               sure: m2_valid_q && m2_q.writes && data, sure_fp: m2_q.fp, sure_tag: m2_q.tag};
+  end
+
+  always_ff @(posedge clk_i or negedge rst_ni)
+    if (!rst_ni) {book_valid_q, x_valid_q, m1_valid_q, m2_valid_q} <= '0;
+    else if (flush_i.valid) {book_valid_q, x_valid_q, m1_valid_q, m2_valid_q} <= '0;
+    else begin
+      book_valid_q <= booked;
+      x_valid_q    <= book_valid_q || go_o.valid;
+      m1_valid_q   <= x_valid_q;
+      m2_valid_q   <= m1_valid_q;
+    end
+  always_ff @(posedge clk_i) begin
+    x_q          <= g;
+    offset_q     <= go_o.offset;
+    m1_q         <= x_q;
+    addr_q       <= sum;
+    bytes_q      <= bytes;
+    m2_q         <= m1_q;
+    m2_q.page    <= m1_q.known ? m1_q.page : entry.page;
+    allowed_q    <= !m1_q.booked && (m1_q.known || (whole && allowed));
+    redo_q       <= !m1_q.booked && !m1_q.known && (!whole || refused);
+    vpage_q      <= addr_q[12+:VPN_W];
+    m2_certain_q <= certain(progress_i.any_open, progress_i.open, m1_q.rob);
+  end
+
+  always_ff @(posedge clk_i or negedge rst_ni)
+    if (!rst_ni) begin
+      write_o  <= '0;
+      report_o <= '0;
+    end else begin
+      write_o <= '{valid: wake_o.sure && !flush_i.valid, fp: m2_q.fp, tag: m2_q.tag,
+                   data: cache_tell_i.data};
+      // From the moment it has its page, a load or store cannot fail any more.
+      report_o <= '{valid: m2_valid_q && !flush_i.valid && (data || redo_q || (allowed_q && !m2_q.known)),
+                    at: ROB_W'(m2_q.rob), done: data, shut: allowed_q && !m2_q.known, fail: redo_q};
+    end
+
+  // ---- The question for a page ----
+  // Who asked may come by once more before he has seen the answer.
+  logic asks, came_q;
+  assign asks = m2_valid_q && !m2_q.booked && !allowed_q && !redo_q && m2_certain_q &&
+                !page_ask_o.valid && !came_q;
+  always_ff @(posedge clk_i or negedge rst_ni)
+    if (!rst_ni) begin
+      page_ask_o <= '0;
+      came_q     <= 1'b0;
+    end else begin
+      came_q <= page_i.valid;
+      if (asks)
+        page_ask_o <= '{valid: 1'b1, is_store: m2_q.is_store,
+                        vpage: {{(52-VPN_W){vpage_q[VPN_W-1]}}, vpage_q}};
+      else if (page_i.valid) page_ask_o.valid <= 1'b0;
+    end
+
+`ifndef SYNTHESIS
+  // What the load pipe promises (docs/VERIFICATION.md), and what it relies on.
+  logic chk_flushed_q;
+  always @(posedge clk_i or negedge rst_ni)
+    if (!rst_ni) chk_flushed_q <= 1'b0;
+    else begin
+      chk_flushed_q <= flush_i.valid;
+      if (chk_flushed_q && (wake_o.bet || wake_o.sure || write_o.valid || report_o.valid ||
+                            leave_o.valid || search_o.valid || ask_o.valid || cache_page_o.fetch))
+        $error("slop_ooo_mem: a removed instruction goes on");
+      if (asks && !certain(progress_i.any_open, progress_i.open, m2_q.rob))
+        $error("slop_ooo_mem: a question for a page from an instruction that can be removed");
+      if ((EARLY == 0) && cache_page_o.fetch &&
+          !certain(progress_i.any_open, progress_i.open, m2_q.rob))
+        $error("slop_ooo_mem: a line for an instruction that can be removed");
+      if (page_ask_o.valid && flush_i.valid)
+        $error("slop_ooo_mem: a flush before the answer to a question for a page");
+      if (page_i.valid && !(page_ask_o.valid && (page_i.vpage == page_ask_o.vpage)))
+        $error("slop_ooo_mem: a page that nobody asked for");
+    end
+`endif
+endmodule
+`default_nettype wire

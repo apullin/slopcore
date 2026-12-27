@@ -1,0 +1,84 @@
+// slop_ooo_mem alone, with registers in front of it and behind what other
+// blocks use in the same cycle, so that a timing tool sees one cycle from
+// register to register (#187).
+`default_nettype none
+module slop_ooo_mem_top
+  import slop_ooo_pkg::*;
+#(
+    parameter int unsigned EARLY = 32'(LINES_EARLY)
+) (
+    input  wire                               clk_i,
+    input  wire                               rst_ni,
+    input  wire flush_t                       flush_i,
+    input  wire progress_t                    progress_i,
+    input  wire uop_t    [NUM_LANES-1:0]      uop_i,
+    input  wire wait_t   [NUM_LANES-1:0][1:0] wait_i,
+    input  wire places_t                      places_i,
+    input  wire pause_t                       pause_i,
+    input  wire book_t   [1:0]                book_i,
+    output mem_go_t                           go_o,
+    output data_go_t                          data_go_o,
+    input  wire  [63:0]                       base_i,
+    output cache_ask_t                        ask_o,
+    output wire search_t                      search_o,
+    input  wire found_t                       found_i,
+    input  wire  [1:0][63:0]                  book_data_i,
+    output cache_page_t                       cache_page_o,
+    input  wire cache_tell_t                  cache_tell_i,
+    output leave_t                            leave_o,
+    output logic                              gone_o,
+    output wake_t                             wake_o,
+    output wire write_t                       write_o,
+    output wire report_t                      report_o,
+    output wire page_ask_t                    page_ask_o,
+    input  wire page_t                        page_i,
+    output wire mem_left_t                    left_o
+);
+  flush_t                       flush_q;
+  progress_t                    progress_q;
+  uop_t    [NUM_LANES-1:0]      uop_q;
+  wait_t   [NUM_LANES-1:0][1:0] wait_q;
+  places_t                      places_q;
+  pause_t                       pause_q;
+  book_t   [1:0]                book_q;
+  logic    [63:0]               base_q;
+  found_t                       found_q;
+  logic    [1:0][63:0]          book_data_q;
+  cache_tell_t                  cache_tell_q;
+  page_t                        page_q;
+  mem_go_t                      go;
+  data_go_t                     data_go;
+  cache_ask_t                   ask;
+  cache_page_t                  cache_page;
+  leave_t                       leave;
+  logic                         gone;
+  wake_t                        wake;
+  always_ff @(posedge clk_i) begin
+    flush_q      <= flush_i;
+    progress_q   <= progress_i;
+    uop_q        <= uop_i;
+    wait_q       <= wait_i;
+    places_q     <= places_i;
+    pause_q      <= pause_i;
+    book_q       <= book_i;
+    base_q       <= base_i;
+    found_q      <= found_i;
+    book_data_q  <= book_data_i;
+    cache_tell_q <= cache_tell_i;
+    page_q       <= page_i;
+    go_o         <= go;
+    data_go_o    <= data_go;
+    ask_o        <= ask;
+    cache_page_o <= cache_page;
+    leave_o      <= leave;
+    gone_o       <= gone;
+    wake_o       <= wake;
+  end
+  slop_ooo_mem #(.EARLY(EARLY)) u_mem (
+      .clk_i, .rst_ni, .flush_i(flush_q), .progress_i(progress_q), .uop_i(uop_q), .wait_i(wait_q),
+      .places_i(places_q), .pause_i(pause_q), .book_i(book_q), .go_o(go), .data_go_o(data_go),
+      .base_i(base_q), .ask_o(ask), .search_o, .found_i(found_q), .book_data_i(book_data_q),
+      .cache_page_o(cache_page), .cache_tell_i(cache_tell_q), .leave_o(leave), .gone_o(gone),
+      .wake_o(wake), .write_o, .report_o, .page_ask_o, .page_i(page_q), .left_o);
+endmodule
+`default_nettype wire
