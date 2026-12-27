@@ -67,7 +67,10 @@ module slop_bpred #(
   // Branch numbers and directions
   // ------------------------------------------------------------
   // At most four branches are on their way (two in ID, EX, MEM), so with
-  // the lookups ahead of them eight numbers are enough.
+  // the lookups ahead of them eight numbers are enough. In the cycle in which
+  // an interrupt is taken it can be five: the branch whose place it took in ID
+  // still counts. The trap throws all of them away, so nothing uses a lookup
+  // for the fifth.
   num_t       next_q, ex_q, mem_q;      // next branch to leave IF, EX, MEM
   num_t       block_q;                  // next block to look up
   logic [1:0] wait_q;                   // blocks that wait for that
@@ -185,7 +188,7 @@ module slop_bpred #(
   // branches are on their way.
   num_t       ahead;
   logic [7:0] out_i, out_t;
-  assign ahead = block_q - mem_q;       // 0 to 4
+  assign ahead = block_q - mem_q;       // 0 to 4, or 5 as a trap is taken
   for (genvar k = 0; k < 8; k++) begin : g_out
     assign out_i[k] = (k <= 4) && old_q[H1 - (k % 5)];
     assign out_t[k] = (k <= 4) && old_q[H1T - (k % 5)];
@@ -390,14 +393,14 @@ module slop_bpred #(
       end else if (give_i || give2_i) begin
         chk_q <= {chk_q[126:0], give_i ? taken_o : give2_taken_i};
       end
-      if (look && ({h0, fi, ft} != {chk_hist[H0-1:0], chk_fi, chk_ft}))
+      if (look && (ahead <= 3'd4) && ({h0, fi, ft} != {chk_hist[H0-1:0], chk_fi, chk_ft}))
         $error("slop_bpred: wrong history");
       if (retire && (mem_taken_q != chk_q[7'(num_t'(next_q - mem_q - 3'd1))]))
         $error("slop_bpred: a branch retired with another direction");
-      if ((num_t'(next_q - mem_q) > 3'd4) ||
+      if ((mem_go_i && !trap_i && (num_t'(next_q - mem_q) > 3'd4)) ||
           (3'(wait_q) + 3'(give_i) + 3'(give2_i) - 3'(look) > 3'd3))
         $error("slop_bpred: too many branches on their way");
-      if (redirect_i && (chk_done > 3'd4))
+      if (redirect_i && (chk_done > (trap_i ? 3'd5 : 3'd4)))
         $error("slop_bpred: a block was not looked up");
       if (trap_i && !redirect_i)
         $error("slop_bpred: a trap without a redirect");

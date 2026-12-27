@@ -15,17 +15,19 @@ EXPECTED='initcall (dmi_id_init|cacheinfo_sysfs_init|esrt_sysfs_init|efi_shutdow
 rm -f "$LOG"
 start=$(date +%s)
 # The testbench writes the console to stdout (and LOG), its verdict to stderr.
+# If a check in the RTL fails, the simulator says so on stdout and stops.
 end=$("$TB" "${MAX_CYCLES:-500000000}" \
   --load 0x80000000="$DIR/fw_jump.bin" \
   --load 0x80200000="$DIR/Image-initramfs" \
   --load 0x83000000="$DIR/slop.dtb" \
   --uart-log "$LOG" --exit-string SLOP_LINUX_BOOT_OK \
-  --fail-string "Kernel panic" 2>&1 > /dev/null | tail -1)
+  --fail-string "Kernel panic" 2>&1 > "$LOG.stdout" | tail -1)
 rc=$?
 wall="$(( $(date +%s) - start )) s"
 if grep -a -n -E "$BAD" "$LOG" | grep -v -E "$EXPECTED" ||
    ! grep -a -q SLOP_LINUX_BOOT_OK "$LOG" || [ "$rc" -ne 0 ]; then
   echo "--- end of $LOG"; tail -20 "$LOG"
+  grep -a -A2 '%Error' "$LOG.stdout"
   echo "LINUX BOOT FAIL: $end, $wall"
   exit 1
 fi

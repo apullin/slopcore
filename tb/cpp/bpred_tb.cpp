@@ -6,7 +6,8 @@
 // an instruction, given by a hash of the address. Branches follow patterns
 // the tables can learn, so the entries are used. Wrong guesses run into
 // wrong code until EX sees them; other instructions restart fetch from EX
-// or trap in WB; ID, EX and MEM wait at random. In every cycle the RTL must
+// or trap in WB; an interrupt takes the place of an instruction in ID, and
+// what follows it moves on until it traps; ID, EX and MEM wait at random. In every cycle the RTL must
 // give the same guesses as the model, for the branches of that cycle and for
 // random other addresses. A history that is not restored exactly, or an
 // entry that learns something else, shows as another guess.
@@ -57,6 +58,9 @@ struct Bench {
   uint64_t taken_so_far = 0;          // real directions, newest lowest
   uint64_t seen[4096] = {};           // how often each branch ran
   long cycles = 0, branches = 0, wrong = 0, pairs = 0, traps = 0, restarts = 0, fails = 0;
+  bool interrupt = false;
+  int on_their_way = 0;               // branches given by IF, not yet out of MEM or thrown away
+  long five = 0;                      // traps with five of them
 
   uint64_t H(uint64_t at) const { return hash(at ^ code << 40); }
   uint64_t Len(uint64_t at) const { return H(at) & 1 ? 4 : 2; }
@@ -119,6 +123,8 @@ struct Bench {
       to = Target(ex.pc);
     }
     traps += trap;
+    five += trap && on_their_way == 5;
+    if (mem_go && !trap) on_their_way -= mem.valid && mem.kind == kBranch;
     in.redirect = restart;
     // Without a branch in EX these mean nothing.
     dut->done_i = in.done;
@@ -137,6 +143,13 @@ struct Bench {
       if (waiting == 2 && chance(50) && (id[0].kind == kPlain || id[1].kind == kPlain)) {
         if (id[0].kind == kPlain) issue = id[1];
         leave = 2;
+      }
+      // An interrupt; it may take the next ones too, until its trap.
+      interrupt = rates.trap && chance(interrupt ? 50 : 3);
+      if (interrupt) {
+        issue = id[0];
+        issue.kind = kTrap;
+        leave = 1;
       }
       waiting -= leave;
       if (waiting) id[0] = id[1];
@@ -176,6 +189,7 @@ struct Bench {
     if (give1 && br) ref.Give(guess1);
     if (give2 && two == kBranch) ref.Give(guess2);
     pairs += give1 && br && give2 && two == kBranch;
+    on_their_way += (give1 && br) + (give2 && two == kBranch);
 
     // The pipeline registers.
     if (trap) {
@@ -186,7 +200,11 @@ struct Bench {
       mem.valid = done;
       if (ex_go) ex = restart ? Slot() : issue;
     }
-    if (restart) waiting = 0;
+    if (restart) {
+      waiting = 0;
+      on_their_way = mem.valid && mem.kind == kBranch;
+      interrupt = false;
+    }
     if (give1) id[waiting++] = {true, one, pc, guess1};
     if (give2) id[waiting++] = {true, two, pc2, guess2};
     if (restart) pc = to;
@@ -235,11 +253,11 @@ int main(int argc, char** argv) {
                       100.0 * double(b.wrong - wrong) / double(b.branches - before + 1));
       }
   if (cov_path) context.coveragep()->write(cov_path);
-  const bool reached = b.pairs > 10000 && b.traps > 10000 && b.restarts > 10000;
-  std::printf("BPRED TB %s: %ld cycles, %ld branches, %ld guessed wrong, %ld pairs, %ld traps, "
-              "%ld restarts, %ld fails\n",
+  const bool reached = b.pairs > 10000 && b.traps > 10000 && b.restarts > 10000 && b.five > 1000;
+  std::printf("BPRED TB %s: %ld cycles, %ld branches, %ld guessed wrong, %ld pairs, %ld traps "
+              "(%ld with five branches on their way), %ld restarts, %ld fails\n",
               b.fails || !reached ? "FAIL" : "PASS", b.cycles, b.branches, b.wrong, b.pairs, b.traps,
-              b.restarts, b.fails);
+              b.five, b.restarts, b.fails);
   delete b.dut;
   return b.fails || !reached;
 }

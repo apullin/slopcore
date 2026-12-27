@@ -748,7 +748,8 @@ predictor in C++. `make -C sim bpred` compares it with the RTL in every cycle.
 entries, made of flip-flops (`BPRED_IW` in `slop_cache_pkg.sv`).
 
 Tests: `bpred_tb.cpp`, `bpred_directed.S` (branches with traps, interrupts,
-FENCE.I and faults between them; it counts the wrong guesses).
+FENCE.I and faults between them; it counts the wrong guesses) and
+`bpred_irq_directed.S` (an interrupt at every place in a run of branches).
 
 ## Jump predictor
 

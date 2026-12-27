@@ -9,6 +9,7 @@ cat > "$D/tb" <<'TB'
 #!/bin/bash
 while [ "$1" != --uart-log ]; do shift; done
 [ -z "$CONSOLE" ] || printf '%b' "$CONSOLE" > "$2"
+[ "$TB_EXIT" = 0 ] || echo "[0] %Error: slop_x.sv:1: Assertion failed: a check in the RTL"
 echo "SOC RTL TB PASS (stand-in)" >&2
 exit "$TB_EXIT"
 TB
@@ -26,6 +27,7 @@ check PASS "good boot"       "$GOOD$END"
 check FAIL "no log written"  ""             # the good boot's log is still there
 check FAIL "no end marker"   "$GOOD"
 check FAIL "testbench error" "$GOOD$END" 1
+grep -q 'a check in the RTL' "$D/out" || { echo "the simulator's error is not shown"; bad=1; }
 while IFS= read -r line; do
   check FAIL "$line" "$GOOD$line\n$END"
 done <<'LINES'
