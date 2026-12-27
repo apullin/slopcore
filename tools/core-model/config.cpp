@@ -28,6 +28,9 @@ std::map<std::string, Option> Options(Config* c) {
       {"icache", {&m->icache, small}}, {"iways", {&m->iways, 1}},
       {"dcache", {&m->dcache, small}}, {"dways", {&m->dways, 1}},
       {"lat", {&m->lat, 1}},           {"tlb", {&m->tlb, 0}},
+      {"tlb2", {&m->tlb2, 0}},         {"fence", {&m->fence, 0}},
+      {"l2", {&m->l2, 0}},             {"l2ways", {&m->l2ways, 1}},
+      {"l2lat", {&m->l2lat, 1}},
   };
   InOrderConfig* i = &c->in;
   OooConfig* o = &c->out;
@@ -49,8 +52,7 @@ std::map<std::string, Option> Options(Config* c) {
       {"alu", {&o->alu, 1}},               {"load", {&o->load, 1}},
       {"mul", {&o->mul, 1}},               {"recover", {&o->recover, 1}},
       {"misses", {&o->misses, 1}},         {"victim", {&o->victim, 0}},
-      {"l2", {&m->l2, 0}},                 {"l2ways", {&m->l2ways, 1}},
-      {"l2lat", {&m->l2lat, 1}},           {"pairbranch", {&o->pairbranch, 0}},
+      {"pairbranch", {&o->pairbranch, 0}},
       {"wholegroup", {&o->wholegroup, 0}}, {"guessstores", {&o->guessstores, 0}},
       {"halves", {&o->halves, 0}},         {"early", {&o->early, 0}},
       {"plantbug", {&o->plantbug, 0}},     {"lag", {&o->lag, 0}},

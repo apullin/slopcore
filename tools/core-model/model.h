@@ -17,7 +17,9 @@ struct MemoryConfig {
   int dcache = 16, dways = 4;
   int lat = 1;                 // cycles to the first word from memory
   int tlb = 32;                // entries, 0: every translation is free
-  // Out of order only:
+  int tlb2 = 0;                // entries of a second level, 4 ways, 0: none
+  int fence = 0;               // SFENCE.VMA: 0 empties the TLB like the RTL,
+                               // 1 only what it names (traces from QEMU)
   int l2 = 0, l2ways = 8;      // KiB, 0: none
   int l2lat = 12;              // cycles to the first word from the L2
 };
@@ -170,6 +172,43 @@ inline int LeafLevel(uint64_t va) { return PageShift(va) == 21 ? 1 : 0; }
 inline uint64_t PteAddress(uint64_t va, int level) {
   const uint64_t offset = va >> (12 + 9 * level) << 3 & ((UINT64_C(1) << 56) - 1);
   return UINT64_C(1) << 62 | uint64_t(level) << 56 | offset;
+}
+
+// The TLB: all entries of the first level are compared, a second one has 4 ways.
+struct Tlb {
+  Cache first, second;  // second: without lines if there is none
+  bool selective;       // SFENCE.VMA drops only what it names, not everything
+};
+constexpr int kTlb2Lat = 4;  // cycles until an entry of the second level is there
+
+inline Tlb MakeTlb(int entries, int second, bool selective) {
+  return {MakeCache(1, entries ? entries : 1), MakeCache(second / 4, 4), selective};
+}
+// Number of a page. User pages have their address space above bit 28.
+inline uint64_t PageOf(uint64_t va, uint64_t asid) { return Tagged(va, asid) >> PageShift(va); }
+// After a miss in the first level: whether the second one had the page.
+inline bool FromSecond(Tlb* t, uint64_t page) {
+  if (t->second.lines.empty() || !Find(&t->second, page)) return false;
+  Insert(&t->first, page);
+  return true;
+}
+inline void InsertBoth(Tlb* t, uint64_t page) {
+  Insert(&t->first, page);
+  if (!t->second.lines.empty()) Insert(&t->second, page);
+}
+// x is an SFENCE.VMA. Which pages are global is not in the trace: kernel pages
+// stay when x names an address space.
+inline void Fence(Tlb* t, const Inst& x, uint64_t asid) {
+  const bool one = x.insn >> 15 & 31, space = x.insn >> 20 & 31;
+  const uint64_t va = uint64_t(int64_t(x.aux << 37) >> 25), of = space ? x.aux >> 32 : asid;
+  for (Cache* c : {&t->first, &t->second})
+    for (Cache::Line& l : c->lines)
+      if (!t->selective || (one ? l.tag == PageOf(va, of) : !space || l.tag >> 28 == of)) l = {};
+}
+// The target buffer holds code, so all of these empty it.
+inline bool EmptiesTargets(const Inst& x) {
+  return IsSfence(x.insn) || (x.insn & 0x707f) == 0x100f ||  // FENCE.I
+         (x.cls == kCsr && x.insn >> 20 == 0x180);           // satp
 }
 
 #endif  // SLOP_CORE_MODEL_MODEL_H_

@@ -23,7 +23,7 @@ struct BpredIn {
 };
 
 struct Bpred {
-  static constexpr int kTables = 2, kFast = 64, kRing = 256;
+  static constexpr int kTables = 2, kRing = 256;
   // History that picks the entry, and that its tag covers.
   static constexpr int kIndexHistory[kTables] = {11, 64}, kTagHistory[kTables] = {11, 32};
 
@@ -42,7 +42,7 @@ struct Bpred {
   };
 
   std::vector<Entry> table[kTables];
-  uint8_t fast[kFast];             // two-bit counters by address, 0..3
+  std::vector<uint8_t> fast;       // two-bit counters by address, 0..3
   Block blocks[kRing];
   Entry row[kTables];              // what the tables have just read
 
@@ -55,9 +55,8 @@ struct Bpred {
   bool replay = false;             // a redirect in the last cycle
   struct { bool valid = false, taken = false, wrong = false; } in_mem, train;
 
-  explicit Bpred(size_t entries = 2048) {
+  explicit Bpred(size_t entries = 2048, size_t counters = 64) : fast(counters, 1) {
     for (auto& t : table) t.resize(entries);
-    for (uint8_t& c : fast) c = 1;
   }
 
   Block& At(int64_t n) { return blocks[size_t(n) % kRing]; }
@@ -89,7 +88,7 @@ struct Bpred {
     bool taken;
     if (block >= next + second && Known(next + second, second ? false : path & 1, &taken))
       return taken;
-    return fast[pc >> 1 & (kFast - 1)] >= 2;
+    return fast[pc >> 1 & (fast.size() - 1)] >= 2;
   }
 
   // IF hands over the next branch with this guess. After Clock().
@@ -151,7 +150,7 @@ struct Bpred {
   }
 
   void TrainFast(uint64_t pc, bool taken) {
-    uint8_t& c = fast[pc >> 1 & (kFast - 1)];
+    uint8_t& c = fast[pc >> 1 & (fast.size() - 1)];
     if (taken && c < 3) c++;
     if (!taken && c > 0) c--;
   }

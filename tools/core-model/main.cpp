@@ -64,6 +64,7 @@ int CompareRtl(const std::vector<Trace>& traces, const Config& c) {
   for (const Trace& t : traces) {
     const Result r = Run(t, c);
     for (size_t g = 0; g < t.regions.size(); g++) {
+      if (!r.rtl[g]) Fail(t.name + " has no RTL cycles, it was recorded in QEMU");
       std::printf("%-14s %-18s %12" PRIu64 " %12" PRIu64 " %12" PRIu64 " %+7.2f%%\n",
                   t.name.c_str(), t.regions[g].name.c_str(), r.insts[g], r.rtl[g], r.cycles[g],
                   100.0 * double(r.cycles[g]) / double(r.rtl[g]) - 100);
