@@ -270,7 +270,8 @@ package slop_ooo_pkg;
     logic             valid;
     logic [ROB_W-1:0] at;         // place, without the lap
     logic             done;       // the result is there
-    logic             shut;       // cannot fail any more. FP and vector arithmetic at the head: as soon as it has started
+    logic             shut;       // cannot fail any more: once for each that could. FP and vector arithmetic at the head:
+                                  // as soon as it has started. For U_ALU, U_SLOW and U_NONE it says nothing, 0 or 1
     logic             fail;       // with done: all that is younger is wrong. Without: it has to be done again or it traps.
                                   // The done comes with it or earlier, never later
   } report_t;

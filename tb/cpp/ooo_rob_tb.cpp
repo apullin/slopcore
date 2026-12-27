@@ -55,7 +55,7 @@ static std::deque<Insn> window;   // as the circuit's registers have it
 static int free_place = 0;        // behind the last one that went in
 static long retired = 0, together = 0, fp_alone = 0, branch_alone = 0, wrong = 0, redone = 0,
             by_head = 0, full = 0, one_free = 0, idle = 0, late_groups = 0, late_reports = 0,
-            twice = 0, all_five = 0, others = 0;
+            twice = 0, all_five = 0, others = 0, needless = 0;
 
 static int After(int rob) {
   const int lap = rob >> kRobBits, place = rob & ((1 << kRobBits) - 1);
@@ -226,8 +226,9 @@ static Insn NewInsn(const Mix& mix, int rob) {
   x.done = x.unit == kNone;
   const bool fails = Percent(mix.fail), wrong_way = Rnd(2);
   switch (x.unit) {
-    case kAlu: x.still = {{int(Rnd(2)), true, false, false}}; break;
-    case kSlow: x.still = {{kPipe, true, false, false}}; break;
+    // These two cannot fail: whether their report says so must not matter.
+    case kAlu: x.still = {{int(Rnd(2)), true, bool(Rnd(2)), false}}; break;
+    case kSlow: x.still = {{kPipe, true, bool(Rnd(2)), false}}; break;
     case kBranch: x.still = {{kLane0, true, !fails, fails}}; break;
     case kLoad: x.still = {{kPipe, !fails, !fails, fails}}; break;
     case kStore:
@@ -273,6 +274,7 @@ static Inputs NextInputs(const Mix& mix, const Outputs& now) {
     in.said[k] = true;
     in.at[k] = Place(x->rob);
     in.report[k] = x->still[0];
+    needless += in.report[k].shut && !x->open;
     x->still.erase(x->still.begin());
     count++;
   }
@@ -335,5 +337,6 @@ int main(int argc, char** argv) {
   Happened("times two reports about one instruction in one cycle", twice);
   Happened("cycles with five reports", all_five);
   Happened("times progress_o.other was not progress_o.open", others);
+  Happened("reports that something cannot fail any more that never could", needless);
   return Finish(dut, "reorder buffer");
 }
