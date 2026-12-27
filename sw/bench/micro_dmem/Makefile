@@ -1,5 +1,5 @@
 # micro_dmem: data-side memory hierarchy (pointer chase over a sweep of
-# working-set sizes, load and store streams) in cycles per load/store
+# working-set sizes, load and store streams, copies) in cycles per load/store
 # (../micro_common/README.md). Run by the performance harness:
 # make -C sim perf BENCHES=micro_dmem. `make` here builds
 # build/micro_dmem.{elf,bin,dis}; `make run` runs it on soc_rtl_tb.
