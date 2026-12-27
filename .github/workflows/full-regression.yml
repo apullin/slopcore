@@ -63,6 +63,7 @@ jobs:
         run: bash sim/test_run_linux_boot.sh
 
       - name: Install Verilator and the device tree compiler
+        timeout-minutes: 10
         run: |
           sudo apt-get update
           sudo apt-get install -y verilator build-essential clang device-tree-compiler
@@ -125,6 +126,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install host tools
+        timeout-minutes: 10
         run: |
           sudo apt-get update
           sudo apt-get install -y verilator ccache build-essential
