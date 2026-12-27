@@ -488,6 +488,16 @@ ooo-lint: ooo-lint_mem_late ooo-lint_mem_early
 ooo-list: ooo-list_mem_late
 ooo-levels: ooo-levels_mem_late
 
+# Decode (#188, #192), around today's decoder. slop_rvc is only for the test.
+OOO_FILES_decode := ../core/slop_pkg.sv ../core/slop_bext_pkg.sv slop_ooo_pkg.sv ../core/slop_decoder.sv \
+                    ../core/slop_rvc.sv slop_ooo_decode.sv slop_ooo_decode_top.sv
+$(eval $(call OOO_RULE,decode,decode))
+.PHONY: ooo_decode
+ooo: ooo_decode
+ooo-lint: ooo-lint_decode
+ooo-list: ooo-list_decode
+ooo-levels: ooo-levels_decode
+
 ## ---- RVC decompressor unit test --------------------------------------------
 $(BUILD)/rvc_tb: $(ROOT)/tb/cpp/rvc_tb.cpp $(RTL)/slop_rvc.sv | $(BUILD) $(OBJ)
 	$(VERILATOR) $(VFLAGS) $(OBJ)/rvc --top-module slop_rvc \
