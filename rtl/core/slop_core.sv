@@ -183,291 +183,21 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
   // ------------------------------------------------------------
   // IF stage
   // ------------------------------------------------------------
-  logic [63:0] pc_q, pc_d;
-  // Reset PC without an async-load flop: pc_r resets to 0 and
-  // boot_q (async-set, cleared by the first PC update after
-  // reset) selects boot_pc_i until then. With boot_pc_i stable
-  // until that update (a strap), pc_q reads exactly as an async
-  // load of boot_pc_i would, but maps to plain set/reset flops
-  // (ASIC libraries have no async-load D flop).
-  logic [63:0] pc_r;
-  logic        boot_q;
-  assign pc_q = boot_q ? boot_pc_i : pc_r;
   logic        stall, lu_stall, csr_stall;  // ID waits: load-use, CSR write
   logic        mul_stall, cry_stall;        // ... or the result of a multiply, a crypto op
   logic        cry_busy;    // a carry-less multiply needs another cycle in MEM
   logic        flush;
   logic [63:0] redirect_pc;
   logic        freeze;
+  // slop_fetch (u_fetch, below)
   logic        fetch_fault, fetch_stall;
-  logic [63:0] fetch_cause;
-
-  // Fetch realignment for 16-bit parcels (stage 5 C):
-  // the MMU translates (and the PMP checks) one aligned 32-bit
-  // fetch word at a time. A 32-bit instruction starting in the
-  // upper half completes in the same cycle when the fetch buffer
-  // holds its second parcel and that word is known to be allowed
-  // (split_ok, below). Otherwise it latches its low parcel
-  // (straddle_q) and completes from the next aligned word next
-  // cycle; that second fetch is translated (and may fault)
-  // independently, with tval naming the second half's address.
-  logic        straddle_q;
-  logic [15:0] straddle_lo_q;
+  logic [63:0] fetch_cause, fetch_tval;
   logic [63:0] fetch_va;
-  assign fetch_va = straddle_q ? (pc_q + 64'd2)
-                               : {pc_q[63:2], 2'b00};
-  // Physical addresses are 56 bits: an untranslated (M-mode /
-  // Bare) address at or above 2^56 access-faults. Translated
-  // PAs from the MMU are 56-bit by construction. Gated on
-  // mmu_if_ok: while a walk is in flight if_pa_o still carries
-  // the raw VA, which may be a high canonical address.
-  logic fetch_pa_illegal;
+  logic        fencei_block;
+  logic [43:0] fpa_q;           // PMP verdict for a whole page
+  logic        fpa_allow;
+  fetched_t    fetch1, fetch2;
   assign mmu_if_ok = mmu_if_xl && pmp_rdy[0];
-  assign fetch_pa_illegal = mmu_if_ok && |mmu_if_pa[63:56];
-  // IALIGN=16 (C extension): only translation and PMP faults
-  // remain at fetch.
-  assign fetch_fault = mmu_if_fault || fetch_pa_illegal ||
-                       (mmu_if_ok && !pmp_allow_fetch);
-  assign fetch_cause = (mmu_if_fault && mmu_if_fault_page) ? 64'd12 : 64'd1;
-  // Fetch buffer (#61): two doubleword slots. Slot 0 holds the
-  // doubleword of pc_q, slot 1 the one after it; fb_v_q marks the
-  // valid 32-bit words (an uncacheable fetch returns only one).
-  // The buffer supplies data only: the word IF consumes is still
-  // translated and PMP-checked in that cycle, as before, so faults
-  // and their priority do not depend on what was prefetched.
-  // A demand request fetches the word IF waits for. While IF has
-  // its word and slot 1 is empty, the next doubleword is
-  // prefetched if it is in the same page (same translation), slot 0
-  // came from cacheable memory (cacheability is per page or
-  // coarser), and the PMP allows the whole page. It is requested
-  // while slot 0 is still on its way: the I$ takes a request before
-  // it has answered the last one only if that one hit, so it was
-  // cacheable (#58).
-  logic [63:0] fb_q [2];
-  logic [1:0]  fb_v_q [2];
-  logic        fb_wide_q, fb_wide1_q;   // slot 0/1: whole, from cacheable memory
-  logic        ifq_pend_q, ifq_drop_q;  // request outstanding / stale
-  logic        ifq_slot_q, ifq_w1_q;    // its slot, its word in it
-  logic        fencei_block, if_shift, fb_kill;
-  logic        rsp_ok;
-  logic [1:0]  rsp_mask;
-  assign rsp_ok = irsp_valid_i && ifq_pend_q && !ifq_drop_q;
-  assign rsp_mask = irsp_wide_i ? 2'b11 : ifq_w1_q ? 2'b10 : 2'b01;
-  // Target buffer (#138): the doublewords at the last targets of jumps
-  // and taken branches, looked up with pc_q. When slot 0 is empty after
-  // a jump, a hit supplies it in the target's first IF cycle, and the
-  // I$ is free to fetch the doubleword after it. An entry was cacheable
-  // and its page wholly allowed by the PMP when stored. Everything that can change the translation, the PMP,
-  // the privilege or the code empties the buffer (tb_kill). IF still
-  // translates and PMP-checks each word it consumes.
-  localparam int unsigned TB = 16;
-  logic [TB-1:0] tb_v_q;
-  logic [56:0]   tb_tag_q [TB];
-  logic [63:0]   tb_d_q [TB];
-  logic [3:0]    tb_idx;
-  logic          tb_hit, tb_use, tb_kill, tb_alloc, tb_tgt_q;
-  assign tb_idx = pc_q[6:3];
-  assign tb_hit = tb_v_q[tb_idx] && (tb_tag_q[tb_idx] == pc_q[63:7]);
-  assign tb_use = tb_hit && (fb_v_q[0] == 2'b00);
-  // Slot contents including this cycle's response.
-  logic [63:0] fb_d [2];
-  logic [1:0]  fb_v [2];
-  always_comb begin
-    for (int s = 0; s < 2; s++) begin
-      fb_v[s] = fb_v_q[s];
-      if (rsp_ok && (ifq_slot_q == s[0])) fb_v[s] = fb_v_q[s] | rsp_mask;
-      fb_d[s][31:0]  = fb_v_q[s][0] ? fb_q[s][31:0]  : irsp_rdata_i[31:0];
-      fb_d[s][63:32] = fb_v_q[s][1] ? fb_q[s][63:32] : irsp_rdata_i[63:32];
-    end
-    if (tb_use) begin
-      fb_v[0] = 2'b11;
-      fb_d[0] = tb_d_q[tb_idx];
-    end
-  end
-  logic        need_slot, need_w1, fetch_word_ok, need_held, same_page;
-  logic        ifq_live, need_cov;
-  logic [31:0] fetch_word;
-  assign need_slot = straddle_q && pc_q[2];
-  assign need_w1 = straddle_q ? !pc_q[2] : pc_q[2];
-  assign fetch_word_ok = fb_v[need_slot][need_w1];
-  assign need_held = fb_v_q[need_slot][need_w1] || (tb_use && !need_slot);
-  // Held, or requested and still wanted (from flops: the request
-  // address does not wait for the I$'s hit).
-  assign ifq_live = ifq_pend_q && !ifq_drop_q;
-  assign need_cov = need_held || (ifq_live && (ifq_slot_q == need_slot));
-  assign fetch_word = need_w1 ? fb_d[need_slot][63:32] : fb_d[need_slot][31:0];
-  assign same_page = (pc_q[11:3] != 9'h1FF);
-  // A translation miss, or a translated (non-faulting) fetch
-  // whose word has not arrived yet.
-  assign fetch_stall = !fetch_fault && !(mmu_if_ok && fetch_word_ok);
-
-  // PMP verdict for the whole page of pc_q, from a registered address:
-  // usable in the cycle it is computed, then kept for as long as fetch
-  // stays in that page (also across jumps). tb_kill drops it with the
-  // target buffer. A page the PMP splits counts as not allowed: IF then
-  // fetches word by word.
-  logic [43:0] fpa_q;
-  logic [51:0] pgv_vpn_q;
-  logic        fpa_v_q, fpa_allow, fpa_set, pgv_v_q, pgv_ok_q, pgv_match, pg_ok;
-  assign pgv_match = (pgv_vpn_q == pc_q[63:12]) && (fpa_v_q || pgv_v_q);
-  // FPGA_TIMING: the PMP table gives the verdict of the page being
-  // fetched from along with its translation; the register serves while
-  // the second half of an instruction is fetched (straddle_q).
-  if (FPGA_TIMING) begin : g_pg_tab
-    assign pg_ok = tb_hit || (straddle_q ? (pgv_match && pgv_ok_q) : (mmu_if_ok && fpa_allow));
-  end else begin : g_pg_reg
-    assign pg_ok = tb_hit || (pgv_match && (fpa_v_q ? fpa_allow : pgv_ok_q));
-  end
-  assign fpa_set = mmu_if_ok && !fetch_fault && !straddle_q && !pgv_match;
-
-  logic ifq_demand, ifq_ahead;
-  logic f2_v, f2_taken;   // a second instruction (below); predicted taken
-  assign ifq_demand = mmu_if_ok && !fetch_fault && !need_cov;
-  assign ifq_ahead = mmu_if_ok && !fetch_fault && need_cov && !straddle_q &&
-                     (fb_v_q[1] == 2'b00) && !(ifq_live && ifq_slot_q) &&
-                     (fb_wide_q || tb_use || ifq_live) && same_page &&
-                     pg_ok && !(fetch_word_ok && bp_taken) && !(f2_v && f2_taken);
-  assign ireq_valid_o = (ifq_demand || ifq_ahead) && !fencei_block;
-  assign ireq_addr_o = need_cov ? {mmu_if_pa[63:12], pc_q[11:3] + 9'd1, 3'b000}
-                                : mmu_if_pa;
-
-  // Parcel assembly and decompression.
-  logic [15:0] parcel16;
-  logic        parcel_long, rvc_illegal, straddle_enter;
-  logic [31:0] fetch_instr, rvc_expanded;
-  logic        fetch_rvc;
-  logic [63:0] fetch_tval;
-  assign parcel16 = pc_q[1] ? fetch_word[31:16]
-                            : fetch_word[15:0];
-  assign parcel_long = (parcel16[1:0] == 2'b11);
-  // The second parcel of an instruction in the upper half of a word
-  // is at hand: in the same doubleword, or first in slot 1 (same
-  // page), with the PMP allowing that whole page.
-  logic        split_ok;
-  logic [15:0] split_hi;
-  assign split_ok = pc_q[2] ? (fb_v[1][0] && same_page && pg_ok)
-                            : (fb_v[0][1] && pg_ok);
-  assign split_hi = pc_q[2] ? fb_d[1][15:0] : fb_d[0][47:32];
-  assign straddle_enter = !straddle_q && parcel_long && pc_q[1] &&
-                          !split_ok && !fetch_fault && !fetch_stall;
-  slop_rvc u_rvc (
-      .in_i      (parcel16),
-      .out_o     (rvc_expanded),
-      .illegal_o (rvc_illegal)
-  );
-  always_comb begin
-    if (straddle_q) begin
-      fetch_instr = {fetch_word[15:0], straddle_lo_q};
-      fetch_rvc = 1'b0;
-    end else if (!parcel_long) begin
-      fetch_instr = rvc_illegal ? 32'b0 : rvc_expanded;
-      fetch_rvc = 1'b1;
-    end else begin
-      fetch_instr = pc_q[1] ? {split_hi, parcel16} : fetch_word;
-      fetch_rvc = 1'b0;
-    end
-  end
-  assign fetch_tval = straddle_q ? (pc_q + 64'd2) : pc_q;
-
-  // Branch prediction (#57), on the instruction IF is about to hand to
-  // ID: a conditional branch by the direction predictor (slop_bpred), a
-  // JAL always, both to the target in the instruction itself, a return
-  // (JALR through x1/x5) to the top of the return stack, and any other
-  // JALR where slop_jpred thinks it goes, if it knows it. EX checks
-  // every prediction (flush), so the state here is only a hint and
-  // needs no invalidation.
-  logic        jp_known;                // a target for the next indirect jump
-  logic [38:1] jp_ret_va, jp_ind_va;    // bit 38 is the sign (Sv39)
-  logic [63:0] jp_ret, jp_ind;
-  assign jp_ret = {{25{jp_ret_va[38]}}, jp_ret_va, 1'b0};
-  assign jp_ind = {{25{jp_ind_va[38]}}, jp_ind_va, 1'b0};
-  logic        bp_jal, bp_br, bp_jalr, bp_link_rd, bp_link_rs1;
-  logic        bp_call, bp_ret, bp_taken;
-  logic [63:0] bp_seq, bp_target, bp_imm;
-  logic        bp_dir;                  // the guess if it is a branch
-  assign bp_jal  = (fetch_instr[6:0] == 7'b1101111);
-  assign bp_br   = (fetch_instr[6:0] == 7'b1100011) && (fetch_instr[14:13] != 2'b01);
-  assign bp_jalr = (fetch_instr[6:0] == 7'b1100111) && (fetch_instr[14:12] == 3'b000);
-  assign bp_link_rd  = (fetch_instr[11:7] == 5'd1) || (fetch_instr[11:7] == 5'd5);
-  assign bp_link_rs1 = (fetch_instr[19:15] == 5'd1) || (fetch_instr[19:15] == 5'd5);
-  assign bp_call = (bp_jal || bp_jalr) && bp_link_rd;
-  assign bp_ret  = bp_jalr && bp_link_rs1 && !bp_link_rd;
-  assign bp_taken = !fetch_fault && (bp_jal || (bp_br && bp_dir) ||
-                                     (bp_jalr && (bp_ret || jp_known)));
-  assign bp_seq = pc_q + (fetch_rvc ? 64'd2 : 64'd4);
-  assign bp_imm = bp_jal ?
-      {{43{fetch_instr[31]}}, fetch_instr[31], fetch_instr[19:12], fetch_instr[20],
-       fetch_instr[30:21], 1'b0} :
-      {{51{fetch_instr[31]}}, fetch_instr[31], fetch_instr[7], fetch_instr[30:25],
-       fetch_instr[11:8], 1'b0};
-  assign bp_target = bp_jalr ? (bp_ret ? jp_ret : jp_ind) : (pc_q + bp_imm);
-
-  // The instruction after it (#58), handed over in the same cycle if
-  // its bytes are buffered, in the same page, and that page is allowed
-  // as a whole (so it cannot fault), and if the first one is not a jump
-  // or predicted taken. Its position depends on the first one's length:
-  // both cases are worked out in parallel.
-  logic [7:0][15:0] f2_win;
-  logic [7:0]       f2_have;
-  logic [1:0]       f2c_ok, f2c_rvc, f2c_br, f2c_dir, f2c_taken, f2c_call, f2c_ret, f2c_ind;
-  logic [1:0][15:0] f2c_parcel;
-  logic [1:0][31:0] f2c_instr;
-  logic [1:0][63:0] f2c_pc, f2c_seq, f2c_target;
-  logic             f2_rvc, f2_br, f2_call, f2_ret, f2_ind;
-  logic [15:0]      f2_parcel;
-  logic [31:0]      f2_instr;
-  logic [63:0]      f2_pc, f2_seq, f2_target;
-  assign f2_win = {fb_d[1], fb_d[0]};
-  assign f2_have = {{2{fb_v[1][1] && same_page}}, {2{fb_v[1][0] && same_page}},
-                    {2{fb_v[0][1]}}, {2{fb_v[0][0]}}};
-  for (genvar c = 0; c < 2; c++) begin : g_f2
-    logic [2:0]  pos, pos1;
-    logic        long_i, ill, jal, jalr, link_rd, link_rs1;
-    logic [31:0] exp_i, ins;
-    logic [63:0] imm;
-    assign pos = {1'b0, pc_q[2:1]} + 3'(c + 1);
-    assign pos1 = {1'b0, pc_q[2:1]} + 3'(c + 2);
-    assign f2c_parcel[c] = f2_win[pos];
-    assign long_i = (f2c_parcel[c][1:0] == 2'b11);
-    assign f2c_ok[c] = f2_have[pos] && (!long_i || f2_have[pos1]);
-    slop_rvc u_rvc2 (
-        .in_i      (f2c_parcel[c]),
-        .out_o     (exp_i),
-        .illegal_o (ill)
-    );
-    assign ins = long_i ? {f2_win[pos1], f2c_parcel[c]} : ill ? 32'd0 : exp_i;
-    assign f2c_instr[c] = ins;
-    assign f2c_rvc[c] = !long_i;
-    assign f2c_pc[c] = pc_q + 64'(2 * (c + 1));
-    assign f2c_seq[c] = pc_q + (long_i ? 64'(2 * (c + 3)) : 64'(2 * (c + 2)));
-    assign jal = (ins[6:0] == 7'b1101111);
-    assign f2c_br[c] = (ins[6:0] == 7'b1100011) && (ins[14:13] != 2'b01);
-    assign jalr = (ins[6:0] == 7'b1100111) && (ins[14:12] == 3'b000);
-    assign link_rd = (ins[11:7] == 5'd1) || (ins[11:7] == 5'd5);
-    assign link_rs1 = (ins[19:15] == 5'd1) || (ins[19:15] == 5'd5);
-    assign f2c_call[c] = (jal || jalr) && link_rd;
-    assign f2c_ret[c] = jalr && link_rs1 && !link_rd;
-    assign f2c_ind[c] = jalr && !f2c_ret[c];
-    assign f2c_taken[c] = jal || (f2c_br[c] && f2c_dir[c]) || f2c_ret[c] ||
-                          (f2c_ind[c] && jp_known);
-    assign imm = jal ?
-        {{43{ins[31]}}, ins[31], ins[19:12], ins[20], ins[30:21], 1'b0} :
-        {{51{ins[31]}}, ins[31], ins[7], ins[30:25], ins[11:8], 1'b0};
-    assign f2c_target[c] = jalr ? (f2c_ret[c] ? jp_ret : jp_ind) : (f2c_pc[c] + imm);
-  end
-  assign f2_v = Dual && !straddle_q && !fetch_fault && !fetch_stall && pg_ok &&
-                !straddle_enter && !bp_taken && !bp_jalr && f2c_ok[parcel_long];
-  assign f2_taken = f2c_taken[parcel_long];
-  assign f2_br = f2c_br[parcel_long];
-  assign f2_call = f2c_call[parcel_long];
-  assign f2_ret = f2c_ret[parcel_long];
-  assign f2_ind = f2c_ind[parcel_long];
-  assign f2_rvc = f2c_rvc[parcel_long];
-  assign f2_parcel = f2c_parcel[parcel_long];
-  assign f2_instr = f2c_instr[parcel_long];
-  assign f2_pc = f2c_pc[parcel_long];
-  assign f2_seq = f2c_seq[parcel_long];
-  assign f2_target = f2c_target[parcel_long];
 
   // IF/ID: a queue of two instructions. ID issues the older one, or
   // both; what is left moves up and IF refills the rest. The younger
@@ -482,12 +212,10 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
   logic        pair;            // ID issues both
   logic        id_go;           // the older entry leaves ID (or is empty)
   logic        rem0, rem1;      // entries still occupied after this cycle's issue
-  logic        if_room;         // IF can hand over an instruction
-  logic        if_give1, if_give2;
+  logic        if_give1, if_give2;  // IF hands over one, two
   assign id_go = !stall && !ex_hold;
   assign rem0 = id_go ? (ifid1_valid_q && !pair) : (ifid_valid_q || !Dual);
   assign rem1 = !id_go && ifid1_valid_q;
-  assign if_room = (Dual && !fetch_fault) ? !rem1 : !rem0;
 
   // IF/ID register
   logic        ifid_valid_q;
@@ -1124,12 +852,12 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
     // The direction predictor counts the branches on their way to EX. One
     // that carries a trap (an interrupt) leaves the count when that is taken.
     if (!ifid_valid_q && !ifid1_valid_q && !idex_valid_q &&
-        !(exmem_valid_q && exmem_exc_q) && !trap_fire && (u_bpred.next_q != u_bpred.ex_q))
+        !(exmem_valid_q && exmem_exc_q) && !trap_fire && (u_fetch.u_bpred.next_q != u_fetch.u_bpred.ex_q))
       $error("slop_core: the predictor waits for a branch that was thrown away");
     // The same for the jump predictor: path, return stack, jump numbers.
     if (!ifid_valid_q && !ifid1_valid_q && !idex_valid_q &&
         !(exmem_valid_q && exmem_exc_q) && !trap_fire &&
-        ({u_jpred.path, u_jpred.if_q.top, u_jpred.if_q.pops, u_jpred.if_q.no} != u_jpred.ex_q))
+        ({u_fetch.u_jpred.path, u_fetch.u_jpred.if_q.top, u_fetch.u_jpred.if_q.pops, u_fetch.u_jpred.if_q.no} != u_fetch.u_jpred.ex_q))
       $error("slop_core: the jump predictor counts a jump that was thrown away");
   end
   // The multi-cycle M unit's state exists only with COMB = 0 (the
@@ -1788,7 +1516,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
       drsp_valid_i |-> (dq_pend_q || (mem_issue && dreq_ready_i)))
     else $error("core: data response with no request");
   a_tb_cached: assert property (@(posedge clk_i) disable iff (!chk_live_q)
-      tb_alloc |->
+      u_fetch.tb_alloc |->
       pma_cacheable(mmu_if_pa, cache_en_i, C0_BASE, C0_SIZE, C1_BASE, C1_SIZE))
     else $error("core: uncached code in the target buffer");
   a_vl_max: assert property (@(posedge clk_i) disable iff (!chk_live_q)
@@ -1843,15 +1571,6 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
       !(wb_write && (memwb_mulh_q || memwb_cryh_q) &&
         f_hit(chk_uses1, idex1_rs1_addr_q, idex1_rs2_addr_q, memwb_rd_q)))
     else $error("slop_core: lane 1 reads a result still in a pipelined unit");
-  a_page: assert property (@(posedge clk_i) disable iff (!chk_live_q)
-      (pg_ok && mmu_if_ok && !straddle_q) |-> pmp_allow_fetch)
-    else $error("slop_core: page verdict allows a word the PMP refuses");
-  a_ireq: assert property (@(posedge clk_i) disable iff (!chk_live_q)
-      (ireq_valid_o && ireq_ready_i) |-> (!ifq_pend_q || irsp_valid_i))
-    else $error("slop_core: fetch request accepted over an unanswered one");
-  a_irsp: assert property (@(posedge clk_i) disable iff (!chk_live_q)
-      irsp_valid_i |-> ifq_pend_q)
-    else $error("core: fetch response with no request");
   // The walker takes only the response to its own request: when a
   // response reaches it (walk_rsp) it still presents the PTE
   // address and kind it issued. A walk that takes the read of a
@@ -2272,20 +1991,68 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
   // ------------------------------------------------------------
   // PC and pipeline registers
   // ------------------------------------------------------------
-  always_comb begin
-    if (flush)                             pc_d = redirect_pc;
-    else if (!if_room || freeze || fetch_stall || straddle_enter)
-                                           pc_d = pc_q;
-    else if (fetch_fault)                  pc_d = pc_q + 64'd4;
-    else if (f2_v && !rem0)                pc_d = f2_taken ? f2_target : f2_seq;
-    else                                   pc_d = bp_taken ? bp_target : bp_seq;
-  end
-
   logic ex_done, ex_link_rd, ex_link_rs1;
   assign ex_done = idex_valid_q && !idex_exc_q && !ex_illegal && !trap_take &&
                    !freeze && !mem_stall && !ex_hold;
   assign ex_link_rd  = (idex_rd_q == 5'd1) || (idex_rd_q == 5'd5);
   assign ex_link_rs1 = (idex_rs1_addr_q == 5'd1) || (idex_rs1_addr_q == 5'd5);
+  outcome_t ex_outcome;
+  assign ex_outcome = '{
+      done:    ex_done,
+      branch:  idex_ctrl_q.branch,
+      taken:   branch_taken,
+      jumped:  ex_taken,
+      to:      redirect_pc[38:1],
+      call:    (idex_ctrl_q.jal || idex_ctrl_q.jalr) && ex_link_rd,
+      ret:     idex_ctrl_q.jalr && ex_link_rs1 && !ex_link_rd,
+      ind:     idex_ctrl_q.jalr && !(ex_link_rs1 && !ex_link_rd),
+      guessed: idex_pred_q,
+      wrong:   ex_mispredict
+  };
+
+  slop_fetch #(.DUAL(Dual)) u_fetch (
+      .clk_i         (clk_i),
+      .rst_ni        (rst_ni),
+      .boot_pc_i     (boot_pc_i),
+      .go_i          (!freeze && !mem_stall),
+      .room1_i       (!rem1),
+      .room2_i       (!rem0),
+      .give1_o       (if_give1),
+      .instr1_o      (fetch1),
+      .give2_o       (if_give2),
+      .instr2_o      (fetch2),
+      .fault_o       (fetch_fault),
+      .cause_o       (fetch_cause),
+      .tval_o        (fetch_tval),
+      .stall_o       (fetch_stall),
+      .trap_i        (trap_take),
+      .trap_pc_i     (trap_target),
+      .flush_i       (flush),
+      .flush_pc_i    (redirect_pc),
+      .flush_jump_i  (idex_ctrl_q.branch || idex_ctrl_q.jal || idex_ctrl_q.jalr),
+      .outcome_i     (ex_outcome),
+      .mem_pc_i      (exmem_pc_q[6:1]),
+      .va_o          (fetch_va),
+      .pa_ok_i       (mmu_if_ok),
+      .pa_i          (mmu_if_pa),
+      .fault_i       (mmu_if_fault),
+      .fault_page_i  (mmu_if_fault_page),
+      .allow_i       (pmp_allow_fetch),
+      .page_o        (fpa_q),
+      .page_allow_i  (fpa_allow),
+      .inval_i       (icache_inval_o),
+      .block_i       (fencei_block),
+      .ireq_valid_o  (ireq_valid_o),
+      .ireq_ready_i  (ireq_ready_i),
+      .ireq_addr_o   (ireq_addr_o),
+      .irsp_valid_i  (irsp_valid_i),
+      .irsp_rdata_i  (irsp_rdata_i),
+      .irsp_wide_i   (irsp_wide_i)
+  );
+  // An uncacheable fetch may have side effects, so it is only made
+  // for an instruction that will execute: it waits (slop_icache)
+  // until no older instruction is left that could redirect or trap.
+  assign ireq_spec_o = ifid_valid_q || idex_valid_q || exmem_valid_q || memwb_valid_q;
 
   // FENCE.I marker travelling with EX/MEM (qualified by
   // exmem_valid_q; same update condition as the EX/MEM register).
@@ -2297,165 +2064,8 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
     end
   end
 
-  // Fetch-buffer bookkeeping (see fetch_word_ok above). IF
-  // consumes on the same condition that loads IF/ID (or enters a
-  // straddle) below; when pc_q moves into the next doubleword, slot
-  // 1 becomes slot 0 (if_shift). A flush or trap empties the
-  // buffer.
-  logic if_redirect, if_consume, if_jump, ifq_issue, ifq_left;
-  assign if_redirect = trap_take || (flush && !freeze && !mem_stall);
-  assign if_consume = !trap_take && !freeze && !mem_stall && !flush &&
-                      !fetch_stall && if_room;
-  assign if_give1 = if_consume && !straddle_enter;
-  assign if_give2 = if_give1 && f2_v && !rem0;
-  assign if_shift = if_give1 && !bp_taken && !(if_give2 && f2_taken) &&
-                    (pc_d[3] != pc_q[3]);
-  // A predicted jump leaves the buffer like a flush does.
-  assign if_jump = if_give1 && (bp_taken || (if_give2 && f2_taken));
-  // An uncacheable fetch may have side effects, so it is only made
-  // for an instruction that will execute: it waits (slop_icache)
-  // until no older instruction is left that could redirect or trap.
-  assign ireq_spec_o = ifid_valid_q || idex_valid_q || exmem_valid_q || memwb_valid_q;
-  assign fb_kill = if_redirect || if_jump;
-  assign ifq_issue = ireq_valid_o && ireq_ready_i;
-  assign ifq_left = ifq_pend_q && !irsp_valid_i;  // stays outstanding
-  // Target buffer upkeep. Slot 0 is stored while it still holds the
-  // doubleword of the last jump's target (tb_tgt_q).
-  assign tb_kill = trap_take || icache_inval_o ||
-                   (if_redirect && !(idex_ctrl_q.branch || idex_ctrl_q.jal ||
-                                     idex_ctrl_q.jalr));
-  assign tb_alloc = tb_tgt_q && !tb_hit && mmu_if_ok && !fetch_fault &&
-                    (fb_v[0] == 2'b11) && pg_ok &&
-                    (fb_wide_q || (rsp_ok && !ifq_slot_q && irsp_wide_i));
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
-      tb_v_q <= '0;
-      tb_tgt_q <= 1'b0;
-    end else begin
-      if (tb_alloc) tb_v_q[tb_idx] <= 1'b1;
-      if (tb_kill) tb_v_q <= '0;
-      if (if_redirect || if_jump) tb_tgt_q <= 1'b1;
-      else if (if_shift) tb_tgt_q <= 1'b0;
-    end
-  end
-  always_ff @(posedge clk_i) begin
-    if (tb_alloc) begin
-      tb_tag_q[tb_idx] <= pc_q[63:7];
-      tb_d_q[tb_idx] <= fb_d[0];
-    end
-  end
-
-  slop_bpred #(.IW(BPRED_IW)) u_bpred (
-      .clk_i         (clk_i),
-      .rst_ni        (rst_ni),
-      .pc_i          (pc_q[15:1]),
-      .pc2_i         ({f2c_pc[1][6:1], f2c_pc[0][6:1]}),
-      .br_i          (bp_br),
-      .taken_o       (bp_dir),
-      .taken2_o      (f2c_dir),
-      .give_i        (if_give1 && !fetch_fault && bp_br),
-      .give2_i       (if_give2 && f2_br),
-      .give2_taken_i (f2_taken),
-      .done_i        (ex_done && idex_ctrl_q.branch),
-      .taken_i       (branch_taken),
-      .wrong_i       (ex_mispredict),
-      .redirect_i    (if_redirect),
-      .trap_i        (trap_take),
-      .mem_go_i      (!freeze && !mem_stall),
-      .mem_pc_i      (exmem_pc_q[6:1])
-  );
-
-  slop_jpred #(.IW(JPRED_IW)) u_jpred (
-      .clk_i         (clk_i),
-      .rst_ni        (rst_ni),
-      .pc_i          (pc_q[18:1]),
-      .jump_i        (if_jump),
-      // (No second instruction behind a jump.)
-      .call_i        (if_give1 && !fetch_fault && (bp_call || (if_give2 && f2_call))),
-      .after_i       (bp_call ? bp_seq[38:1] : f2_seq[38:1]),
-      .ret_i         (if_give1 && !fetch_fault && (bp_ret || (if_give2 && f2_ret))),
-      .ind_i         (if_give1 && !fetch_fault && ((bp_jalr && !bp_ret) || (if_give2 && f2_ind))),
-      .ret_o         (jp_ret_va),
-      .known_o       (jp_known),
-      .to_o          (jp_ind_va),
-      .done_i        (ex_done),
-      .ex_jump_i     (ex_taken),
-      .ex_to_i       (redirect_pc[38:1]),
-      .ex_call_i     ((idex_ctrl_q.jal || idex_ctrl_q.jalr) && ex_link_rd),
-      .ex_ret_i      (idex_ctrl_q.jalr && ex_link_rs1 && !ex_link_rd),
-      .ex_ind_i      (idex_ctrl_q.jalr && !(ex_link_rs1 && !ex_link_rd)),
-      .ex_guessed_i  (idex_pred_q),
-      .ex_wrong_i    (ex_mispredict),
-      .redirect_i    (if_redirect),
-      .trap_i        (trap_take),
-      .mem_go_i      (!freeze && !mem_stall)
-  );
-
-  always_ff @(posedge clk_i or negedge rst_ni) begin
-    if (!rst_ni) begin
-      for (int s = 0; s < 2; s++) begin
-        fb_v_q[s] <= 2'b00;
-        fb_q[s] <= 64'd0;
-      end
-      fb_wide_q <= 1'b0;
-      fb_wide1_q <= 1'b0;
-      ifq_pend_q <= 1'b0;
-      ifq_drop_q <= 1'b0;
-      ifq_slot_q <= 1'b0;
-      ifq_w1_q <= 1'b0;
-      fpa_q <= 44'd0;
-      fpa_v_q <= 1'b0;
-      pgv_vpn_q <= 52'd0;
-      pgv_v_q <= 1'b0;
-      pgv_ok_q <= 1'b0;
-    end else begin
-      // Data. Slot 1 is prefetched only behind a cacheable slot 0, or
-      // fetched on demand for a straddle into the next page.
-      fb_v_q[0] <= if_shift ? fb_v[1] : fb_v[0];
-      fb_q[0]   <= if_shift ? fb_d[1] : fb_d[0];
-      fb_v_q[1] <= if_shift ? 2'b00 : fb_v[1];
-      fb_q[1]   <= fb_d[1];
-      fb_wide_q <= if_shift ? (fb_wide1_q || (rsp_ok && ifq_slot_q && irsp_wide_i))
-                            : (fb_wide_q || tb_use ||
-                               (rsp_ok && !ifq_slot_q && irsp_wide_i));
-      fb_wide1_q <= !if_shift && (fb_wide1_q || (rsp_ok && ifq_slot_q && irsp_wide_i));
-      // Outstanding request.
-      if (irsp_valid_i) ifq_pend_q <= 1'b0;
-      if (ifq_issue) begin
-        ifq_pend_q <= 1'b1;
-        ifq_drop_q <= 1'b0;
-        ifq_slot_q <= need_cov || need_slot;
-        ifq_w1_q <= ireq_addr_o[2];
-      end
-      if (if_shift && (ifq_left || ifq_issue)) begin
-        // Its slot moves down; a request for the doubleword IF just
-        // left (a fetch fault was consumed over it) is stale.
-        if (ifq_issue ? (need_cov || need_slot) : ifq_slot_q) ifq_slot_q <= 1'b0;
-        else ifq_drop_q <= 1'b1;
-      end
-      // PMP verdict.
-      fpa_v_q <= fpa_set && !tb_kill;
-      if (fpa_set) begin
-        fpa_q <= mmu_if_pa[55:12];
-        pgv_vpn_q <= pc_q[63:12];
-      end
-      if (FPGA_TIMING ? fpa_set : fpa_v_q) pgv_ok_q <= fpa_allow;
-      if (tb_kill || fpa_set) pgv_v_q <= 1'b0;
-      else if (fpa_v_q) pgv_v_q <= 1'b1;
-      if (fb_kill) begin
-        fb_v_q[0] <= 2'b00;
-        fb_v_q[1] <= 2'b00;
-        fb_wide_q <= 1'b0;
-        fb_wide1_q <= 1'b0;
-        if (ifq_left || ifq_issue) ifq_drop_q <= 1'b1;
-      end
-    end
-  end
-
-  always_ff @(posedge clk_i or negedge rst_ni) begin
-    if (!rst_ni) begin
-      pc_r <= 64'd0;
-      boot_q <= 1'b1;
       ifid_valid_q <= 1'b0;
       idex_valid_q <= 1'b0;
       exmem_valid_q <= 1'b0;
@@ -2473,8 +2083,6 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
       ifid_rvc_q <= 1'b0;
       ifid_parcel_q <= 16'd0;
       ifid_tval_q <= 64'd0;
-      straddle_q <= 1'b0;
-      straddle_lo_q <= 16'd0;
       idex_rvc_q <= 1'b0;
       idex_pc_q <= 64'd0;
       idex_pred_q <= 1'b0;
@@ -2533,11 +2141,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
       memwb1_result_q <= 64'd0;
       memwb1_rd_q <= 5'd0;
     end else if (trap_take) begin
-      // Precise trap entry: redirect and empty the pipeline,
-      // including any half-fetched straddled instruction.
-      boot_q <= 1'b0;
-      pc_r <= trap_target;
-      straddle_q <= 1'b0;
+      // Precise trap entry: empty the pipeline.
       ifid_valid_q <= 1'b0;
       idex_valid_q <= 1'b0;
       exmem_valid_q <= 1'b0;
@@ -2550,9 +2154,6 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
     end else if (!freeze && !mem_stall) begin
       // (mem_stall holds every pipeline register; the parked
       // MEM access retries once its translation resolves.)
-      boot_q <= 1'b0;
-      pc_r <= pc_d;
-
       memwb_valid_q <= exmem_valid_q;
       memwb_pc_q <= exmem_pc_q;
       memwb_result_q <= exmem_mul ? mul_lo : exmem_cry ? cry_lo : mem_result;
@@ -2668,19 +2269,18 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
         ifid_valid_q <= 1'b0;
         ifid1_valid_q <= 1'b0;
         ifid_exc_q <= 1'b0;
-        straddle_q <= 1'b0;
       end else begin
         if (!rem0) begin
           ifid_valid_q <= if_give1;
           ifid_exc_q <= if_give1 && fetch_fault;
           if (if_give1) begin
-            ifid_pc_q <= pc_q;
-            ifid_instr_q <= fetch_fault ? 32'd0 : fetch_instr;
+            ifid_pc_q <= fetch1.pc;
+            ifid_instr_q <= fetch_fault ? 32'd0 : fetch1.instr;
             ifid_cause_q <= fetch_cause;
-            ifid_rvc_q <= fetch_rvc && !fetch_fault;
-            ifid_pred_q <= bp_taken;
-            ifid_ptgt_q <= bp_target;
-            ifid_parcel_q <= parcel16;
+            ifid_rvc_q <= fetch1.rvc && !fetch_fault;
+            ifid_pred_q <= fetch1.pred;
+            ifid_ptgt_q <= fetch1.ptgt;
+            ifid_parcel_q <= fetch1.parcel;
             ifid_tval_q <= fetch_tval;
           end
         end else if (id_go) begin
@@ -2695,17 +2295,12 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
         end
         if (!rem1) begin
           ifid1_valid_q <= rem0 ? if_give1 : if_give2;
-          ifid1_pc_q <= rem0 ? pc_q : f2_pc;
-          ifid1_instr_q <= rem0 ? fetch_instr : f2_instr;
-          ifid1_rvc_q <= rem0 ? fetch_rvc : f2_rvc;
-          ifid1_pred_q <= rem0 ? bp_taken : f2_taken;
-          ifid1_ptgt_q <= rem0 ? bp_target : f2_target;
-          ifid1_parcel_q <= rem0 ? parcel16 : f2_parcel;
-        end
-        if (if_consume) begin
-          // A straddle holds the low parcel and completes next cycle.
-          straddle_q <= straddle_enter;
-          if (straddle_enter) straddle_lo_q <= parcel16;
+          ifid1_pc_q <= rem0 ? fetch1.pc : fetch2.pc;
+          ifid1_instr_q <= rem0 ? fetch1.instr : fetch2.instr;
+          ifid1_rvc_q <= rem0 ? fetch1.rvc : fetch2.rvc;
+          ifid1_pred_q <= rem0 ? fetch1.pred : fetch2.pred;
+          ifid1_ptgt_q <= rem0 ? fetch1.ptgt : fetch2.ptgt;
+          ifid1_parcel_q <= rem0 ? fetch1.parcel : fetch2.parcel;
         end
       end
     end

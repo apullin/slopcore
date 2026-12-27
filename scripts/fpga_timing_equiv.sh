@@ -40,7 +40,8 @@ extra_ports() {
   esac
 }
 rc=0
-# slop_core: the core's own logic. Its submodule instances are black
+# slop_core: the core's own logic, with slop_fetch, slop_vlegal, slop_vls
+# and slop_amo, which are flattened. Its other submodule instances are black
 # boxes that equiv_make pairs (inputs proven equal, outputs merged):
 # slop_csr and slop_mmu, proven on their own, and the leaves, whose
 # sources must be unchanged. The gate's FPGA_TIMING-only connections and
@@ -49,7 +50,7 @@ core_eq() {
   local d=build/fpga_timing_equiv/slop_core changed srcs cfg r t0
   rm -rf "$d"; mkdir -p "$d/gold"
   changed=$(git diff --name-only "$REF" -- rtl/core |
-            grep -vE '/slop_(cache_pkg|core|csr|mmu|dcache|icache)\.sv$' || true)
+            grep -vE '/slop_(cache_pkg|core|fetch|vlegal|vls|amo|csr|mmu|dcache|icache)\.sv$' || true)
   if [ -n "$changed" ]; then
     echo "slop_core: black-boxed sources differ from $REF:" $changed; rc=1; return
   fi

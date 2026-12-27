@@ -199,5 +199,29 @@ package slop_pkg;
   localparam logic [1:0] VFORM_VI = 2'd2;
   /* verilator lint_on UNUSEDPARAM */
 
+  // An instruction on its way from fetch to decode
+  typedef struct packed {
+    logic [63:0] pc;
+    logic [31:0] instr;     // expanded to 32 bits
+    logic        rvc;       // it was one parcel long:
+    logic [15:0] parcel;    // its first one, as in memory
+    logic        pred;      // the guess: fetch went on at ptgt
+    logic [63:0] ptgt;
+  } fetched_t;
+
+  // What came of an instruction that leaves EX, for the predictors
+  typedef struct packed {
+    logic        done;      // one leaves EX, of any kind
+    logic        branch;    // a conditional branch,
+    logic        taken;     // taken if it is one
+    logic        jumped;    // a jump or a taken branch, to
+    logic [38:1] to;
+    logic        call;      // the kinds of jumps in slop_jpred
+    logic        ret;
+    logic        ind;
+    logic        guessed;   // fetch followed a guess
+    logic        wrong;     // that was wrong, or there was none
+  } outcome_t;
+
 endpackage
 `default_nettype wire
