@@ -14,6 +14,8 @@
 //
 // Assumptions, all on inputs. They are what slop_core does with a branch:
 //   - at most two wait in ID, one is in EX and one in MEM; they go in order
+//     (an interrupt that takes a branch's place in ID is left out here;
+//     bpred_tb has it)
 //   - a wrong guess restarts fetch in the cycle it is found, and any other
 //     instruction in EX may restart it too; EX is empty in the next cycle
 //   - nothing comes in during a restart or a trap, and nothing behind a
