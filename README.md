@@ -49,7 +49,7 @@ published FPGA image is older than the last steps.
 |---|---|---|
 | Pipeline | in order, up to two instructions per cycle | [out of order](docs/OOO_DESIGN.md), up to 32 instructions in flight. All eight blocks of the first step are built and tested one by one, but not connected yet |
 | Branch prediction | learns from the branches before, guesses indirect jumps, return stack | the same with 16 branches open at a time |
-| First-level caches | 8 KiB for code, 16 KiB for data | 32 KiB each |
+| First-level caches | 32 KiB for code, 32 KiB for data | hits go on while a missing line is on its way |
 | Second-level cache | built and tested in simulation, not in the FPGA image yet | 4 MiB in the FPGA's UltraRAM, safe for the Linux disk |
 | Vector, floating point, crypto | RVV 1.0 with 512-bit registers, F/D, AES and SHA-2 instructions | stays |
 
