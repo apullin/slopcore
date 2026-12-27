@@ -385,7 +385,7 @@ Other useful options:
 | `--stdin` | forwards your terminal to the UART receiver (`slop_getc()`) |
 | `--console` | interactive raw terminal (no markers, no timeout); Ctrl-] detaches (with `--save`: stops the SoC and saves) |
 | `--load 0xADDR=F` | an extra image anywhere in DDR4 or HBM, e.g. input data |
-| `--save 0xADDR=F:SIZE` | after the run, writes SIZE bytes (K/M/G) of memory to a file |
+| `--save 0xADDR=F:SIZE` | after the run, writes SIZE bytes (K/M/G) of memory to a file (after a memory error only if the file does not exist yet) |
 | `--log F` | also writes the UART stream to a file |
 | `--no-cache` | runs with the L1 caches off |
 | `--l2` | switches the second-level cache on, if the image has one (none has yet) |

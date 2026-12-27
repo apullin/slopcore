@@ -237,7 +237,7 @@ set -e
 # ---- 5. save -------------------------------------------------------------
 # slop_host exit status: 0 = power off (finisher), 5 = reboot limit
 # (also after a clean shutdown), 4 = Ctrl-] (Debian stopped at once), 1 =
-# failure, 3 = setup error (nothing ran, nothing saved).
+# failure, 3 = setup error or the FPGA does not answer (nothing saved).
 if [ ! -s "$SAVED" ]; then
   say "slop_host exit $rc, nothing saved: $DISK is unchanged"
   exit "$rc"

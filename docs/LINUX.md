@@ -320,7 +320,8 @@ sudo ~/slopcore/fpga/host/slop_host --linux --fw fw_jump.bin --image Image --dtb
   (then `:16G`). `slop_host` saves whenever its run loop ends
   (power-off, fail code, `--on-reboot exit`, Ctrl-], timeout), but not
   when it stops on a setup or load error, is killed (e.g. SSH drops) or
-  cannot stop the SoC (then the old `FILE` stays as it was);
+  cannot stop the SoC, and after a memory error only if there is no `FILE`
+  yet (in all these cases an old `FILE` stays as it was);
   only a save after `poweroff` (exit status 0) is a consistent disk. Next time,
   `--load 0xC80000000=slop-disk-saved.ext4`. Saving straight to the
   root EBS volume is disk-bound (≈ 130 MB/s); `/dev/shm` or the

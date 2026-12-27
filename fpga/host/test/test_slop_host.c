@@ -30,6 +30,10 @@
 //  11. --l2 on an AFI without the cache -> exit 3, the SoC does not run
 //  12. --save with --keep-running -> exit 3 before the FPGA is touched
 //  13. Ctrl-] with --save -> the SoC is held first, then saved
+//  14. a memory error during the run -> exit 1; the old disk file is not
+//      touched, a file that does not exist yet gets what is in memory
+//  15. the FPGA no longer answers, every register reads as all ones -> exit 3,
+//      the old disk file is not touched
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -542,7 +546,7 @@ static void second_slop_host(void) {
   end(&first);
 }
 
-// ---- saving, with and without a second-level cache (cases 9 to 13) -------
+// ---- saving, with and without a second-level cache (cases 9 to 15) -------
 static struct args save_args(const char *path) {
   struct args a = {{"slop_host", "--no-markers", "--bin"}, 3};
   add(&a, "%s/fw_jump.bin", dir);
@@ -555,9 +559,9 @@ static struct args save_env(void) {
   add(&env, "MOCK_STAMP=0x%llX=%s", DISK_PA, stamp);
   return env;
 }
-static bool has_stamp(const char *path) {
+static bool has_text(const char *path, const char *text) {
   struct data d = read_file(path);
-  const bool ok = d.n == 4096 && !strcmp((char *)d.p, stamp);
+  const bool ok = d.n == 4096 && !strcmp((char *)d.p, text);
   free(d.p);
   return ok;
 }
@@ -571,7 +575,7 @@ static void slow_write_back(const char *disk) {
   const struct run r = run("9", dir, a, env);
   check(r.rc == 0, "exit 0 (got %d, %.1f s)", r.rc, r.s);
   check(has(r.err.p, "second-level cache: 1024 KiB, on") && has(r.ev, "l2 on"), "the cache is switched on");
-  check(has_stamp(disk), "--save has what was still in the cache");
+  check(has_text(disk, stamp), "--save has what was still in the cache");
   end(&r);
 }
 
@@ -624,7 +628,30 @@ static void detach_and_save(void) {
   input = "/dev/null";
   check(r.rc == 4, "exit 4 (got %d)", r.rc);
   check(!strcmp(last_lines(r.ev, 1), "hold\n"), "the SoC is held");
-  check(has_stamp(disk), "then its memory is saved");
+  check(has_text(disk, stamp), "then its memory is saved");
+  end(&r);
+}
+
+static void damaged_memory(const char *disk) {
+  begin("14 a memory error during the run");
+  const char *fresh = str("%s/damaged.save", dir);
+  struct args a = save_args(disk), env = {{"MOCK_HOST_FLAGS=1", "MOCK_MEM_ERR=1"}, 2};
+  add(&a, "--save");
+  add(&a, "0x%llX=%s:4096", DISK_PA, fresh);
+  add(&env, "MOCK_STAMP=0x%llX=damaged", DISK_PA);
+  const struct run r = run("14", dir, a, env);
+  check(r.rc == 1 && has(r.err.p, "memory error"), "exit 1 with the reason (got %d)", r.rc);
+  check(has_text(disk, stamp), "the disk file is as it was");
+  check(has_text(fresh, "damaged"), "a new file has what is in memory");
+  end(&r);
+}
+
+static void lost_fpga(const char *disk) {
+  begin("15 the FPGA no longer answers");
+  struct args a = save_args(disk), env = {{"MOCK_HOST_FLAGS=1", "MOCK_GONE=1"}, 2};
+  const struct run r = run("15", dir, a, env);
+  check(r.rc == 3 && has(r.err.p, "the FPGA does not answer"), "exit 3 with the reason (got %d)", r.rc);
+  check(has_text(disk, stamp), "the disk file is as it was");
   end(&r);
 }
 
@@ -683,6 +710,8 @@ int main(int argc, char **argv) {
   no_l2(l2_disk);
   save_keep_running(l2_disk);
   detach_and_save();
+  damaged_memory(l2_disk);
+  lost_fpga(l2_disk);
   nftw(top, remove_one, 16, FTW_DEPTH | FTW_PHYS);
 
   printf("\n%d/%d checks passed\n", n_checks - n_bad, n_checks);

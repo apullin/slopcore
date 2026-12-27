@@ -20,6 +20,9 @@
 //   MOCK_L2_KIB=N        size of the AFI's second-level cache (default 0: none)
 //   MOCK_WRITE_BACK=N    a hold takes N reads of STATUS (default 0), and the
 //                        guest's TEXT is in memory only after it; -1: for ever
+//   MOCK_MEM_ERR=1       the program meets a memory error (STATUS.mem_err)
+//   MOCK_GONE=1          PCIe loses the FPGA at release: writes do nothing and
+//                        every register reads as all ones
 // At release the "SoC" reports its checks on the UART and powers off
 // through the test finisher (0x5555), or fails with code 1 (0x10003333)
 // on a mismatch.
@@ -49,6 +52,7 @@ static uint32_t mock_l2_kib;
 static long mock_write_back, mock_hold_left;  // reads of STATUS until mock_in_reset
 static char mock_text[256];                   // still in the cache: goes to mock_text_at
 static uint64_t mock_text_at;
+static bool mock_mem_err, mock_gone;
 
 static double mock_now(void) {
   struct timespec ts;
@@ -137,6 +141,8 @@ static bool mock_check_image(uint64_t pa, const char *path) {
 static void mock_release(void) {
   mock_log("release boot_pc 0x%08x%08x", mock_regs64_hi[M_BOOT], mock_regs64_lo[M_BOOT]);
   bool ok = true;
+  mock_mem_err = getenv("MOCK_MEM_ERR");
+  mock_gone = getenv("MOCK_GONE");
   const char *e = getenv("MOCK_EXPECT");
   if (e) {
     char *list = strdup(e), *save = NULL;
@@ -228,6 +234,7 @@ static int mock_slot(uint64_t off) {
 }
 
 static uint32_t mock_rd(uint64_t off) {
+  if (mock_gone) return 0xFFFFFFFFu;
   const int s = mock_slot(off);
   if (s >= 0) return (s & 1) ? mock_regs64_hi[s / 2] : mock_regs64_lo[s / 2];
   switch (off) {
@@ -237,7 +244,7 @@ static uint32_t mock_rd(uint64_t off) {
     case R_STATUS:
       if (!mock_in_reset && (mock_ctrl & CTRL_RESET_REQ) && mock_hold_left && --mock_hold_left == 0) mock_held();
       return (mock_in_reset ? ST_IN_RESET : 0) | ST_DDR_READY | ST_HBM_READY | (mock_fin ? ST_FIN : 0) |
-             (mock_uart_head < mock_uart_tail ? ST_TX_VALID : 0);
+             (mock_mem_err ? ST_MEM_ERR : 0) | (mock_uart_head < mock_uart_tail ? ST_TX_VALID : 0);
     case R_CYCLE_LO: {
       const uint64_t c = (uint64_t)((mock_now() - mock_t0) * mock_khz * 1000.0 *
                                     (1.0 + mock_ppm * 1e-6));
@@ -268,6 +275,7 @@ static uint32_t mock_rd(uint64_t off) {
 }
 
 static void mock_wr(uint64_t off, uint32_t v) {
+  if (mock_gone) return;
   const int s = mock_slot(off);
   if (s >= 0) {
     if (s & 1) mock_regs64_hi[s / 2] = v;
