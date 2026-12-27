@@ -51,6 +51,13 @@ static void Check(const char* what, int lane, uint64_t got, uint64_t want) {
                 lane, (unsigned long long)got, (unsigned long long)want);
 }
 
+// How often the random input led to something. Never means the test is
+// worth less than it says, so that fails.
+static void Happened(const char* what, long times) {
+  std::printf("  %ld %s\n", times, what);
+  Check(what, 0, times > 0, 1);
+}
+
 template <class Dut>
 static void Clock(Dut* dut) {
   dut->clk_i = 1;

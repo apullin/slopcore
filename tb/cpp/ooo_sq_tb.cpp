@@ -191,7 +191,7 @@ int main(int argc, char** argv) {
       {80, 95, 40, 50, 2, 100, 3},    // data comes late
       {90, 90, 90, 40, 20, 100, 5},   // many flushes
   };
-  long forward = 0, cache = 0, wait = 0, joined = 0;
+  long forward = 0, cache = 0, wait = 0, joined = 0, flushes = 0, full = 0;
   for (const Mix& mix : mixes) {
     dut->rst_ni = 0;
     Drive(dut, {});
@@ -230,9 +230,15 @@ int main(int argc, char** argv) {
         joined += a.forward && !one;
       }
       want = Step(&q, in);
+      flushes += in.flush;
+      full += !want.room && !in.flush;
     }
   }
-  std::printf("  loads: %ld forwarded (%ld from several stores), %ld to the cache, %ld wait\n",
-              forward, joined, cache, wait);
+  Happened("loads forwarded", forward);
+  Happened("of them from several stores", joined);
+  Happened("loads sent to the cache", cache);
+  Happened("loads that wait", wait);
+  Happened("flushes", flushes);
+  Happened("cycles without room", full);
   return Finish(dut, "store queue");
 }

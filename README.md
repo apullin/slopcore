@@ -72,7 +72,8 @@ Key files: [`rtl/core/slop_core.sv`](rtl/core/slop_core.sv),
 [`docs/CORE.md`](docs/CORE.md) · [`docs/SPEC.md`](docs/SPEC.md) ·
 [`docs/SOC_AREA.md`](docs/SOC_AREA.md) · [`docs/FPGA_F2.md`](docs/FPGA_F2.md) ·
 [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) ·
-[`docs/CORE_MODEL.md`](docs/CORE_MODEL.md).
+[`docs/CORE_MODEL.md`](docs/CORE_MODEL.md) ·
+[`docs/OOO_CIRCUITS.md`](docs/OOO_CIRCUITS.md).
 
 ## Run it yourself
 

@@ -1,0 +1,171 @@
+# The hard circuits of the out-of-order core
+
+The planned out-of-order core (#185) gains its speed from a few circuits
+that must finish within one clock cycle. If they take two, much of the gain
+is lost. So they are built first, each alone, in [`rtl/ooo`](../rtl/ooo), to
+see whether 300 MHz is possible before the core is written (#187). Nothing
+here is part of today's core.
+
+**The clock is not measured yet.** [`ooo_clock.tcl`](../fpga/scripts/ooo_clock.tcl)
+places and routes every circuit on the F2's FPGA, but has not been run. Until
+then the logic levels below are the only hint.
+
+- [Results](#results)
+- [Wake and pick](#wake-and-pick)
+- [Rename](#rename)
+- [Load against stores](#load-against-stores)
+- [Register read and ALUs](#register-read-and-alus)
+- [Run it](#run-it)
+- [What is left out](#what-is-left-out)
+
+## Results
+
+LUT levels / LUTs, from `make -C sim ooo-levels`:
+
+| Circuit | Sizes for 2 / 3 / 4 lanes | 2 lanes | 3 lanes | 4 lanes | 4 lanes as 2 pairs |
+|---|---|---:|---:|---:|---:|
+| Wake and pick | 12 / 16 / 16 entries, pairs 8 each | 7 / 3,802 | 8 / 9,279 | 8 / 12,193 | 7 / 7,922 |
+| the same, smaller | 8 / 12 / 12 entries, pairs 6 each | 7 / 2,468 | 7 / 6,874 | 8 / 9,139 | 7 / 6,537 |
+| Rename | 64 / 80 / 96 registers, 8 / 12 / 12 snapshots | 7 / 2,196 | 7 / 4,357 | 7 / 4,858 | |
+| Load against stores | 8 / 12 / 16 stores, 1 / 2 / 2 loads per cycle | 7 / 1,334 | 7 / 5,731 | 8 / 8,201 | |
+| Register read and ALUs | 64 / 80 / 96 registers | 8 / 7,090 | 8 / 17,672 | **9** / 26,203 | 8 / 24,847 |
+
+LUTs used as RAM are included. The queue of 16 for three lanes is mapped with
+a simpler script, because the usual one fails on it. That script gave one
+level more for the queue of 16 for four lanes, so 8 may be one too many here.
+
+**What this says.** With two lanes, and with three, every circuit stays
+within the 7 to 8 levels that 300 MHz allows. With four lanes the ALU loop
+does not: it has 9. Two things bring it to 8. One is to build the four lanes
+as two pairs, which also makes the queue a third smaller. The other is to give
+shift-and-add (`sh1add` to `sh3add`, `add.uw`) a second cycle. The smaller
+queues save LUTs but hardly any levels, so there is no reason to give up
+speed for them.
+
+**What a level is.** One step through a LUT, the FPGA's basic logic cell, on
+the longest way from one register to the next. Reading a small RAM counts as
+one level and so does a whole carry chain. 300 MHz allows 7 to 8 levels and
+400 MHz about 5 (#149). Every circuit has registers in front of its inputs,
+so nothing hides before the first register.
+
+The levels come from Yosys, which does not know where the cells are placed or
+how long the wires are. They can move by one when unrelated code changes.
+They are good for comparing two designs, not for promising a clock.
+
+**Two pairs.** A result reaches its own pair of lanes in the next cycle and
+the other pair one cycle later. The model loses 1.2% of the work per clock
+cycle, and 2.1% with two queues of 8 that take at most two new instructions
+each and see free places one cycle late, as built here.
+
+**Losses.** The percentages on this page are work per clock cycle in the
+[model](CORE_MODEL.md), for 2 / 3 / 4 lanes. The 2.1% above, and those for
+one more stage before the queue and for later store data, come from
+experiments with the model that are not in git.
+
+## Wake and pick
+
+[`slop_ooo_iq.sv`](../rtl/ooo/slop_ooo_iq.sv) holds the integer instructions
+that wait for their operands. Every cycle it picks the oldest ready ones and
+tells those that waited for them. They are ready in the next cycle, so a
+chain of additions runs at one per cycle. If this took two cycles the core
+would lose 7.5% / 9.9% / 14.1% with 2 / 3 / 4 lanes
+([CORE_MODEL.md](CORE_MODEL.md#other-choices)).
+
+What makes it fast:
+
+- An operand waits for a place in the queue, not for a register number. The
+  pick itself wakes it, with nothing to compare in the loop. Loads and
+  multiplies come with their register number, but from a register.
+- For every pair of entries one bit says which is older. An instruction
+  starts if fewer than 2 / 3 / 4 older ones are ready, so all entries decide
+  at the same time.
+- Branches are limited to one per cycle, two with four lanes.
+- Room for the next group is said one cycle ahead, from registers.
+
+Oldest first is the simplest order here, not the dearest: the same bits also
+drop everything younger than a wrong guess.
+
+## Rename
+
+[`slop_ooo_rename.sv`](../rtl/ooo/slop_ooo_rename.sv) gives every result its
+own physical register, so that instructions only wait for real results. A
+group must be done before the next one arrives: every stage before the queue
+costs 1.5% or more, because it makes wrong guesses more expensive.
+
+- The map, from x register to physical register, is in flip-flops.
+- Instructions of one group see each other: the later one takes the register
+  of the earlier one instead of the map's.
+- The free list is a ring in LUT RAM with exactly as many places as there
+  can be free registers. It cannot overflow.
+- For every branch a snapshot of the map is kept in LUT RAM. A wrong guess
+  brings it back in one cycle and moves the pointer of the free list back.
+  Two branches fit into one group.
+- A trap goes back to the map of the finished instructions, also in one cycle.
+
+## Load against stores
+
+[`slop_ooo_sq.sv`](../rtl/ooo/slop_ooo_sq.sv) compares a load with all waiting
+stores. For every byte it finds the youngest older store that writes it, and
+answers one of three things: here is the data, go to the cache, or wait,
+because an older store has no address or no data yet or only some of the
+bytes are here. It must keep up with the cache, or every load gets slower:
+one cycle more costs 3.5% / 4.0% / 5.4%.
+
+Bytes of several stores are put together, which costs nothing because every
+byte looks for its store on its own. With 2 lanes one load asks per cycle,
+with 3 and 4 lanes two.
+
+If this one turns out too slow, the data can come one cycle after the
+answer. The model says that costs 0 / 0.1% / 0.2%.
+
+## Register read and ALUs
+
+[`slop_ooo_exec.sv`](../rtl/ooo/slop_ooo_exec.sv) reads the operands and
+computes. The result of an ALU goes back to the operand registers of all ALUs
+in the same cycle, so that the next instruction can use it. This loop,
+operand register to ALU to operand register, cannot be split either, for the
+same loss as above.
+
+- [`slop_ooo_alu.sv`](../rtl/ooo/slop_ooo_alu.sv) has all 49 one-cycle
+  operations of today's core with one carry chain. The control signals come
+  decoded from registers.
+- The forwarding is chosen while the registers are read. In the loop there is
+  only the last multiplexer.
+- The registers are in LUT RAM, which has one write port. So every writer has
+  its own copy of all registers, and a small table says whose is the newest.
+  Every reader needs one of each. This grows most with more lanes: 16 / 36 /
+  56 copies for 2 / 3 / 4 lanes.
+- Without shift-and-add, minimum and maximum the two-lane loop has 7 levels.
+
+## Run it
+
+```sh
+make -C sim ooo          # all testbenches
+make -C sim ooo-small    # and the ones of the smaller queues
+make -C sim ooo-levels   # the table above, needs Yosys and sv2v
+```
+
+Each testbench compares the circuit in every cycle with a simple reference,
+on random input and on the corners: full and empty queues, wrong guesses
+inside wrong guesses, traps, and results that are used in the first possible
+cycle. It counts flushes, traps, forwarded loads and cycles without room, and
+fails if one of them never happened. For the queue and rename there are also
+[proofs](VERIFICATION.md#formal-proofs).
+
+On a machine with Vivado (costs money on AWS, ask first):
+
+```sh
+vivado -mode batch -source fpga/scripts/ooo_clock.tcl -tclargs build/ooo_clock
+```
+
+## What is left out
+
+These circuits are the loops alone. The core still has to add:
+
+- taking back instructions that a load woke although it missed the cache
+- the choice of the pair for each instruction. The model puts instructions
+  where their operands are made
+- comparing branches, the PC as an operand, and register read ports for
+  addresses, store data and multiplies
+- one stage between rename and queue, because one circuit's output register
+  is the other one's input register here
