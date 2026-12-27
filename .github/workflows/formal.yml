@@ -11,6 +11,7 @@ name: Formal proofs
       - "scripts/install_formal.sh"
       - "tb/formal/**"
       - "rtl/ooo/**"
+      - "rtl/core/slop_bext_pkg.sv"
       - "rtl/core/slop_bpred.sv"
       - "rtl/core/slop_bus_arb.sv"
       - "rtl/core/slop_cache_pkg.sv"

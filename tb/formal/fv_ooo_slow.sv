@@ -13,8 +13,8 @@
 // Assumptions, all on inputs and built in by gating them, but not in the cycle of
 // a flush: then uop_i says anything at all.
 //   - an instruction for the queue comes only when a place is free
-//   - its place in the reorder buffer is not that of one whose result is not
-//     booked, nor that of the other lane
+//   - its place in the reorder buffer is not that of one whose result is not there
+//     yet, nor that of the other lane
 //   - the vector unit multiplies from the third cycle on in which it is busy
 // Of the operands only the lowest bits are free, the others are 0.
 `default_nettype none
@@ -256,7 +256,7 @@ module fv_ooo_slow
           if ((l > 0) && uop[0].d.valid && (uop_i[0].d.unit == U_SLOW) && (uop_i[0].rob == uop_i[l].rob))
             uop[l].d.valid = 1'b0;
           for (int k = 0; k < 2; k++)
-            if ((uop_i[l].rob == watch[k]) && (queue_q[k] || runs_q[k])) uop[l].d.valid = 1'b0;
+            if ((uop_i[l].rob == watch[k]) && (queue_q[k] || runs_q[k] || (booked_q[k][3:1] != '0))) uop[l].d.valid = 1'b0;
           used += 3'(uop[l].d.valid);
           for (int k = 0; k < 2; k++)
             if (uop[l].d.valid && (uop_i[l].rob == watch[k])) begin
@@ -347,7 +347,7 @@ module fv_ooo_slow
     end
   end
   always_comb if (started && rst_ni) begin
-    a_pause:  assert (go.valid == pause_q && (!flush_q || !go.valid) || flush_q);
+    a_pause:  assert (flush_q || (go.valid == pause_q));
     a_flush:  assert (!flush_q || !(go.valid || book.valid || pause.alu));
     a_start:  assert (start_ok);
     a_same:   assert (same_ok);
@@ -409,7 +409,7 @@ module fv_ooo_slow
     // The carry-less multiply keeps the others out of its unit.
     crypto_ok = (dut.clmul_q == {clmul_q[4:2], go_clmul}) && $onehot0({clmul_q[4:2], go_clmul}) &&
                 $onehot0(clmul_q) && !(go_crypto && (clmul_q[5:2] != '0)) &&
-                !(dut.x_crypto_q && (clmul_q[6:3] != '0)) && (!clmul_q[2] || dut.x_crypto_q) &&
+                !(dut.x_crypto_q && (clmul_q[6:3] != '0)) && (clmul_q[2] == (dut.x_crypto_q && (kind_of({1'b1, dut.x_op_q}) == CLMUL))) &&
                 (dut.u_crypto.left_q == (clmul_q[3] ? 3'd4 : clmul_q[4] ? 3'd3 : clmul_q[5] ? 3'd2 :
                                          clmul_q[6] ? 3'd1 : 3'd0)) &&
                 (!dut.x_mul_q || !vec_busy_q[2]) &&
@@ -422,7 +422,7 @@ module fv_ooo_slow
              (!dut.x_div_q || (div_q && !go_div && !dut.div_runs_q && (div_slot == '0))) &&
              (!(div_busy && !go_div) || dut.x_div_q || dut.div_runs_q) &&
              !(go_div && dut.div_runs_q && !div_slot[3]) && (!div_slot[2] || !div_busy) &&
-             (!div_slot[1] || div_q) && (!div_slot[3] || !dut.x_div_q) &&
+             (!div_slot[1] || div_q) && (!div_slot[3] || !(dut.x_div_q || div_q)) &&
              ((div_slot == '0) || (dut.div_runs_q && dut.u_div.done_q)) && !(go_div && div_q);
   end
   always_comb begin
@@ -432,8 +432,11 @@ module fv_ooo_slow
     for (int k = 0; k < 2; k++) begin
       kind_e kind;
       kind = kind_of(insn_q[k].op);
-      runs_ok &= !(queue_q[k] && runs_q[k]) && $onehot0(mine_q[k]) && ((mine_q[k] & ~clmul_q[4:2]) == '0) &&
+      runs_ok &= !(queue_q[k] && runs_q[k]) && (queue_q[k] || !ready_q[k]) && $onehot0(mine_q[k]) && ((mine_q[k] & ~clmul_q[4:2]) == '0) &&
                  ((mine_q[k] == '0) || (runs_q[k] && (kind == CLMUL)));
+      // Nobody else in a unit has the place of a watched one.
+      if (clmul_q[4:2] != '0) runs_ok &= (dut.clmul_rob_q == watch[k]) == (mine_q[k] != '0);
+      if (div_q && (div_slot == '0)) runs_ok &= (dut.div_rob_q == watch[k]) == (runs_q[k] && (kind == DIV));
       if (x_q[k]) runs_ok &= (dut.x_op_q == insn_q[k].op[5:0]) && (dut.x_round_q == insn_q[k].round) &&
                              (dut.x_mul_q == (kind == MUL)) && (dut.x_div_q == (kind == DIV)) &&
                              (dut.x_crypto_q == insn_q[k].op[6]) && (runs_q[k] || booked_q[k][1]);
@@ -448,19 +451,19 @@ module fv_ooo_slow
         end
         if ((kind == CLMUL) && !x_q[k]) data_ok &= want_q[k] == by_crypto(dut.u_crypto.m_stamp_q);
       end
-      slots_ok &= $onehot0(booked_q[k]) && (!queue_q[k] || !x_q[k]);
+      slots_ok &= $onehot0(booked_q[k]) && ((booked_q[k] == '0) || !(queue_q[k] || runs_q[k]));
       if (booked_q[k][1]) slots_ok &= (kind_q[k] inside {MUL, SHORT}) == x_q[k];
       if (booked_q[k][1] && x_q[k]) slots_ok &= (kind_q[k] == kind) && (aes_q[k] == slop_bext_pkg::bop_wb(insn_q[k].op[5:0]));
       if (x_q[k] && !runs_q[k]) slots_ok &= booked_q[k][1] && (kind inside {MUL, SHORT});
-      for (int j = 1; j <= 3; j++)
+      for (int j = 1; j <= 3; j++) begin
+        stamp_t s;                               // in the multiplier
+        s = (j == 2) ? dut.u_mul.m_stamp_q : dut.u_mul.w_stamp_q;
         if (booked_q[k][j])
           unique case (kind_q[k])
             MUL: begin
               if (j == 1) slots_ok &= 3'(dut.from_q[j]) == 3'(insn_q[k].op[3] ? FROM_WORD :
                                                               (insn_q[k].op[1:0] == 2'b00) ? FROM_LOW : FROM_HIGH);
               else begin
-                stamp_t s;
-                s = (j == 2) ? dut.u_mul.m_stamp_q : dut.u_mul.w_stamp_q;
                 slots_ok &= 3'(dut.from_q[j]) inside {3'(FROM_LOW), 3'(FROM_HIGH), 3'(FROM_WORD)};
                 if (j == 2) slots_ok &= dut.u_mul.m_q;
                 data_ok &= want_q[k] == ((3'(dut.from_q[j]) == 3'(FROM_LOW)) ? low(s) :
@@ -477,7 +480,7 @@ module fv_ooo_slow
               if (j == 3) data_ok &= want_q[k] == (aes_q[k] ? by_aes(dut.u_crypto.w_aes_stamp_q) : dut.short_q);
             end
             CLMUL: begin
-              slots_ok &= (3'(dut.from_q[j]) == 3'(FROM_CLMUL)) && ((j == 3) || clmul_q[4+j]) &&
+              slots_ok &= (3'(dut.from_q[j]) == 3'(FROM_CLMUL)) && ((j == 3) ? (clmul_q[6:3] == '0) : clmul_q[4+j]) &&
                           !(dut.x_crypto_q && (j != 3)) && !((j == 1) && go.valid && go.op[6]);
               data_ok &= want_q[k] == by_crypto(dut.u_crypto.m_stamp_q);
             end
@@ -486,6 +489,7 @@ module fv_ooo_slow
               data_ok &= want_q[k] == by_divider(dut.u_div.stamp_q);
             end
           endcase
+      end
     end
   end
   always_comb if (started) h_watch: assert (watch[0] != watch[1]);
@@ -500,6 +504,7 @@ module fv_ooo_slow
     h_runs:   assert (runs_ok);
     h_slots:  assert (slots_ok);
     h_data:   assert (data_ok);
+    h_vector: assert (!vec_req_q[1] || (dut.u_mul.m_q && (dut.u_mul.m_stamp_q == vec_stamp_q[1])));
   end
 endmodule
 `default_nettype wire

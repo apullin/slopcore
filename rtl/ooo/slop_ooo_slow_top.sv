@@ -6,7 +6,7 @@
 module slop_ooo_slow_top
   import slop_ooo_pkg::*;
 #(
-    parameter bit FPGA_TIMING = 1'b0
+    parameter int FPGA_TIMING = 0
 ) (
     input  wire                                           clk_i,
     input  wire                                           rst_ni,
@@ -100,7 +100,7 @@ module slop_ooo_slow_top
     pause_o    <= pause.alu;
     {book_valid_o, book_rob_o, book_fp_o, book_bank_o, book_tag_o} <= book;
   end
-  slop_ooo_slow #(.FPGA_TIMING(FPGA_TIMING)) u_slow (
+  slop_ooo_slow #(.FPGA_TIMING(FPGA_TIMING != 0)) u_slow (
       .clk_i, .rst_ni, .flush_i(flush_q), .uop_i(uop_q), .wait_i(waits_q), .places_i(places_q),
       .wake_i(wake_q), .pause_o(pause), .go_o(go), .opnd_i(opnd_q), .book_o(book), .result_o,
       .vec_busy_i(vec_busy_q), .vec_req_i(vec_req_q), .vec_sgn_i(vec_sgn_q), .vec_a_i(vec_a_q),
