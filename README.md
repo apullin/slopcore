@@ -6,7 +6,7 @@
   <a href="https://github.com/bubblebabyboi/slopcore/actions/workflows/regression.yml"><img alt="RTL regression" src="https://github.com/bubblebabyboi/slopcore/actions/workflows/regression.yml/badge.svg"></a>
   <a href="https://github.com/bubblebabyboi/slopcore/actions/workflows/core-regression.yml"><img alt="Core regression" src="https://github.com/bubblebabyboi/slopcore/actions/workflows/core-regression.yml/badge.svg"></a>
   <img alt="riscv-tests: 123/123" src="https://img.shields.io/badge/riscv--tests-123%2F123-brightgreen">
-  <img alt="ACT: 2633/2634, one waiver" src="https://img.shields.io/badge/ACT-2633%2F2634%20(1%20waiver)-yellowgreen">
+  <img alt="ACT: 2720/2729, nine waivers" src="https://img.shields.io/badge/ACT-2720%2F2729%20(9%20waivers)-yellowgreen">
   <img alt="AWS F2: Debian boots" src="https://img.shields.io/badge/AWS%20F2-Debian%20boots-brightgreen">
   <img alt="nangate45 whole-SoC GDS" src="https://img.shields.io/badge/nangate45-whole--SoC%20GDS-blue">
   <a href="LICENSE"><img alt="Licence: GPLv3" src="https://img.shields.io/badge/licence-GPLv3-57D0B8"></a>
@@ -25,8 +25,8 @@ backed by a reproducible gate and a dated log in
 - **In-house RV64GCV core** — 5-stage in-order pipeline that runs up to two instructions per cycle, RV64IMAFDC + B +
   Zicond + scalar crypto (Zbk*/Zkn*), RVV 1.0 vector (Zve64d, VLEN 512),
   M/S/U, Sv39, PMP, L1 I$/D$. riscv-tests 123/123,
-  RISC-V ACT 2,639/2,640 (one documented waiver; six suites
-  [not claimed](docs/COMPLIANCE.md)).
+  RISC-V ACT 2,720/2,729 (nine [documented
+  waivers](sw/act4-core/waivers.txt)).
 - **Linux** — **Debian 13 with gcc 14 and glibc 2.41** on Linux 6.12
   LTS **on real AWS F2 FPGA hardware**, with the DDR4 and the HBM as two
   NUMA nodes and a persistent disk: login prompt 3 min 58 s after the SoC
@@ -224,7 +224,7 @@ and status register is listed in [`docs/CSRS.md`](docs/CSRS.md).
 |---|---:|---|
 | `make core-test` (unit TBs, directed suites, SRAM-macro builds, FPGA top, examples) | PASS | `tb/cpp/`, `sw/core-tests/`, `sw/examples/` |
 | riscv-tests | 123/123 | [summary](docs/evidence/README.md) |
-| RISC-V ACT (scalar, priv, A/F/D/B/K/Zicond/C, Vx/Vls/Vf) | 2,639/2,640, 1 waiver; 6 suites not claimed | [`COMPLIANCE.md`](docs/COMPLIANCE.md) |
+| RISC-V ACT (scalar, priv, A/F/D/B/K/Zicond/C, Vx/Vls/Vf) | 2,720/2,729, 9 waivers | [`COMPLIANCE.md`](docs/COMPLIANCE.md) |
 | On-core crypto (RTL SoC): secp256k1 + Ed25519 verify, tamper reject | PASS | [summary](docs/evidence/README.md) |
 | Streaming hash engine (70 KATs + SoC firmware) | PASS | [summary](docs/evidence/README.md) |
 | Linux 6.6 (Verilator) | PASS to userspace | [summary](docs/evidence/README.md) |
@@ -239,8 +239,8 @@ and status register is listed in [`docs/CSRS.md`](docs/CSRS.md).
 | **Whole-SoC GDS, nangate45**: 100 MHz met, route DRC 0, antenna 0 | GDS generated | [summary](docs/evidence/README.md) |
 | Whole-SoC sky130 (Caravel area) | in progress (hierarchical) | [summary](docs/evidence/README.md), [#11](https://github.com/bubblebabyboi/slopcore/issues/11) |
 
-The ACT waiver (`PMPSm_cfg_A_tor_zero-00`) is a harness/platform
-mismatch at physical address 0, documented in the evidence index.
+None of the nine ACT waivers is a known bug of the core:
+[`waivers.txt`](sw/act4-core/waivers.txt) has the reason for each.
 
 ### ISA coverage
 
@@ -248,7 +248,7 @@ mismatch at physical address 0, documented in the evidence index.
 - [x] **B + Zicond + scalar crypto** — Zba/Zbb/Zbc/Zbs, Zicond, Zbkb/Zbkc/Zbkx, Zkne/Zknd/Zknh
 - [x] **Privilege M/S/U**, precise traps, interrupts, PMP, **Sv39**
 - [ ] **H hypervisor** — removed on 2026-12-26 to make the core smaller ([#206](https://github.com/bubblebabyboi/slopcore/issues/206)); no KVM and no RVA23 profile. The tag `last-with-hypervisor` has it
-- [x] **V vector** — RVV 1.0 Zve32x/Zve64x/Zve32f/Zve64f/Zve64d, VLEN 512 (full V and FP16 not claimed)
+- [x] **V vector** — RVV 1.0, VLEN 512 (FP16 not claimed; the device tree announces Zve64d)
 
 ## Roadmap
 

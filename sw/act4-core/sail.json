@@ -10,26 +10,26 @@
     "E": false,
     "hpmcounter_increments_in_self_hpmevent_write": false,
     "hpmcounter_width_bits": 64,
-    "hpmevent_width_bits": 64,
+    "hpmevent_width_bits": 5,
     "mcountinhibit": {
       "supported": true,
       "writable_bits": {
         "len": 32,
-        "value": "0x0000_0005"
+        "value": "0x0000_07FD"
       }
     },
     "writable_fiom": true,
     "writable_hpm_counters": {
       "len": 32,
-      "value": "0x0000_0000"
+      "value": "0x0000_07F8"
     },
     "scounteren_writable_bits": {
       "len": 32,
-      "value": "0x0000_0007"
+      "value": "0x0000_07FF"
     },
     "mcounteren_writable_bits": {
       "len": 32,
-      "value": "0x0000_0007"
+      "value": "0x0000_07FF"
     },
     "hcounteren_writable_bits": {
       "len": 32,
@@ -244,7 +244,7 @@
           "supported": true
         },
         "timer": {
-          "supported": false
+          "supported": true
         }
       }
     },
@@ -288,7 +288,7 @@
     },
     "V": {
       "mutable_misa": false,
-      "support_level": "Float_double",
+      "support_level": "Full",
       "vlen_exp": 9,
       "elen_exp": 6,
       "reserved_behavior": {
@@ -440,7 +440,7 @@
       "supported": false
     },
     "Zihpm": {
-      "supported": false
+      "supported": true
     },
     "Zimop": {
       "supported": false

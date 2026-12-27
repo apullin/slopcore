@@ -9,28 +9,29 @@ slop-core/` before generating ELFs, and
 `tb/cpp/core_tb.cpp` (ELF/HTIF mode).
 
 - `slop-core.yaml` — UDB configuration. Every value was
-  read out of the RTL (citations inline). Declared scope:
-  RV64IM + Zicsr/Zifencei/Zicntr, M/S/U, Sv39+Svbare+Svnapot+
-  Svadu, PMP16, IALIGN=32.
+  read out of the RTL (citations inline). It declares all the
+  core has: RV64 IMAFDCBV, scalar crypto, M/S/U, Sv39, 16 PMP
+  entries, eight event counters.
 - `sail.json` — Sail reference configuration, derived from
   `sw/act4-cva6/sail.json` with only these overrides:
   mcountinhibit/mcounteren/scounteren writable-bit masks
-  (0x5 / 0x7 / 0x7), no writable HPM counters, hpmevent
-  width 64, mtvec/stvec vectored base alignment 2²,
+  (0x7FD / 0x7FF / 0x7FF), writable HPM counters 3 to 10,
+  hpmevent width 5, mtvec/stvec vectored base alignment 2²,
   medeleg delegatable bits 0xB35D, mstatus FS legal = Off,
   PMP {grain 0, count 16, usable 16, NA4 on}, platform
   vendorid 0 / archid 0x534C4F50 / impid 0x30000,
   `wfi_is_nop` and `wfi_available_to_user_mode` true, and
   extensions flipped off (A, F, D, B, Zaamo, Zalrsc,
-  Zicond, Zihpm, Zca/Zcb/Zcd, Zba/Zbb/Zbs/Zbc, Zbkb/Zbkc,
-  Zknd/Zkne/Zknh, Svade) with Svadu flipped on, and the V
-  `support_level` set to `Float_double` (Zve64d, stage 9;
-  was `Integer` for stages <= 8). Everything
-  else (memory regions, misaligned policy, platform) is
+  Zicond, Zca/Zcb/Zcd, Zba/Zbb/Zbs/Zbc, Zbkb/Zbkc,
+  Zknd/Zkne/Zknh, Svade) with Svadu and the machine timer
+  interrupt flipped on, and the V `support_level` set to
+  `Full`. Everything else (memory regions, misaligned policy, platform) is
   inherited unchanged.
 - `link.ld`, `rvmodel_macros.h` — copied from
   `sw/act4-cva6/` with header notes rewritten; the HTIF
-  tohost halt convention is identical in this harness.
+  tohost halt convention is identical in this harness. The
+  interrupt macros are our own: they use the interrupt and
+  timer registers of `core_tb.cpp`.
 
 - `suites.txt` — the ACT suites the core claims, in shards. The only
   list: CI and the build script read it.

@@ -490,8 +490,9 @@ node     0    1
 
 ### 5.5 Vector code (Zve64d, VLEN 512)
 
-Slopcore implements the embedded vector profile **Zve64d** (all SEW up to
-64, single and double FP) with VLEN = 512, not the full V extension.
+The device tree announces the embedded vector profile **Zve64d** (all SEW
+up to 64, single and double FP) with VLEN = 512. The core has the rest of
+V too (`vmulh` and `vsmul` on 64-bit elements), but Linux does not know.
 Linux 6.12 enables vector for user space on Zve* (6.6 needed full V),
 so vector programs just work; the kernel saves the 2 KiB vector state
 per task lazily (first use traps once).
@@ -506,8 +507,8 @@ gcc -O3 -march=rv64gc_zve64d_zvl512b prog.c             # auto-vectorization
 daxpy and an int64 reduction against scalar code. `zvl512b` tells GCC
 the vector length so it vectorizes loops; without it GCC assumes the
 Zve64d minimum (64 bits) and usually does not. Do not use
-`-march=rv64gcv` (or `rv64gcv_zvl512b`): binaries for full V may use
-instructions Zve64d lacks. The vector unit is element-serial
+`-march=rv64gcv` (or `rv64gcv_zvl512b`) yet: a program that asks the
+kernel for V does not find it. The vector unit is element-serial
 ([`PROGRAMMING.md`](PROGRAMMING.md#11-vector-code)): vector code runs
 far fewer instructions, but is not dramatically faster yet.
 
@@ -658,7 +659,7 @@ shows where the time goes.
 - No network on the F2 yet (#72); install packages from the host (§6).
 - No swap; no Sv48 (Sv39 maps up to 128 GiB physical, enough for the
   80 GiB here).
-- No full V: build vector code for Zve64d (§5.5).
+- Linux reports Zve64d, not V: build vector code for Zve64d (§5.5).
 - No Sstc/Svpbmt/Zicbo*: timers go through SBI; DMA coherence is moot
   (no DMA devices).
 - The RTC keeps time only if the host sets it; otherwise the clock

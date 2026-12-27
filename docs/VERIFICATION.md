@@ -637,7 +637,8 @@ Findings:
 
 - Interrupts at a given time: `riscv_full_interrupt_test` needs
   interrupts raised at the same instruction on both sides (a lockstep
-  flow), and `core_tb` has no CLINT or PLIC. Compared today: S-level
+  flow), and Spike does not have the interrupt registers of `core_tb`.
+  Those are used by ACT and the directed tests. Compared here: S-level
   interrupts made pending by `mip` writes (SSIP/STIP/SEIP), with random
   delegation and enables, taken after MRET/SRET or after the CSR write
   that enables them (`slop_priv_test`).
