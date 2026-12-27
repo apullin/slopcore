@@ -309,8 +309,8 @@ the real DDR timing and clock.
 | `make -C sim examples` | every example on `soc_rtl_tb`, random memory latency, 60M-cycle limit each; fails on any FAIL, trap or timeout | 17 s sequential |
 | `make -C sim fpgatop-examples` | every example on `fpga_top_tb` (DDR-like AXI timing) | ~22 s with `-j4` |
 | `make -C sim fpgatop-f2-examples` | the F2-map examples (`hbm_touch`) on `fpga_top_tb_f2` (the F2's 80 GiB window over a sparse memory model) | 19 s run on the Linux build instance |
-| `make core-test` | includes `examples`, `crypto-lib`, `fpgatop-example-hello` / `-timer_irq` and `fpgatop-f2-examples`. Needs the Python package `cryptography` | adds ~30 s, the time of `crypto-lib` and the `hbm_touch` run to a ~34 min suite |
-| `make -C sim crypto-lib` | the crypto library ([section 9.1](#security)): 1,592 cases against published answers and OpenSSL, then the checks with different secrets. Needs the Python package `cryptography` | about 10 min of CPU time (estimated from its 60M cycles), in seven parts that run side by side with `-j4` |
+| `make core-test` | includes `examples`, `crypto-lib`, `fpgatop-example-hello` / `-timer_irq` and `fpgatop-f2-examples`. Needs OpenSSL's C library (`libssl-dev` and `zlib1g-dev`, on a Mac `openssl@3`) | adds ~30 s, the time of `crypto-lib` and the `hbm_touch` run to a ~34 min suite |
+| `make -C sim crypto-lib` | the crypto library ([section 9.1](#security)): 1,592 cases against published answers and OpenSSL, then the checks with different secrets. Needs OpenSSL's C library (`libssl-dev` and `zlib1g-dev`, on a Mac `openssl@3`) | about 10 min of CPU time (estimated from its 60M cycles), in seven parts that run side by side with `-j4` |
 
 CI runs `examples` on every pull request, and `crypto-lib` on `main` and on
 pull requests that change the SDK or the crypto units.
