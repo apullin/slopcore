@@ -44,8 +44,9 @@
 //     access, CLEAN. So the buffer never has to be searched: an access
 //     to the old line misses, waits, and reads it back from memory.
 //     A second dirty victim always finds the buffer empty.
-//   - Hits do not wait. Stores, page walks and the two phases of
-//     AMO/LR/SC are plain requests here and need no rule of their own.
+//   - Hits do not wait. Stores, page walks, vector accesses and the two
+//     phases of AMO/LR/SC are plain requests here and need no rule of
+//     their own. Nor does a trap: an accepted request is always completed.
 //   - The write-back starts in the cycle after the refill's last beat,
 //     so nothing gets onto the bus between the two.
 //   - The bus reports no errors to the cache (slop_mbus_axi4 records
@@ -377,7 +378,7 @@ module slop_dcache import slop_cache_pkg::*; #(
         else if (buf_empty && (cnt_q < (BW + 1)'(BEATS))) data_en[victim_q] = 1'b1;
       end
       S_FILL_REQ: begin
-        bus_req_valid_o = buf_empty;
+        bus_req_valid_o = 1'b1;
         bus_req_addr_o = {r_addr_q[63:OFF_W], OFF_W'(0)};
         bus_req_len_o = LEN;
         bus_req_be_o = 8'hFF;
@@ -400,7 +401,7 @@ module slop_dcache import slop_cache_pkg::*; #(
         data_en = '1;
       end
       S_UNC_REQ: begin
-        bus_req_valid_o = buf_empty;
+        bus_req_valid_o = 1'b1;
         bus_req_write_o = (r_op_q == DOP_STORE);
       end
       S_CLEAN: begin
@@ -410,9 +411,10 @@ module slop_dcache import slop_cache_pkg::*; #(
       end
       default: ;  // S_UNC_RSP, S_UNC_DONE, S_CLEAN_TAG, S_RD, S_CLEAN_RD
     endcase
-    // The write-back, next to whatever the state machine does.
-    if (buf_q == B_SEND) begin
-      bus_req_valid_o = 1'b1;
+    // The bus belongs to the write-back until it is acknowledged; the
+    // requests above wait.
+    if (!buf_empty) begin
+      bus_req_valid_o = (buf_q == B_SEND);
       bus_req_addr_o = {8'd0, buf_line_q, cnt_q[BW-1:0], 3'b000};
       bus_req_write_o = 1'b1;
       bus_req_len_o = LEN;
