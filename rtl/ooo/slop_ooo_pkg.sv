@@ -137,6 +137,19 @@ package slop_ooo_pkg;
     logic [31:0]     insn;        // expanded to 32 bits; an illegal one as it is in memory
   } dec_t;
 
+  // Slow is always right: each of these may be 1 in any cycle, also for single
+  // instructions at random. For the first steps of the core, and to find the
+  // class that makes a program fail (#193).
+  typedef struct packed {
+    logic load;                   // to the head: loads of x registers,
+    logic store;                  // stores of x registers,
+    logic fp;                     // loads and stores of f registers
+    logic alu;                    // alone in the window: U_ALU and U_NONE,
+    logic branch;                 // U_BRANCH,
+    logic slow;                   // U_SLOW,
+    logic head;                   // U_HEAD. Behind U_STOP nothing goes in anyway
+  } slower_t;
+
   // ------------------------------------------------------------
   // Rename to queues, reorder buffer and head, NUM_LANES per cycle
   // ------------------------------------------------------------
