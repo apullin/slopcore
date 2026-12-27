@@ -5,8 +5,6 @@
 // Unless a comment says something else, a struct comes from registers and
 // means nothing while its `valid` is 0. A flush empties the whole window, so
 // no struct says which branches came before it.
-//
-// Only the last part, the operations of the ALUs, is used so far.
 `default_nettype none
 package slop_ooo_pkg;
   /* verilator lint_off UNUSEDPARAM */
@@ -273,7 +271,8 @@ package slop_ooo_pkg;
     logic [ROB_W-1:0] at;         // place, without the lap
     logic             done;       // the result is there
     logic             shut;       // cannot fail any more. FP and vector arithmetic at the head: as soon as it has started
-    logic             fail;       // with done: all that is younger is wrong. Without: it has to be done again or it traps
+    logic             fail;       // with done: all that is younger is wrong. Without: it has to be done again or it traps.
+                                  // The done comes with it or earlier, never later
   } report_t;
 
   // ------------------------------------------------------------
@@ -299,6 +298,13 @@ package slop_ooo_pkg;
     logic        to_head;         // the first instruction there: a load or store goes to the head, and no interrupt
                                   // is put before it. 0 with steer: the small TLB forgets all pages
   } flush_t;
+
+  // Head to reorder buffer: the last two of flush_t for an instruction that
+  // failed there, from its report until the flush.
+  typedef struct packed {
+    logic        to_head;         // 1: the interrupt was gone, so go on at the own pc of its marker. 0: trap, xRET, ...
+    logic [63:0] pc;
+  } head_next_t;
 
   // ------------------------------------------------------------
   // Commit, NUM_LANES per cycle: what the reorder buffer decided one cycle before
