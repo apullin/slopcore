@@ -67,6 +67,8 @@ make -C sim formal LARGE=1           # also the sizes that take many minutes (CI
 | `slop_dcache` | a load gets what the last store before it wrote, through store buffer, look-ahead, misses and the write-back buffer; FENCE.I leaves memory up to date; a device access reaches the bus exactly once, in order, and behind every write-back before it |
 | `slop_bpred` | a branch keeps its number from IF to MEM; every lookup uses exactly the directions before it, also after a wrong guess or a trap; training changes only what was read for that branch |
 | `slop_ooo_iq` | every instruction that goes in leaves once, started or removed by a flush; the ALUs get what has started and nothing else; not before its operands are there; in each queue the oldest ready one first; whoever waits for what the queues name is ready exactly when the register is there. With and without the early wakeup |
+| `slop_ooo_alu` | each of the 49 one-cycle operations gives the same result as `slop_alu` or `slop_bext` of today's core |
+| `slop_ooo_branch` | a branch is taken as the instruction set says; a JALR goes to the right address; a wrong guess is always noticed, and a right one never called wrong |
 | `slop_ooo_rename` | every source gets the register of the last instruction before it that writes it, also after a wrong guess and a trap; a new register is used by nobody else; none is ever lost |
 | `slop_ooo_rob` | instructions retire in program order, each once, as soon as they are done and cannot fail, and none with or behind one that failed; one cycle after a failed one was the oldest, all that is left is removed; whoever is told that nothing older can fail can rely on it; a place is free only after the cycle in which its instruction retired |
 | `slop_ooo_sq` | a load gets each byte from the youngest older store that writes it, else from the cache, or it is told to wait, and that only if this store cannot help yet; every store is reported once, when it has its page and its data; it reaches the cache once, after it retired, in program order; a flush removes exactly the stores that have not retired |
@@ -101,8 +103,8 @@ may be one the unit never reaches: then a fact is missing.
 
 What the proofs do not say: they hold for the sizes in `run.cpp` (the cache
 has 2 sets, 2 ways and 16-byte lines there; the predictor, the reorder
-buffer, the ALU queues, the slow queue and the store queue have their real size, the FIFO up to 1,024
-entries; the rename stage of the out-of-order core has its real size for two
+buffer, the ALU queues, the slow queue, the store queue, the ALU and the branches
+have their real size, the FIFO up to 1,024 entries; the rename stage of the out-of-order core has its real size for two
 lanes with `LARGE=1`), and only simulation checks that the neighbours keep to
 the assumptions. The cache variant with registered SRAM outputs
 (`SLOP_SRAM_OREG`) has no proof.
@@ -764,7 +766,7 @@ have theirs already, the rest comes with each ticket.
 | A place in the reorder buffer is given out again only after the cycle in which its instruction retired | reorder buffer, rename (#188, #189) | reorder buffer done, `fv_ooo_rob.sv`; rename yes |
 | Every physical register is in exactly one place: it belongs to a name, waits to be freed, or is free. Also in the cycle of a wrong guess or a trap | rename (#189) | done, `fv_ooo_rename.sv` |
 | After a wrong guess or a trap, each name stands for the register of its last writer that is left | rename (#189) | done, `fv_ooo_rename.sv` |
-| No register is written twice before it is given out again, and none is read before it is written | register file (#189) | no |
+| No register is written twice before it is given out again, and none is read before it is written, or from the wrong bank | registers and ALUs (#189): done, `slop_ooo_exec.sv` | no |
 | An instruction in a queue leaves it once: started or removed, never both, never neither | each issue queue (#190) | yes; ALU queues done, `fv_ooo_iq.sv`; slow queue done, `fv_ooo_slow.sv` |
 | Only instructions with all operands start, the oldest first where the queue says so | each issue queue (#190) | yes; ALU queues and slow queue done |
 | An instruction that was removed announces no result: its register number may belong to another one by now, and the queues believe every announcement | load pipe, slow units (#190, #191) | slow units done, `fv_ooo_slow.sv`; load pipe no |

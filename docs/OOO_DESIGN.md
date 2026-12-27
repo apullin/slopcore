@@ -103,8 +103,8 @@ data cache. There are registers between all stages.
 | Cycle | ALU | Load | Store | Branch | Multiply |
 |---|---|---|---|---|---|
 | c, c+1 | S, G | S, G | S, G; needs only the address | S, G | S, G |
-| c+2 | X, bypass | X: add | X: add | X: compare | DSP |
-| c+3 | write, report | M1: D$ RAM, small TLB, older stores | M1: offset into the store queue | F1 of the right path | DSP |
+| c+2 | X, bypass, write | X: add | X: add | X: compare | DSP |
+| c+3 | report | M1: D$ RAM, small TLB, older stores | M1: offset into the store queue | F1 of the right path | DSP |
 | c+4 | commit decides | M2: tags, way, align, bypass | M2: page into the store queue | F2; commit decides | add |
 | c+5 | committed | write, report | report when the data is there | D1; committed | M2: bypass |
 | A user may start (S) | c+1 | c+5; c+3 with the early wakeup | | | c+4 |
@@ -325,7 +325,7 @@ holds the wires between them and today's modules.
 | `slop_ooo_decode.sv` around two `slop_decoder` | the same | `dec_t` x2, and today's `ctrl_t` for the head |
 | `slop_ooo_rename.sv` | `dec_t` x2, `commit_t` x2, `resolve_t`, `progress_t`, free places of all queues, "access over" from the head, interrupt | `uop_t` x2; "nothing is left" for fetch and walker |
 | `slop_ooo_iq.sv`: ALU queues | `uop_t` x2, `wake_t`, `pause_t`, "operands came" (step 10) | `alu_go_t` x2; `wait_t` and `places_t` for all queues |
-| `slop_ooo_exec.sv`, `_regfile`, `_alu`: registers, ALUs, branches | `alu_go_t` x2, `slow_go_t`, `mem_go_t`, `data_go_t`, `head_go_t`, `cache_tell_t`, `write_t` of the load pipe | `write_t` x2, `report_t` x2, `resolve_t`, operands for all other units |
+| `slop_ooo_exec.sv`, `_regfile`, `_alu`, `_branch`: registers, ALUs, branches | `alu_go_t` x2, `slow_go_t`, `mem_go_t`, `data_go_t`, `head_go_t`, `wake_t`, `cache_tell_t`, `write_t` of the load pipe; `uop_t` x2 for its checks | `write_t` x2, `report_t` x2, `resolve_t`, operands for all other units |
 | `slop_ooo_slow.sv`: multiply, divide, crypto | `uop_t` x2, `wait_t`, `places_t`, `wake_t`, operands | `slow_go_t`, `pause_t`, `book_t`, results |
 | `slop_ooo_mem.sv`: memory queue, small TLB, load pipe | `uop_t` x2, `wait_t`, `places_t`, `pause_t`, address, `page_t`, `found_t`, `cache_tell_t`, `book_t` and results of slow units and head | `mem_go_t`, `data_go_t`, `search_t`, `leave_t`, `page_ask_t`, `cache_ask_t`, `cache_page_t`, `wake_t`, `write_t`, `report_t`, `mem_left_t` |
 | `slop_ooo_sq.sv`: store queue | `search_t`, `leave_t`, `data_go_t` and the data, `commit_t`, "taken" from the D$ | `found_t`, `report_t`, `store_put_t`, `mem_left_t` |
@@ -345,8 +345,9 @@ holds the wires between them and today's modules.
 **The circuits of #187** change in step 1, and their proofs (#269) with them. Queue (done): two
 of 6 with one pick each, no branch bits, one outside result per cycle. Rename: two maps
 and a ring instead of map, free list and snapshots, and a smaller one for f registers.
-Store queue (done): search by offset, the youngest overlap decides. Registers and ALUs: bank
-bits instead of the table of last writers, 6 read ports, 64-bit constants, branches.
+Store queue (done): search by offset, the youngest overlap decides. Registers and ALUs
+(done): bank bits instead of the table of last writers, 6 read ports, 64-bit constants,
+branches.
 
 ## Size and longest paths
 
@@ -354,7 +355,7 @@ LUTs as Yosys counts them for the F2's FPGA. "Study" circuits only measure size.
 
 | Part | LUTs + as RAM | Registers | Levels |
 |---|---:|---:|---:|
-| Two ALUs, branches, bypass, registers (study) | 4,762 + 1,440 | 755 | 8 |
+| Two ALUs, branches, bypass, x and f registers | 4,869 + 1,680 | 1,369 | 8 |
 | ALU queues, with constants; with the early wakeup | 2,207 + 184; 2,605 + 184 | 1,226; 1,552 | 5; 6 |
 | Load pipe, small TLB, store search (study) | 1,020 + 120 | 963 | 7 |
 | Store queue; its search is in the study above too | 633 + 184 | 484 | 6 |
