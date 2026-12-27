@@ -323,7 +323,7 @@ holds the wires between them and today's modules.
 |---|---|---|
 | `slop_ooo_fetch.sv` (step 11; before that today's `slop_fetch.sv`) | `resolve_t`, `commit_t`, how many instructions decode took | two instructions, PC, guess, branch number, fault |
 | `slop_ooo_decode.sv` around two `slop_decoder` | the same | `dec_t` x2, and today's `ctrl_t` for the head |
-| `slop_ooo_rename.sv` | `dec_t` x2, `commit_t` x2, `resolve_t`, `progress_t`, free places of all queues, "access over" from the head, interrupt | `uop_t` x2; "nothing is left" for fetch and walker |
+| `slop_ooo_rename.sv` | `dec_t` x2, `commit_t` x2, `resolve_t`, `places_t`, `mem_left_t`, one bit from each other queue ("one has left"), "access over" from the head (`head_runs_t`), interrupt | `uop_t` x2; "nothing is left" for fetch and walker |
 | `slop_ooo_iq.sv`: ALU queues | `uop_t` x2, `wake_t`, `pause_t`, "operands came" (step 10) | `alu_go_t` x2; `wait_t` and `places_t` for all queues |
 | `slop_ooo_exec.sv`, `_regfile`, `_alu`, `_branch`: registers, ALUs, branches | `alu_go_t` x2, `slow_go_t`, `mem_go_t`, `data_go_t`, `head_go_t`, `wake_t`, `cache_tell_t`, `write_t` of the load pipe; `uop_t` x2 for its checks | `write_t` x2, `report_t` x2, `resolve_t`, operands for all other units |
 | `slop_ooo_slow.sv`: multiply, divide, crypto | `uop_t` x2, `wait_t`, `places_t`, `wake_t`, operands | `slow_go_t`, `pause_t`, `book_t`, results |
@@ -360,7 +360,7 @@ LUTs as Yosys counts them for the F2's FPGA. "Study" circuits only measure size.
 | Memory queue, order of the store data, load pipe, small TLB | 1,742 + 176 | 1,133 | 7 |
 | Store queue, with its search | 633 + 184 | 484 | 6 |
 | Reorder buffer | 1,401 + 96 | 211 | 6 |
-| Rename for x and f (study) | 834 + 280 | 164 | 6 |
+| Rename for x and f, and all places. Registers: 672 of them are the two `uop_t` | 859 + 280 | 800 | 6 |
 | Today's multiplier, divider, crypto unit with the slow queue. The queue alone, about 1,250 (e), belongs to the next line | 6,677 | 1,860 | 10 |
 | Slow and head queue, commit, head, rest of load pipe and front end (e) | about 2,900 | | |
 | Parts of today's pipeline that go away (e) | about -5,500 | | |
