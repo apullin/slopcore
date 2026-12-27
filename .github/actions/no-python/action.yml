@@ -1,0 +1,14 @@
+name: No Python
+description: >-
+  Replaces python3 by a script that prints an error and fails, so that a job
+  which must work without Python (#247) stays that way. Run it after apt-get.
+runs:
+  using: composite
+  steps:
+    # Ubuntu's Verilator calls it as /usr/bin/python3.
+    - shell: bash
+      run: |
+        printf '#!/bin/sh\necho "No Python here (#247): python3 $*" >&2\nexit 1\n' > "$RUNNER_TEMP/python3"
+        chmod +x "$RUNNER_TEMP/python3"
+        sudo ln -sf "$RUNNER_TEMP/python3" /usr/bin/python3
+        if python3 -c "print(1)"; then exit 1; fi
