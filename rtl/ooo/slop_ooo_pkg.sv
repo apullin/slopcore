@@ -345,6 +345,7 @@ package slop_ooo_pkg;
     logic        valid;
     logic        is_store;        // a store leaves its offset and bytes. A load asks for older ones
     store_t      store;           // as in uop_t
+    rob_t        rob;             // of a store: the store queue reports it as done
     logic [11:0] offset;          // these address bits are the same before and after translation
     logic [7:0]  bytes;           // of the aligned 8 bytes
   } search_t;
@@ -362,7 +363,7 @@ package slop_ooo_pkg;
     M_REDO                        // has done nothing: the head has to do it
   } answer_e;
 
-  typedef struct packed {         // load pipe to memory queue and store queue
+  typedef struct packed {         // load pipe to memory queue and store queue. In M2, one cycle after its search_t
     logic              valid;
     logic [MEMQ_W-1:0] at;        // its place in the memory queue
     answer_e           answer;    // what becomes of it
