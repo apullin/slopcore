@@ -320,6 +320,8 @@ int main(int argc, char** argv) {
       full += !want.room[0];
     }
   }
-  std::printf("  %ld picked, %ld flushes, %ld cycles without room\n", picked, flushes, full);
+  Happened("instructions picked", picked);
+  Happened("flushes", flushes);
+  Happened("cycles without room", full);
   return Finish(dut, "integer queue");
 }

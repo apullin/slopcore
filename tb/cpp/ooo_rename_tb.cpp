@@ -226,7 +226,10 @@ int main(int argc, char** argv) {
     }
     Check("room with nothing left", 0, dut->room_o, 0);
   }
-  std::printf("  %ld renamed, %ld flushes with %ld open branches behind them, %ld traps, "
-              "%ld cycles without room\n", renamed, flushes, nested, traps, no_room);
+  Happened("instructions renamed", renamed);
+  Happened("flushes", flushes);
+  Happened("open branches behind a flushed one", nested);
+  Happened("traps", traps);
+  Happened("cycles without room", no_room);
   return Finish(dut, "rename");
 }

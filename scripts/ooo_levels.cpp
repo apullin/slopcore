@@ -71,15 +71,23 @@ string synthesize(const string& top, const vector<string>& params, const string&
     const size_t eq = p.find('=');
     script += "chparam -set " + p.substr(0, eq) + " " + p.substr(eq + 1) + " " + top + "; ";
   }
-  // A dear wire (in ps) makes ABC save levels first and LUTs second. flow3
-  // tries the logic as it is written and two ways to rebuild it.
-  script += "scratchpad -set synth_xilinx.abc9.W 3000; "
-            "scratchpad -copy abc9.script.flow3 abc9.script; "
-            "synth_xilinx -family xcup -flatten -noiopad -noclkbuf -top " + top + "; "
-            "write_blif " + blif;
-  const string run = "sv2v -DSYNTHESIS" + files + " > " + v + " && yosys -q -p '" + script +
-                     "' > " + log + " 2>&1";
-  const bool ok = std::system(run.c_str()) == 0;
+  // A dear wire (in ps) makes ABC save levels first and LUTs second. Its
+  // script flow3 maps the logic as it is written and rebuilt in three ways
+  // and keeps the best. Two of them fail on the carry chains of some
+  // circuits; then without them.
+  script += "scratchpad -set synth_xilinx.abc9.W 3000; ";
+  const string flows[] = {"scratchpad -copy abc9.script.flow3 abc9.script; ",
+                          "scratchpad -set abc9.script \"+&scorr; &sweep; &if {W} {D}; &save; "
+                          "&st; &syn2; &if {W} {D} {R} -v; &save; &load; &mfs\"; "};
+  bool ok = false;
+  for (const string& flow : flows) {
+    const string run = "sv2v -DSYNTHESIS" + files + " > " + v + " && yosys -q -p '" + script +
+                       flow + "synth_xilinx -family xcup -flatten -noiopad -noclkbuf -top " +
+                       top + "; write_blif " + blif + "' > " + log + " 2>&1";
+    ok = std::system(run.c_str()) == 0;
+    if (ok) break;
+    if (&flow == flows) std::fprintf(stderr, "ooo_levels: flow3 failed, using the shorter script\n");
+  }
   std::ifstream f(ok ? blif : log);
   std::ostringstream text;
   text << f.rdbuf();
