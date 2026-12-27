@@ -418,7 +418,7 @@ define OOO_RULE
 $(BUILD)/ooo_$(1)_tb: $(ROOT)/tb/cpp/ooo_$(2)_tb.cpp $(ROOT)/tb/cpp/ooo_tb.h \
                       $(addprefix $(OOO_RTL)/,$(OOO_FILES_$(2))) | $(BUILD) $(OBJ)
 	$(VERILATOR) $(VFLAGS) $(OBJ)/ooo_$(1) --top-module $(or $(OOO_TOP_$(2)),slop_ooo_$(2)_top) \
-	  $(addprefix -G,$(OOO_$(1))) -CFLAGS "$(addprefix -D,$(OOO_$(1)))" \
+	  $(addprefix -G,$(OOO_$(1))) $(addprefix -CFLAGS -D,$(OOO_$(1))) \
 	  -o $(abspath $(BUILD)/ooo_$(1)_tb) $(addprefix $(OOO_RTL)/,$(OOO_FILES_$(2))) \
 	  $(abspath $(ROOT)/tb/cpp/ooo_$(2)_tb.cpp)
 ooo_$(1): $(BUILD)/ooo_$(1)_tb
@@ -496,6 +496,16 @@ ooo: ooo_mem_late ooo_mem_early
 ooo-lint: ooo-lint_mem_late ooo-lint_mem_early
 ooo-list: ooo-list_mem_late
 ooo-levels: ooo-levels_mem_late
+
+# Decode (#188, #192), around today's decoder. slop_rvc is only for the test.
+OOO_FILES_decode := ../core/slop_pkg.sv ../core/slop_bext_pkg.sv slop_ooo_pkg.sv ../core/slop_decoder.sv \
+                    ../core/slop_rvc.sv slop_ooo_decode.sv slop_ooo_decode_top.sv
+$(eval $(call OOO_RULE,decode,decode))
+.PHONY: ooo_decode
+ooo: ooo_decode
+ooo-lint: ooo-lint_decode
+ooo-list: ooo-list_decode
+ooo-levels: ooo-levels_decode
 
 ## ---- RVC decompressor unit test --------------------------------------------
 $(BUILD)/rvc_tb: $(ROOT)/tb/cpp/rvc_tb.cpp $(RTL)/slop_rvc.sv | $(BUILD) $(OBJ)
