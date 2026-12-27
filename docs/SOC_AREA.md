@@ -162,7 +162,7 @@ RTL list, `rtl/slop_soc_files.mk`.
 
 **Nangate45.** ORFS ships only single-port (1RW) fakeram45 views.
 - **VRF banks:** ORFS has no 1R1W view and no 256×64 size, so
-  `flow/designs/nangate45/slop_soc/sram/gen_fakeram45_1r1w.py`
+  `flow/designs/nangate45/slop_soc/sram/gen_fakeram45_1r1w.cpp`
   generates LEF/Liberty/Verilog views of a 256×64 1R1W macro in the
   fakeram45 style.
   - Footprint 134.71 × 95.20 µm = 12,824 µm². A 256×64 1RW macro
@@ -172,9 +172,9 @@ RTL list, `rtl/slop_soc_files.mk`.
     footprint.
   - Clk→q 0.27 ns on the rising edge.
 - **L1 data ways:** the stock `fakeram45_512x64` (1RW, per-bit mask).
-- **L1 tags:** the same script (`--ports 1rw`) generates
-  `fakeram45_64x44`. Its footprint, 46.93 × 56.0 µm = 2,628 µm²,
-  interpolates the stock 64x32 and 64x62 by width.
+- **L1 tags:** the same program generates `fakeram45_64x44`. Its
+  footprint, 46.93 × 56.0 µm = 2,628 µm², interpolates the stock 64x32
+  and 64x62 by width.
 - **Write masks:** the wrappers drive each byte or lane enable onto
   the per-bit mask.
 
@@ -344,7 +344,7 @@ builds each macro family's behavioural models and runs:
 
 The models are
 `flow/designs/nangate45/slop_soc/sram/*.v` (generated) and
-`flow/designs/sky130hd/slop_soc/sram/gen_openram_models.py`. They
+`flow/designs/sky130hd/slop_soc/sram/gen_openram_models.cpp`. They
 follow the vendor read behaviour:
 - undefined data after a non-read edge (pseudo-random garbage, because
   2-state Verilator would turn X into 0);
@@ -535,13 +535,9 @@ DESIGN=slop_soc ./scripts/openroad_docker.sh "FLOW_VARIANT=hier SYNTH_HIERARCHIC
 #   STA_LIBS="<std-cell lib> <macro libs>" STA_ODB=results/<plat>/slop_soc_top/base/1_synth.odb \
 #   STA_SDC=results/<plat>/slop_soc_top/base/1_synth.sdc STA_PREFIXES="u_cpu/u_core/u_vec ..." \
 #   openroad -exit -no_init designs/nangate45/slop_soc/sta_synth.tcl
-# regenerate the generated macro views / models:
-python3 flow/designs/nangate45/slop_soc/sram/gen_fakeram45_1r1w.py flow/designs/nangate45/slop_soc/sram
-python3 flow/designs/nangate45/slop_soc/sram/gen_fakeram45_1r1w.py --ports 1rw --depth 64 --width 44 \
-  --w 46.93 --h 56.0 --tcq 0.21 flow/designs/nangate45/slop_soc/sram
-python3 flow/designs/nangate45/slop_soc/sram/gen_fakeram45_1r1w.py --ports 1rw --model-only \
-  --depth 512 --width 64 flow/designs/nangate45/slop_soc/sram
-python3 flow/designs/sky130hd/slop_soc/sram/gen_openram_models.py flow/designs/sky130hd/slop_soc/sram
+# write the generated macro views and models again (sizes and timing: the
+# tables in gen_fakeram45_1r1w.cpp and gen_openram_models.cpp):
+make sram-models
 # vendor OpenRAM models (needs docker + the ORFS image):
 flow/designs/sky130hd/slop_soc/sram/vendor_model_check.sh [--as-shipped]
 ```

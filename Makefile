@@ -78,11 +78,22 @@ lint: ## Verilator lint on all synthesizable RTL
 	verilator --lint-only -Wall -Wno-DECLFILENAME --top-module slop_axi_memeng -GAXI_DATA_W=64 rtl/fpga/slop_axi_memeng.sv
 	verilator --lint-only -Wall -Wno-DECLFILENAME --top-module slop_axi_decerr rtl/fpga/slop_axi_decerr.sv
 
-# CSR description (docs/CSRS.md).
+# Programs that write files of this repository: the CSR description
+# (docs/CSRS.md) and the SRAM macros of the chip flows (docs/SOC_AREA.md).
 HOST_CXX ?= c++
+NANGATE45_SRAM := flow/designs/nangate45/slop_soc/sram
+SKY130_SRAM    := flow/designs/sky130hd/slop_soc/sram
 $(BUILD)/gen_regs: regs/gen_regs.cpp
+$(BUILD)/gen_fakeram45_1r1w: $(NANGATE45_SRAM)/gen_fakeram45_1r1w.cpp
+$(BUILD)/gen_openram_models: $(SKY130_SRAM)/gen_openram_models.cpp
+$(BUILD)/gen_regs $(BUILD)/gen_fakeram45_1r1w $(BUILD)/gen_openram_models:
 	@mkdir -p $(BUILD)
 	$(HOST_CXX) -std=c++17 -O1 -Wall -Wextra -Werror -o $@ $<
+
+.PHONY: sram-models
+sram-models: $(BUILD)/gen_fakeram45_1r1w $(BUILD)/gen_openram_models ## Write the SRAM macro views and models again
+	$(BUILD)/gen_fakeram45_1r1w $(NANGATE45_SRAM)
+	$(BUILD)/gen_openram_models $(SKY130_SRAM)
 
 regs: $(BUILD)/gen_regs ## Regenerate everything derived from regs/slop_csrs.rdl
 	$(BUILD)/gen_regs .
