@@ -47,7 +47,7 @@
 - In-house 5-stage RV64 core (`rtl/core/`) is functionally complete:
   IMABC + F/D + B/Zicond/scalar-crypto + integer and FP vector (RVV
   1.0, VLEN 512); the H hypervisor was removed on 2026-12-26 (#206). Stages 1–9 in `docs/CORE.md` are
-  done. CVA6/Ara are historical references only, not the product.
+  done.
 - Gates on record: riscv-tests 123/123; ACT 2577/2578 (one
   documented waiver, `PMPSm_cfg_A_tor_zero-00`, a harness/platform
   mismatch at PA 0 — see `docs/evidence/README.md`); ACT integer

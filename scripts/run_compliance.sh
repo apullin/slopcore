@@ -5,9 +5,8 @@
 #
 # Today this validates the harness end-to-end (DUT = Sail itself) for
 # RV64I:  `RESULT: All 51 tests passed.`  That is NOT a hardware
-# compliance claim. Running the same ELFs on the CVA6 Verilator model
-# needs a Slopcore DUT config (rvmodel_macros.h + link.ld for the
-# Ariane testharness) -- see docs/COMPLIANCE.md.
+# compliance claim. scripts/build_act4_core.sh builds the tests for
+# our core -- see docs/COMPLIANCE.md.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ACT=third_party/riscv-arch-test

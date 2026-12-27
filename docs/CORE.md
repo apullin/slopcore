@@ -1,8 +1,7 @@
 # In-house core (issue #18)
 
-Clean-slate SystemVerilog RV64 core replacing the integrated
-third-party CVA6+Ara. Target ISA: **RV64GCV** (the configuration the
-CVA6+Ara evidence was gathered against), built and verified in stages.
+Our own RV64 core, written from scratch in SystemVerilog. Target ISA:
+**RV64GCV**, built and verified in stages.
 Each stage lands only with its own C++ Verilator testbenches green and
 coverage reported; ACT (riscv-arch-test) and Spike tandem runs — which
 take far longer — are stage gates, not per-commit checks.
@@ -22,8 +21,8 @@ take far longer — are stage gates, not per-commit checks.
   style: nonzero exit = failing test number) runs on the core harness
   for end-to-end ISA semantics per stage.
 - **Upstream suites as stage gates**: riscv-tests and ACT4 with a
-  Slopcore DUT config (reusing the flow proven on CVA6), Spike tandem
-  once the core retires instructions observably.
+  Slopcore DUT config, Spike tandem once the core retires instructions
+  observably.
 
 ## Stages
 
@@ -125,9 +124,10 @@ Latency (cycles the instruction occupies EX; 1 = no stall):
 | `fdiv.s`/`fsqrt.s` | 17 |
 | `fdiv.d`/`fsqrt.d` | 32 |
 
-## Requirements carried from the CVA6+Ara characterization
+## Requirements learned from other cores
 
-These are measured third-party deviations the in-house core must not
+Before this core existed, the test suites ran on the third-party cores
+CVA6 and Ara. These are measured deviations the in-house core must not
 repeat; each needs a directed test before the corresponding stage is
 called done:
 

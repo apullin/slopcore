@@ -128,7 +128,6 @@ host-tools: $(patsubst scripts/%.cpp,$(BUILD)/tools/%,$(wildcard scripts/*.cpp))
 # that fills up would otherwise leave a short vector file that passes.
 host-tools-check: host-tools ## Run them with a closed output
 	echo 0 0 0 0 | $(BUILD)/tools/testfloat_fpu_vectors f64_add min 2>&1 >&- | grep "cannot write"
-	echo 0 0 0 0 | $(BUILD)/tools/testfloat_cva6 f64_add 2>&1 >&- | grep "cannot write"
 	$(BUILD)/tools/act_sig_cases /dev/null /dev/null /dev/null none --csv 2>&1 >&- | grep "cannot write"
 
 core-test: ## In-house core C++ Verilator TBs + directed asm + coverage (issue #18)

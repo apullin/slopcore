@@ -12,8 +12,9 @@ slop-core/` before generating ELFs, and
   read out of the RTL (citations inline). It declares all the
   core has: RV64 IMAFDCBV, scalar crypto, M/S/U, Sv39, 16 PMP
   entries, eight event counters.
-- `sail.json` — Sail reference configuration, derived from
-  `sw/act4-cva6/sail.json` with only these overrides:
+- `sail.json` — Sail reference configuration, derived from the
+  one we had for the CVA6 core (`sw/act4-cva6/sail.json` in
+  commit `bbe7767`) with only these overrides:
   mcountinhibit/mcounteren/scounteren writable-bit masks
   (0x7FD / 0x7FF / 0x7FF), writable HPM counters 3 to 10,
   hpmevent width 5, mtvec/stvec vectored base alignment 2²,
@@ -27,9 +28,9 @@ slop-core/` before generating ELFs, and
   interrupt flipped on, and the V `support_level` set to
   `Full`. Everything else (memory regions, misaligned policy, platform) is
   inherited unchanged.
-- `link.ld`, `rvmodel_macros.h` — copied from
-  `sw/act4-cva6/` with header notes rewritten; the HTIF
-  tohost halt convention is identical in this harness. The
+- `link.ld`, `rvmodel_macros.h` — from riscv-arch-test's own
+  CVA6 configuration (`6af53584`) with header notes rewritten; the
+  HTIF tohost halt convention is identical in this harness. The
   interrupt macros are our own: they use the interrupt and
   timer registers of `core_tb.cpp`.
 

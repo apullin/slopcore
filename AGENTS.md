@@ -61,6 +61,6 @@ while it runs. Report wall-clock time with results.
   clone, which shares git objects instead of copying them.
 - Never write into symlinked `deps/` or `third_party/` from a worktree.
   `build/` is per-worktree. Flows that write into `third_party/` other
-  than ACT (e.g. `scripts/build_testfloat.sh` and the CVA6 scripts,
-  which write under `third_party/cva6/`) must run in the main checkout,
-  one at a time.
+  than ACT (`scripts/install_deps.sh`, the first run of
+  `scripts/riscv_dv_setup.sh`) must run in the main checkout, one at a
+  time.

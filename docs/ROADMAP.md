@@ -7,16 +7,17 @@ Open work: [TASKS.md](TASKS.md).
 - [x] SHA-256 + SHA-512 block cores, Keccak-f1600, EC field unit + KATs
 - [x] AXI-Lite `slop_crypto` top, Verilator lint clean
 - [x] Ed25519 (RFC 8032) + secp256k1 (ECDSA) reference ops over field primitives
-- [x] Toolchain, ACT4 harness, CVA6/Ara/arch-test at pinned commits
+- [x] Toolchain, ACT4 harness, arch-test at a pinned commit
 
 ## Baseline gates ✅ except B4
-- [x] **B1/B2** CVA6 host smoke + regression (historical reference host)
+- [x] **B1/B2** Smoke tests and regression on the third-party core CVA6,
+      before our own core existed (removed on 2026-12-27, #256)
 - [x] **B3** `slop_crypto` OpenROAD closure, nangate45 GDS (#3)
 - [x] **B4** SoC integration on the in-house core (#4): synthesizable SoC
       and on-core secp256k1 + Ed25519 verify with tamper rejects (W1,
       `docs/evidence/soc-rtl-ed25519-4-2026-10-20.log`)
 
-## Phase 1 — In-house RV64GCV core (replaces CVA6/Ara) ✅
+## Phase 1 — In-house RV64GCV core ✅
 - [x] Stages 1–9 in `docs/CORE.md`: scalar IMABC, F/D, B/Zicond/scalar
       crypto, Sv39/PMP, Linux 6.6 + OpenSBI boot, integer + FP vector
       (RVV 1.0, VLEN 512); riscv-tests 123/123, ACT 2577/2578 (one PA0
