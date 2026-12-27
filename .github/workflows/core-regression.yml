@@ -251,7 +251,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y verilator ccache gcc-riscv64-unknown-elf \
-            build-essential python3
+            build-essential
+
+      - name: Replace python3 by a script that fails
+        if: steps.changed.outputs.run == 'true'
+        uses: ./.github/actions/no-python
 
       - name: Cache compiled C++
         if: steps.changed.outputs.run == 'true'

@@ -512,10 +512,44 @@ that memory is up to date. `slop_fpga_top` uses it for every SoC reset.
 `fence.i` only writes back the L1 and does not reach this cache: the
 instruction cache reads through it too, so code is always up to date.
 
+Simulated on the F2 build, 1 MiB and 8 ways, in cycles. The memory answers
+after 24 cycles (the harness's default) or after 38, which gives the 52
+cycles per L1 miss that are close to the F2 at 100 MHz:
+
+| | no L2, 24 | L2, 24 | no L2, 38 | L2, 38 |
+|---|---:|---:|---:|---:|
+| load, chain over 4 KiB | 2.0 | 2.0 | 2.0 | 2.0 |
+| load, chain over 16 KiB | 2.1 | 2.0 | 2.1 | 2.0 |
+| load, chain over 64 KiB | 37.5 | 18.8 | 51.4 | 18.8 |
+| load, chain over 256 KiB | 38.0 | 19.0 | 52.0 | 19.0 |
+| load, chain over 2 MiB | 38.0 | 43.3 | 52.0 | 57.4 |
+| copy, per 8 bytes, buffers of 256 KiB together | 17.9 | 8.8 | 23.2 | 8.8 |
+| copy, per 8 bytes, buffers of 2 MiB together | 18.3 | 18.9 | 23.7 | 24.1 |
+
+CoreMark, which fits into the L1, stays the same (251 of 5.1 million
+cycles more). The two rows beyond 1 MiB show the price: every miss looks
+into the cache first. Switched off, the cache costs no cycle.
+
+    make -C sim perf MEM=axi CONFIG=fpga BENCHES="micro_dmem coremark" \
+        [L2_KIB=1024] [PERF_AXI_ARGS="--axi-lat 38:38 --axi-gap 0 --axi-ready 100 --uart-pop 100"]
+
+Yosys maps the data to UltraRAM and the tags to block RAM. It uses 29
+UltraRAMs for 1 MiB, because it also puts data into the parity bits; plan
+with 32. The cache alone, with the F2's 80 GiB window (Vivado has not been
+run):
+
+| Size | LUTs | Registers | Block RAMs (18 Kbit) | UltraRAMs |
+|---|---:|---:|---:|---:|
+| 1 MiB, 8 ways | 2,433 | 1,540 | 25 | 29 |
+| 2 MiB, 8 ways | 3,785 | 2,045 | 50 | 57 |
+| 4 MiB, 8 ways | 5,665 | 2,034 | 82 | 114 |
+| 8 MiB, 16 ways | 12,876 | 2,721 | 164 | 228 |
+
 Tests: `make -C sim l2cache` (random traffic against a memory and a model
 that knows which lines are cached, so every transaction, victim and
 counter is checked) and `make -C sim fpgatop-l2` (the SoC tests with the
-cache on).
+cache on, among them a small disk that is written, saved by the host after
+the power-off, and checked by a second boot).
 
 **How the interface will grow.** Today one request is in flight. None of
 this is built, but nothing here has to be undone for it:

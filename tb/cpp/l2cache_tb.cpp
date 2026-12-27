@@ -163,6 +163,10 @@ int main(int argc, char** argv) {
     }
   }
   lines.push_back(kBase + kSize - 64);
+  // Lines that differ from the first one in a single bit of the tag.
+  for (uint64_t bit = kSets * 64; bit < kSize; bit *= 2) {
+    if (InWindow(lines[0] ^ bit)) lines.push_back(lines[0] ^ bit);
+  }
   for (uint64_t l : {lines[0], lines[1], lines[size_t(L2_WAYS) * 2]}) {
     for (int bit = 37; bit < 64; bit += 5) outside.push_back(l | (1ULL << bit));
   }

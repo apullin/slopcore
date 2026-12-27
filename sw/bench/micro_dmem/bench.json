@@ -30,7 +30,7 @@
     "19": "stream_st",
     "20": "chase_rand_2m",
     "21": "copy_256k",
-    "22": "copy_4m"
+    "22": "copy_2m"
   },
   "region_ops": {
     "1": "region overhead: call + return of an empty kernel (cycles/iter is not per-op)",
@@ -54,6 +54,6 @@
     "19": "sd, sequential over a 64 KiB buffer whose lines are all dirty, every doubleword",
     "20": "dependent ld, random cyclic order over 2 MiB (one node per 64-byte line)",
     "21": "ld + sd, copy of 128 KiB to another buffer, per doubleword",
-    "22": "ld + sd, copy of 2 MiB to another buffer, per doubleword"
+    "22": "ld + sd, copy of 1 MiB to another buffer, per doubleword"
   }
 }
