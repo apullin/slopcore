@@ -12,11 +12,12 @@ module slop_ooo_alu import slop_ooo_pkg::*; (
     input  var ctrl_t   c_i,
     input  wire  [63:0] a_i,
     input  wire  [63:0] b_i,
-    output logic [63:0] result_o
+    output logic [63:0] result_o,
+    output logic        less_o     // a < b, if c_i.sub: for branches
 );
   // ---- Add, subtract, compare ----
   logic [63:0] x, sum;
-  logic        less, unused;
+  logic        unused;
   always_comb begin
     // First the shift, then what uw clears: that fits into the LUTs of the
     // carry chain.
@@ -24,7 +25,7 @@ module slop_ooo_alu import slop_ooo_pkg::*; (
     for (int i = 32; i < 64; i++) x[i] &= !c_i.uw || (i - 32 < int'(c_i.scale));
     // One carry chain for all: the lowest bit brings in the carry, and one
     // more bit on top (the sign) makes the comparison its last sum bit.
-    {less, sum, unused} = {a_i[63] && !c_i.unsigned_, x, 1'b1} +
+    {less_o, sum, unused} = {a_i[63] && !c_i.unsigned_, x, 1'b1} +
                           {(b_i[63] && !c_i.unsigned_) ^ c_i.sub, b_i ^ {64{c_i.sub}}, c_i.sub};
   end
 
@@ -88,8 +89,8 @@ module slop_ooo_alu import slop_ooo_pkg::*; (
   logic [63:0] compared;
   logic        sign;
   always_comb begin
-    compared = {64{c_i.minmax}} & ((less ^ c_i.max) ? a_i : b_i);
-    compared[0] |= c_i.less && less;
+    compared = {64{c_i.minmax}} & ((less_o ^ c_i.max) ? a_i : b_i);
+    compared[0] |= c_i.less && less_o;
     sign = c_i.word && ((c_i.add && sum[31]) || s[31]);
     result_o = {sum[63:32] & {32{c_i.add && !c_i.word}}, sum[31:0] & {32{c_i.add}}} |
                (compared | (s | easy)) | {{32{sign}}, 32'd0};
