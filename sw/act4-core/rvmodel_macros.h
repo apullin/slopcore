@@ -3,10 +3,10 @@
 # (rtl/core/) running in the C++ Verilator harness
 # (tb/cpp/core_tb.cpp ELF mode). Halt is the HTIF tohost write
 # the harness watches (1 = pass); console stores to 0x1000_0000
-# land in harness RAM and are otherwise ignored. Copied from
-# sw/act4-cva6/ (upstream riscv-arch-test CVA6 macros at 6af53584)
-# because the same conventions apply; only the interrupt macros at
-# the end are our own.
+# land in harness RAM and are otherwise ignored. Copied from the
+# CVA6 macros of riscv-arch-test (6af53584) because the same
+# conventions apply; only the interrupt macros at the end are our
+# own.
 # SPDX-License-Identifier: Apache-2.0
 
 #ifndef _RVMODEL_MACROS_H

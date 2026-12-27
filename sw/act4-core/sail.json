@@ -1,8 +1,7 @@
 // Sail reference-model configuration for the Slopcore
-// in-house RV64 core (rtl/core/). Derived from
-// sw/act4-cva6/sail.json by /tmp-plumbing (the override
-// list is recorded in sw/act4-core/README.md); every
-// value not listed there is inherited unchanged.
+// in-house RV64 core (rtl/core/). sw/act4-core/README.md
+// says what it is derived from and lists every value that
+// differs.
 {
   "$schema": "https://github.com/riscv/sail-riscv/releases/download/0.15/sail_riscv_config_schema.json",
   "base": {

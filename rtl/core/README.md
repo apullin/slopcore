@@ -2,15 +2,8 @@
 
 This directory holds Slopcore's own RV64 core, written in
 SystemVerilog and developed in verified stages (design, staging
-plan, interface contract, and requirements carried from the
-CVA6+Ara characterization: [`docs/CORE.md`](../../docs/CORE.md)).
-
-The earlier integration plan for this directory — a CVA6 host
-(`cv64a6_imafdc_sv39` / `cv64a6_imafdcv_sv39`) with an Ara vector
-unit, fetched via `scripts/setup.sh` — has been superseded. The
-third-party system remains in `third_party/` as the characterized
-reference the merged B1/B2/#9 evidence was gathered on; it is not
-the shipping core.
+plan, interface contract, and requirements:
+[`docs/CORE.md`](../../docs/CORE.md)).
 
 Stage 1 (landed on the #18 branch): single-cycle RV64I
 (`slop_pkg`, `slop_regfile`, `slop_alu`,

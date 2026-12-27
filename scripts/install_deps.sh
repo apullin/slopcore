@@ -9,7 +9,7 @@
 #   source deps/env.sh
 # Supports Ubuntu/Debian (apt) and macOS (Homebrew). Docker is not
 # installed here; install it from https://docs.docker.com/engine/install/
-# if you want `make openroad` or the CVA6 flows.
+# if you want `make openroad`.
 set -euo pipefail
 SELF=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
 cd "$(dirname "$0")/.."
@@ -19,9 +19,8 @@ case "$ROOT" in
 esac
 DEPS=$ROOT/deps
 
-# Ubuntu's Verilator 5.020 internal-faults (docs/COMPLIANCE.md) and
-# crashes `make core-test`. Ara pins a 5.047 devel snapshot; v5.048 is
-# the first release containing it.
+# Newer than Ubuntu's 5.020, which CI uses and which rejects some code
+# that this release accepts (AGENTS.md).
 VERILATOR_TAG="v5.048"
 # Same pin as .github/workflows/compliance.yml.
 RISCV_TOOLCHAIN_TAG="2026.08.27"

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # ACT Zalrsc-sc case-level probe on the in-house core (issue #20).
 #
-# The CVA6-era sweep waived ACT Zalrsc-sc.w/sc.d because they hung
-# that testharness's memory path. This probe runs them on slop-core
-# case by case instead of as a single pass/fail:
+# ACT Zalrsc-sc.w/sc.d hung in the test harness of a third-party core,
+# before ours existed. This probe runs them on slop-core case by case
+# instead of as a single pass/fail:
 #
 #  1. "noretry" variants: the upstream sources with every constrained
 #     LR/SC retry budget LI(xN, 100) cut to LI(xN, 1), so an SC that

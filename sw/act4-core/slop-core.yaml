@@ -6,15 +6,14 @@
 # the C++ Verilator harness (tb/cpp/core_tb.cpp ELF/HTIF mode,
 # paged physical memory, boot_pc_i = ELF entry at 0x8000_0000).
 # Every value below was read out of the RTL in this repository
-# (citations name the file); the layout follows
-# sw/act4-cva6/slop-cv64a6.yaml. Declared for the stage-3d
+# (citations name the file). Declared for the stage-3d
 # I,M suites first; privileged suites are generated too
 # (test_config include_priv_tests) and reported separately.
 # One known deliberate imperfection, invisible to I/M but
 # recorded here so priv results are read honestly:
 # - Misaligned-vs-page-fault priority is misaligned-first
-#   (detected in EX, translation in MEM); the param below keeps
-#   the CVA6 value until a priv suite discriminates it.
+#   (detected in EX, translation in MEM); the param below stays
+#   "low" until a priv suite discriminates it.
 $schema: config_schema.json#
 kind: architecture configuration
 type: fully configured
@@ -227,8 +226,8 @@ params:
   VENDOR_ID_OFFSET: 0
   CONFIG_PTR_ADDRESS: 0
   # Misaligned scalar loads/stores trap (EX alignment check);
-  # no Zicclsm. Priority value kept from the CVA6 config for
-  # now; ours is detected before translation (see header).
+  # no Zicclsm. The priority stays "low" for now; ours is
+  # detected before translation (see header).
   MISALIGNED_LDST: false
   MISALIGNED_LDST_EXCEPTION_PRIORITY: low
   TRAP_ON_ILLEGAL_WLRL: false
