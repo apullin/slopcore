@@ -57,13 +57,13 @@ string Show(const Step& r) {
   return out;
 }
 
-bool Same(const Step& a, const Step& b) {
+bool Same(const Step& a, const Step& b, bool spike) {
   if (a.trap != b.trap || a.pc != b.pc) return false;
   if (a.trap) return a.cause == b.cause && a.tval == b.tval;
   if (a.priv != b.priv || a.insn != b.insn || a.x != b.x || a.f != b.f || a.stores != b.stores)
     return false;
-  // Spike also logs CSRs that change on the side, except that both log
-  // fflags whenever it changes.
+  if (!spike) return a.csr == b.csr;
+  // Both log fflags whenever it changes.
   if (a.csr.count(kFflags) != b.csr.count(kFflags)) return false;
   for (const auto& [n, value] : a.csr) {
     const auto it = b.csr.find(n);
@@ -195,9 +195,9 @@ Run ReadSpike(const string& path, bool* ended) {
   return run;
 }
 
-string Compare(const Run& want, const Run& got) {
+string Compare(const Run& want, const Run& got, bool spike) {
   for (size_t i = 0; i < want.size() && i < got.size(); i++) {
-    if (Same(want[i], got[i])) continue;
+    if (Same(want[i], got[i], spike)) continue;
     string out = "instruction " + std::to_string(i) + "\n";
     for (size_t k = i < 4 ? 0 : i - 4; k < i; k++) out += "      both " + Show(want[k]) + "\n";
     return out + "    wanted " + Show(want[i]) + "\n       got " + Show(got[i]);

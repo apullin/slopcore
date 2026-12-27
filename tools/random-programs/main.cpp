@@ -63,7 +63,7 @@ string Program(const Options& o, uint64_t seed, bool device, Counts* counts) {
   Run first;
   auto check = [&](const string& name, const Run& run, bool ended) {
     if (!ended) wrong += "  " + name + ": did not reach the end\n";
-    const string difference = Compare(first, run);
+    const string difference = Compare(first, run, name == "Spike");
     if (!difference.empty()) wrong += "  " + name + ": " + difference + "\n";
   };
   for (const string& simulator : o.simulators) {
@@ -78,6 +78,7 @@ string Program(const Options& o, uint64_t seed, bool device, Counts* counts) {
     if (&simulator == &o.simulators[0]) {
       first = run;
       *counts = Measure(base + ".elf", file + ".trace", base + ".packed");
+      if (counts->empty()) wrong += "  the core model cannot read the trace\n";
     }
     check(name, run, ended);
   }

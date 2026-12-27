@@ -57,13 +57,32 @@ bool BranchAhead(const Code& code, uint64_t pc, uint64_t count) {
 }  // namespace
 
 const char kLongest[] = "longest chain of instructions in flight that each need the one before";
+// All of them, so that one that never happened shows as 0.
+const char* const kSituations[] = {
+    kLongest,
+    "instructions",
+    "instructions done before an older one",
+    "instructions that a store changed",
+    "loads behind a store whose address is not known yet",
+    "loads of a store still on its way",
+    "loads of more than such a store wrote",
+    "branches",
+    "wrong guesses",
+    "wrong guesses with a branch on the wrong path",
+    "exceptions",
+    "exceptions, window half full",
+    "interrupts",
+    "interrupts, window half full",
+    "CSR instructions, window half full",
+    "FENCE.I, window half full"};
 
 Counts Measure(const string& elf, const string& trace, const string& packed) {
   FILE* in = std::fopen(trace.c_str(), "r");
   FILE* out = std::fopen(packed.c_str(), "wb");
-  if (!in || !out || !Pack(in, out, "", 0, 0)) return {};
-  std::fclose(in);
-  std::fclose(out);
+  const bool readable = in && out && Pack(in, out, "", 0, 0) > 0;
+  if (in) std::fclose(in);
+  if (out) std::fclose(out);
+  if (!readable) return {};
   const Trace t = LoadTrace(packed);
   const Code code(elf);
   OooConfig core;  // two lanes, 32 in flight
@@ -77,6 +96,7 @@ Counts Measure(const string& elf, const string& trace, const string& packed) {
     if (step.trap) interrupts.push_back(step.cause >> 63);
 
   Counts n;
+  for (const char* what : kSituations) n[what] = 0;
   std::vector<int> chain(t.insts.size());
   std::map<uint64_t, uint32_t> seen;
   size_t writer[64] = {}, traps = 0;
@@ -88,16 +108,16 @@ Counts Measure(const string& elf, const string& trace, const string& packed) {
     size_t oldest = i;
     while (oldest > 0 && on_its_way(oldest - 1)) oldest--;
 
-    n["instructions"]++;
+    n.at("instructions")++;
     chain[i] = 1;
     for (int source : {x.rs1, x.rs2, x.rs3})
       if (source && writer[source] >= oldest && writer[source] < i)
         chain[i] = std::max(chain[i], chain[writer[source]] + 1);
     if (x.rd) writer[x.rd] = i;
-    n[kLongest] = std::max<uint64_t>(n[kLongest], uint64_t(chain[i]));
+    n.at(kLongest) = std::max<uint64_t>(n.at(kLongest), uint64_t(chain[i]));
 
-    uint64_t& passed = n["instructions done before an older one"];
-    uint64_t& unknown = n["loads behind a store whose address is not known yet"];
+    uint64_t& passed = n.at("instructions done before an older one");
+    uint64_t& unknown = n.at("loads behind a store whose address is not known yet");
     bool passes = false, behind = false;
     for (size_t j = oldest; j < i; j++) {
       passes |= r.done[j] > r.done[i];
@@ -106,21 +126,21 @@ Counts Measure(const string& elf, const string& trace, const string& packed) {
     passed += passes;
     unknown += behind;
     if (x.cls == kLoad && x.store && i - x.store >= oldest) {
-      n["loads of a store still on its way"]++;
-      n["loads of more than such a store wrote"] += !x.covered;
+      n.at("loads of a store still on its way")++;
+      n.at("loads of more than such a store wrote") += !x.covered;
     }
 
     if (x.cls == kBranch) {
-      n["branches"]++;
-      n["wrong guesses"] += r.guessed_wrong[i];
+      n.at("branches")++;
+      n.at("wrong guesses") += r.guessed_wrong[i];
       if (r.guessed_wrong[i]) {
         const uint64_t wrong_path = x.taken ? x.pc + x.len : x.pc + uint64_t(BranchOffset(x.insn));
-        n["wrong guesses with a branch on the wrong path"] +=
+        n.at("wrong guesses with a branch on the wrong path") +=
             BranchAhead(code, wrong_path, 2 * (r.done[i] - now));
       }
     }
     const uint32_t before = seen.emplace(x.pc, x.insn).first->second;
-    n["instructions that a store changed"] += before != x.insn;
+    n.at("instructions that a store changed") += before != x.insn;
     seen[x.pc] = x.insn;
 
     // These wait until the window is empty. Was it at least half full when
@@ -131,12 +151,12 @@ Counts Measure(const string& elf, const string& trace, const string& packed) {
     const bool full = i - 1 - filled >= size_t(core.window / 2);
     if (x.trap && traps < interrupts.size()) {
       const string what = interrupts[traps++] ? "interrupts" : "exceptions";
-      n[what]++;
-      n[what + ", window half full"] += full;
+      n.at(what)++;
+      n.at(what + ", window half full") += full;
     }
     const bool fence_i = x.cls == kSystem && (x.insn & 0x707f) == 0x100f;
-    if (fence_i) n["FENCE.I, window half full"] += full;
-    if (x.cls == kCsr) n["CSR instructions, window half full"] += full;
+    if (fence_i) n.at("FENCE.I, window half full") += full;
+    if (x.cls == kCsr) n.at("CSR instructions, window half full") += full;
   }
   return n;
 }
