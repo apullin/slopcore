@@ -629,10 +629,10 @@ Chang, Hao and Patt, "Target prediction for indirect jumps", 1997).
 **Tables.** Three tables of 512 entries in block RAM, each entry with an 8-bit
 tag and 38 bits of the target (all that Sv39 needs). The block picks the
 entry in table 0; the block and the path together pick one in tables 1 and 2.
-If one of these two knows the jump, its target wins. A jump first gets an entry in
-table 0. Only when that one was wrong, so the jump has several targets, it
-gets one in table 1 or 2 too, in turns. So the many jumps with a single target
-do not push out the few that need the path (a cascade: Driesen and Hölzle,
+If one of these two knows the jump, its target wins. A jump first gets an
+entry in table 0. Only when that one was wrong, so the jump has several
+targets, it gets one in table 1 or 2 too, in turns. So the many jumps with a
+single target do not push out the few that need the path (a cascade: Driesen and Hölzle,
 "The cascaded predictor", 1998; tagged tables: ITTAGE, Seznec, 2011).
 
 | Cycle | What happens |
@@ -659,8 +659,9 @@ ninth one deep.
 **After a flush.** The path, the stack pointer and the number of jumps exist
 three times: behind IF, behind EX and behind MEM. A redirect from EX takes IF
 back to EX's copy, a trap takes both back to MEM's. What the tables said is
-stored by jump number (modulo 4) until the jump has left EX. When the pipeline is
-empty all three copies must be equal; every simulation checks that.
+stored by jump number (modulo 4) until the jump has left EX. When nothing waits
+between IF and EX, the first two copies must be equal; every simulation checks
+that.
 
 **A target is only a hint.** Whatever a table or the stack holds, no result
 depends on it:
@@ -717,8 +718,8 @@ every cycle.
 **Size.** 216 LUTs, 231 registers and three block RAMs, by Yosys for the
 F2's FPGA family. The core grows by 182 LUTs (0.3%) and has 29 registers fewer,
 because the old return stack was made of registers. From the predictor's
-registers to the next `pc_q` it is 7 LUT levels. The ASIC
-builds have no memory macro for the tables and leave them out (`JPRED_IW` in
+registers to the next `pc_q` it is 7 LUT levels. The ASIC builds have no
+memory macro for the tables and leave them out (`JPRED_IW` in
 `slop_cache_pkg.sv`); they only have the return stack.
 
 Tests: `jpred_tb.cpp`; `return_stack_directed.S` (calls 8 deep without one

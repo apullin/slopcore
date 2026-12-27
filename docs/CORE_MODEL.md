@@ -191,7 +191,7 @@ if every guess came in time:
 |---|---:|---:|---:|---:|---:|
 | 512 by address only | 1.2% | 99.9% | 11.5% | 99.9% | 73% |
 | 512 by address and path only | 8.1% | 0.06% | 31.5% | 17% | 12% |
-| 512 by address, 512 by path | | | | 17% | 12% |
+| 512 by address, 512 by path | 0.6% | 0.05% | 9.9% | 17% | 12% |
 | **512 by address, 2 times 512 by path** | 0.6% | 0.05% | 9.8% | 7.0% | 5.5% |
 | the same with confidence bits | 1.3% | 0.05% | 7.6% | 5.4% | 6.4% |
 | 4 of 16,384 with several path lengths | 1.1% | 0.04% | 4.1% | 4.1% | 2.9% |
