@@ -38,6 +38,7 @@ std::map<std::string, Option> Options(Config* c) {
       {"lanes", {&i->lanes, 1}}, {"btb", {&i->btb, 1}},   {"queue", {&i->queue, 2}},
       {"front", {&i->front, 0}}, {"load", {&i->load, 2}}, {"mul", {&i->mul, 1}},
       {"mulh", {&i->mulh, 1}},   {"victim", {&i->victim, 0}},
+      {"btbways", {&i->btbways, 1}}, {"btbkeep", {&i->btbkeep, 0}},
   };
   const std::map<std::string, Option> out_of_order = {
       {"width", {&o->width, 1}},           {"fetch", {&o->fetch, 4}},
@@ -62,7 +63,7 @@ std::map<std::string, Option> Options(Config* c) {
       {"utlb", {&o->utlb, 0}},             {"clmul", {&o->clmul, 0}},
       {"clmulbusy", {&o->clmulbusy, 1}},   {"blocking", {&o->blocking, 0}},
       {"sure", {&o->sure, 0}},             {"learn", {&o->learn, 0}},
-      {"turn", {&o->turn, 0}},
+      {"turn", {&o->turn, 0}},             {"btbways", {&o->btbways, 1}},
   };
   const auto& own = c->ooo ? out_of_order : in_order;
   all.insert(own.begin(), own.end());

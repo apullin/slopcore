@@ -79,6 +79,11 @@ inline bool Jumps(const Inst& x) {  // the code goes on somewhere else, without 
 int64_t ImmOf(uint32_t insn);       // offset of a load or store
 int64_t BranchOffset(uint32_t insn);
 inline bool IsSfence(uint32_t insn) { return (insn & 0xfe007fff) == 0x12000073; }
+// A CSR instruction that sets or clears bits given by x0 or 0 only reads.
+inline bool WritesCsr(const Inst& x) {
+  return x.cls == kCsr && ((x.insn >> 12 & 3) == 1 || (x.insn >> 15 & 31) != 0);
+}
+inline bool WritesSatp(const Inst& x) { return WritesCsr(x) && x.insn >> 20 == 0x180; }
 int DivCycles(uint32_t insn, uint64_t a, uint64_t b);
 
 // Simulator text (+slop_trace) on `in` to a trace file on `out`: skips

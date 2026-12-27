@@ -178,10 +178,7 @@ bool Depends(const Inst& younger, const Inst& older) {
                            younger.rs3 == older.rd || younger.rd == older.rd);
 }
 
-bool PrivilegedCsrWrite(const Inst& x) {
-  const int f3 = x.insn >> 12 & 7, field = x.insn >> 15 & 31;
-  return x.cls == kCsr && (x.insn >> 28 & 3) != 0 && ((f3 & 3) == 1 || field != 0);
-}
+bool PrivilegedCsrWrite(const Inst& x) { return WritesCsr(x) && (x.insn >> 28 & 3) != 0; }
 
 }  // namespace
 
@@ -241,7 +238,7 @@ Result RunInOrder(const Trace& t, const InOrderConfig& cfg) {
   bool at_target = true;                // slot 0 is still the last target's
   uint64_t fetch_from = 0;              // first cycle with the new pc
   uint64_t checked_page = kNever;       // page whose PMP verdict is known
-  std::vector<uint64_t> target_buffer(std::max(1, cfg.btb), kNever);
+  Cache targets = MakeCache(cfg.btb / cfg.btbways, cfg.btbways);
 
   // Execution. `p` is pipeline time: it stands still while MEM waits.
   std::deque<Slot> id;
@@ -390,10 +387,12 @@ Result RunInOrder(const Trace& t, const InOrderConfig& cfg) {
         if (PrivilegedCsrWrite(x)) id_wait = p + 3;
         ex.push_back({i, p + 1});
         if (guess[i].wrong || x.cls == kSystem) redirect_p = p + 1;
-        if (i + 1 < n && in[i + 1].trap) trap_p = p + 1 + cfg.load + 1;
-        if (x.cls == kCsr && x.insn >> 20 == 0x180) asid = x.aux >> 44 & 0xffff;
+        const bool trapped = i + 1 < n && in[i + 1].trap;
+        if (trapped) trap_p = p + 1 + cfg.load + 1;
+        if (WritesSatp(x)) asid = x.aux >> 44 & 0xffff;
         if (IsSfence(x.insn)) Fence(&tlb, x, asid);
-        if (EmptiesTargets(x)) std::fill(target_buffer.begin(), target_buffer.end(), kNever);
+        if (!cfg.btbkeep && (trapped || EmptiesTargets(x)))
+          targets = MakeCache(targets.sets, targets.ways);
         // The counters learn when a branch leaves EX.
         if (!timed) Train(&pred, x, guess[i]);
         older = &x;
@@ -429,8 +428,7 @@ Result RunInOrder(const Trace& t, const InOrderConfig& cfg) {
     }
     const bool icache_ready = ic.miss == kNever;
     if (answer) {
-      if (stray_target != kNever && cfg.btb)
-        target_buffer[stray_target % target_buffer.size()] = stray_target;
+      if (stray_target != kNever) Insert(&targets, stray_target);
       stray_target = kNever;
       if (!drop) have[pending_slot] = true;
       pending = drop = false;
@@ -443,8 +441,7 @@ Result RunInOrder(const Trace& t, const InOrderConfig& cfg) {
       const uint64_t dw = Tagged(x.pc, asid) >> 3;
       const uint64_t page = Tagged(x.pc, asid) >> 12;
       const bool last_dw = (x.pc >> 3 & 0x1ff) == 0x1ff;
-      const size_t slot = dw % target_buffer.size();
-      const bool hit = cfg.btb && target_buffer[slot] == dw;
+      const bool hit = Find(&targets, dw);
       const bool translated = !cfg.mem.tlb || x.priv == 3 ||
                               Find(&tlb.first, PageOf(x.pc, asid));
       if (!translated && !walk.active) start_walk(true, x.pc, now);
@@ -519,7 +516,7 @@ Result RunInOrder(const Trace& t, const InOrderConfig& cfg) {
               stray = dw + 1 + (have[1] || (pending && !drop && pending_slot == 1));
               if (!y.taken || wrong_target) {
                 stray = Tagged(wrong_target ? jumps.to : y.pc + BranchOffset(y.insn), asid) >> 3;
-                if (target_buffer[stray % target_buffer.size()] == stray) stray++;
+                if (Find(&targets, stray)) stray++;
                 else stray_target = stray;
               }
             }
@@ -532,7 +529,7 @@ Result RunInOrder(const Trace& t, const InOrderConfig& cfg) {
           if (y.cls == kJalr) break;
         }
       }
-      if (at_target && !hit && have[0] && page_ok && translated && cfg.btb) target_buffer[slot] = dw;
+      if (at_target && !hit && have[0] && page_ok && translated) Insert(&targets, dw);
 
       // Requests, from what was known at the start of the cycle.
       const bool need_held = slot_needed ? have[1] && !(answer && pending_slot == 1) : held0 || from_target;

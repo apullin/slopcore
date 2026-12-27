@@ -164,8 +164,7 @@ Scalars ScalarsOf(const Inst& x) {
 bool RestartsFetch(const Inst& x, const OooConfig& cfg) {
   if (x.cls != kCsr || !cfg.head) return x.cls == kSystem;
   const uint32_t csr = x.insn >> 20;
-  const bool write = (x.insn >> 12 & 3) == 1 || (x.insn >> 15 & 31) != 0;
-  return write && (csr == 0x180 || csr == 0x100 || csr == 0x300 || (csr >= 0x3a0 && csr < 0x3f0));
+  return ChangesFetch(x) || (WritesCsr(x) && (csr == 0x100 || csr == 0x300));
 }
 
 int AloneCycles(const std::vector<Inst>& in, size_t i, const OooConfig& cfg) {
@@ -210,7 +209,7 @@ Result RunOoo(const Trace& t, const OooConfig& cfg) {
 
   Predictor pred = MakePredictor(cfg.pred);
   std::vector<Guess> guess(n);
-  std::vector<uint64_t> btb(cfg.btb, kNever);
+  Cache btb = MakeCache(cfg.btb / cfg.btbways, cfg.btbways);
   Memory mem;
   mem.cfg = cfg.mem;
   mem.misses = cfg.misses;
@@ -327,7 +326,7 @@ Result RunOoo(const Trace& t, const OooConfig& cfg) {
         open_at = now + cfg.flush;
       }
       if (x.rd != 0 && x.rd < 32) regs--;
-      if (x.cls == kCsr && x.insn >> 20 == 0x180) asid = x.aux >> 44 & 0xffff;
+      if (WritesSatp(x)) asid = x.aux >> 44 & 0xffff;
       if (IsSfence(x.insn)) Fence(&mem.tlb, x, asid);
       Train(&pred, x, guess[i]);
       r.retire[i] = now;
@@ -655,9 +654,9 @@ Result RunOoo(const Trace& t, const OooConfig& cfg) {
         break;
       }
       if (x.taken) {
-        uint64_t* target = &btb[(x.pc >> 1) % btb.size()];
-        const bool known = *target == x.pc || pred.kind == Predictor::kPerfect;
-        *target = x.pc;
+        const bool found = Find(&btb, x.pc >> 1);
+        const bool known = found || pred.kind == Predictor::kPerfect;
+        if (!found) Insert(&btb, x.pc >> 1);
         if (!known) resume = now + cfg.btbmiss + crosses;
         else if (crosses) resume = now + 2;
         if (!known || crosses || ++jumps == cfg.jumps || fetched == n) break;
