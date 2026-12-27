@@ -629,8 +629,9 @@ module slop_ooo_mem
     if (!rst_ni) chk_flushed_q <= 1'b0;
     else begin
       chk_flushed_q <= flush_i.valid;
-      if (chk_flushed_q && (wake_o.bet || wake_o.sure || write_o.valid || report_o.valid ||
-                            leave_o.valid || search_o.valid || ask_o.valid || cache_page_o.fetch))
+      if (chk_flushed_q && (book_valid_q || x_valid_q || m1_valid_q || m2_valid_q || wake_o.bet ||
+                            wake_o.sure || write_o.valid || report_o.valid || leave_o.valid ||
+                            search_o.valid || ask_o.valid || cache_page_o.fetch))
         $error("slop_ooo_mem: a removed instruction goes on");
       if (asks && !certain(progress_i.any_open, progress_i.open, m2_q.rob))
         $error("slop_ooo_mem: a question for a page from an instruction that can be removed");
@@ -641,6 +642,8 @@ module slop_ooo_mem
         $error("slop_ooo_mem: a flush before the answer to a question for a page");
       if (page_i.valid && !(page_ask_o.valid && (page_i.vpage == page_ask_o.vpage)))
         $error("slop_ooo_mem: a page that nobody asked for");
+      if (page_i.valid && page_i.store_ok && page_i.store_no)
+        $error("slop_ooo_mem: a page that is allowed and refused for stores");
     end
 `endif
 endmodule

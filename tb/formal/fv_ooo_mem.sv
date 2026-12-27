@@ -303,10 +303,13 @@ module fv_ooo_mem
     if (page_ask_q && !page_came_q) a_ask_stays: assert (page_ask == asked_q);
     if (page_ask_q && page_came_q) a_ask_ends: assert (!page_ask.valid);
     a_data_order: assert (!data_go.valid || ((data_go.store == take_n_q) && (waiting != '0)));
-    // Nothing of a removed instruction comes out.
-    if (flushed_q)
+    // Nothing of a removed instruction comes out, and none is left in the pipe:
+    // a booked result would be heard of only cycles later.
+    if (flushed_q) begin
       a_flush: assert (!go.valid && !data_go.valid && !ask.valid && !search.valid && !leave.valid && !gone &&
                        !cache_page.fetch && !wake.bet && !wake.sure && !write.valid && !report.valid && !left.load);
+      a_flush_pipe: assert (!dut.book_valid_q && !dut.x_valid_q && !dut.m1_valid_q && !dut.m2_valid_q);
+    end
   end
 
   // ---- How the queue keeps it, for the induction ----
