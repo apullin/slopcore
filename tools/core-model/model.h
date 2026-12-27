@@ -68,7 +68,10 @@ struct Result {
   std::vector<uint64_t> rtl;     // the same from the trace
   std::vector<uint64_t> insts;
   uint64_t wrong = 0, imiss = 0, dmiss = 0, walks = 0;  // inside the regions
-  std::vector<uint64_t> retire;  // per instruction
+  // Per instruction, the cycle; all but `retire` only out of order:
+  std::vector<uint64_t> retire;
+  std::vector<uint64_t> rename, done;  // done: a store's address is known
+  std::vector<bool> guessed_wrong;
 };
 
 Result RunInOrder(const Trace& t, const InOrderConfig& cfg);

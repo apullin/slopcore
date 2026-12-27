@@ -2,13 +2,14 @@ name: In-house core regression
 
 # Issue #28: exercise the in-house core in CI.
 #   Pull requests: unit tests, every directed test program (interrupt
-#     sweeps thinned to six offsets), the SDK examples and a riscv-tests
-#     subset. Minutes.
+#     sweeps thinned to six offsets), 40 random programs compared between
+#     three builds of the core, the SDK examples and a riscv-tests subset.
+#     Minutes.
 #   Every merge to main, weekly and by hand: the whole directed suite, with
 #     random memory timing and with the caches off, on both versions of the
 #     core.
 #   Weekly and by hand: ACT I+M (Sail-side generation is slow).
-# Full ACT, random programs (riscv-dv.yml, nightly) and the Linux boot
+# Full ACT, random programs against Spike (riscv-dv.yml, nightly) and the Linux boot
 # stay outside pull requests.
 
 "on":
@@ -100,6 +101,43 @@ jobs:
     with:
       # Pull requests: the subset. Every other run: the whole suites.
       full: ${{ github.event_name != 'pull_request' }}
+
+  random-programs:
+    name: Random programs on three builds of the core
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out Slopcore
+        uses: actions/checkout@v4
+
+      - name: Install Verilator and RISC-V toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y verilator ccache gcc-riscv64-unknown-elf build-essential
+
+      - name: Cache compiled C++
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-core-random-${{ github.sha }}
+          restore-keys: ccache-core-
+
+      # The nightly run (riscv-dv.yml) takes new programs and adds Spike.
+      - name: Run the programs
+        shell: bash
+        run: |
+          set -o pipefail
+          make -C sim random-programs JOBS=4 2>&1 | tee build-ci-random.log
+          grep "^random programs" build-ci-random.log >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the programs that failed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: random-programs-${{ github.sha }}
+          path: build/random-programs/
+          if-no-files-found: warn
+          retention-days: 30
 
   sdk-examples:
     name: SDK examples on the RTL SoC
@@ -223,7 +261,7 @@ jobs:
   core-tbs:
     name: Verilator unit + directed core TBs
     if: always()
-    needs: [unit-tbs, directed, sdk-examples, crypto-lib]
+    needs: [unit-tbs, directed, random-programs, sdk-examples, crypto-lib]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -231,12 +269,13 @@ jobs:
         env:
           UNIT: ${{ needs.unit-tbs.result }}
           DIRECTED: ${{ needs.directed.result }}
+          RANDOM_PROGRAMS: ${{ needs.random-programs.result }}
           EXAMPLES: ${{ needs.sdk-examples.result }}
           CRYPTO: ${{ needs.crypto-lib.result }}
         run: |
-          echo "unit TBs: $UNIT, directed tests: $DIRECTED, SDK examples: $EXAMPLES, crypto library: $CRYPTO"
-          [ "$UNIT" = success ] && [ "$DIRECTED" = success ] && [ "$EXAMPLES" = success ] &&
-            [ "$CRYPTO" = success ]
+          echo "unit TBs: $UNIT, directed tests: $DIRECTED, random programs: $RANDOM_PROGRAMS, SDK examples: $EXAMPLES, crypto library: $CRYPTO"
+          [ "$UNIT" = success ] && [ "$DIRECTED" = success ] && [ "$RANDOM_PROGRAMS" = success ] &&
+            [ "$EXAMPLES" = success ] && [ "$CRYPTO" = success ]
 
   riscv-tests-smoke:
     name: riscv-tests smoke subset on the core
