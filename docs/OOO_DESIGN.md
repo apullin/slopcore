@@ -329,8 +329,8 @@ holds the wires between them and today's modules.
 | `slop_ooo_iq.sv`: ALU queues | `uop_t` x2, `wake_t`, `pause_t`, "operands came" (step 10) | `alu_go_t` x2; `wait_t` and `places_t` for all queues |
 | `slop_ooo_exec.sv`, `_regfile`, `_alu`, `_branch`: registers, ALUs, branches | `alu_go_t` x2, `slow_go_t`, `mem_go_t`, `data_go_t`, `head_go_t`, `wake_t`, `cache_tell_t`, `write_t` of the load pipe; `uop_t` x2 for its checks | `write_t` x2, `report_t` x2, `resolve_t`, operands for all other units |
 | `slop_ooo_slow.sv`: multiply, divide, crypto | `uop_t` x2, `wait_t`, `places_t`, `wake_t`, operands | `slow_go_t`, `pause_t`, `book_t`, results |
-| `slop_ooo_mem.sv`: memory queue, small TLB, load pipe | `uop_t` x2, `wait_t`, `places_t`, `pause_t`, address, `page_t`, `found_t`, `cache_tell_t`, `book_t` and results of slow units and head | `mem_go_t`, `data_go_t`, `search_t`, `leave_t`, `page_ask_t`, `cache_ask_t`, `cache_page_t`, `wake_t`, `write_t`, `report_t`, `mem_left_t` |
-| `slop_ooo_sq.sv`: store queue | `search_t`, `leave_t`, `data_go_t` and the data, `commit_t`, "taken" from the D$ | `found_t`, `report_t`, `store_put_t`, `mem_left_t` |
+| `slop_ooo_mem.sv`: memory queue, small TLB, load pipe | `uop_t` x2, `wait_t`, `places_t`, `pause_t`, address, `page_t`, `found_t`, `cache_tell_t`, `book_t` and results of slow units and head | `mem_go_t`, `data_go_t`, `search_t`, `leave_t`, `page_ask_t`, `cache_ask_t`, `cache_page_t`, `wake_t`, `write_t`, `report_t`, `mem_left_t` for loads; "a place is free" for rename |
+| `slop_ooo_sq.sv`: store queue | `search_t`, `leave_t`, `data_go_t` and the data, `commit_t`, "taken" from the D$ | `found_t`, `report_t`, `store_put_t`, `mem_left_t` for stores |
 | `slop_ooo_dport.sv`: adapter to today's D$; from step 9 `slop_ooo_dcache.sv` | `cache_ask_t`, `cache_page_t`, `store_put_t`; today's data port for head and walker | `cache_tell_t`; today's answers |
 | `slop_ooo_rob.sv`: reorder buffer | `uop_t` x2, `report_t` x5, `head_runs_t`, `head_next_t` | `commit_t` x2, `flush_t`, `progress_t` |
 | `slop_ooo_head.sv` | `uop_t` x2 with `ctrl_t`, `wait_t`, `places_t`, `wake_t`, operands, `mem_left_t` | `head_go_t`, `pause_t`, `head_runs_t`, `book_t` and results, `report_t`, `head_next_t`; requests to CSRs, FPU, vector unit, MMU and D$ |
@@ -360,7 +360,7 @@ those that only the test puts around a block.
 |---|---:|---:|---:|
 | Two ALUs, branches, bypass, x and f registers | 4,853 + 1,680 | 880 | 8 |
 | ALU queues, with constants; with the early wakeup | 2,207 + 184; 2,605 + 184 | 730; 1,042 | 5; 6 |
-| Memory queue, order of the store data, load pipe, small TLB | 1,734 + 176 | 1,133 | 7 |
+| Memory queue, order of the store data, load pipe, small TLB | 1,664 + 176 | 1,134 | 6 |
 | Store queue, with its search | 633 + 184 | 335 | 6 |
 | Reorder buffer | 1,401 + 96 | 211 | 6 |
 | Decode, with three groups that wait. About 1,200 of it are the two decoders, which today's core has as well | 2,618 | 1,716 | 7 |
@@ -378,7 +378,8 @@ are 34,000 of them (m).
 | Operand, ALU, bypass, operand | 8 | the 14 rarest operations in two cycles: -0.2%; all shifts in two: -1.5% |
 | M2: tags, way, store data, align, bypass | 7 | load in 4 cycles: -3.8%, CoreMark -8% |
 | M2: from the hit to all queues, steps 6 to 9 | about 7 (e); 3 of them in the memory queue | the early wakeup takes this path away |
-| M1: small TLB, page number, allowed or not | 7 | the compare ends in M2, beside the hit |
+| M1: small TLB, page number, allowed or not | 6 | the compare ends in M2, beside the hit |
+| Q: a new store takes its place in the ring of the store data | 6 | |
 | Search in the store queue | 6 | one more stage in front of it |
 | Reorder buffer: who may leave | 6 | |
 | Pick, clear, ready | 5; 6 with the early wakeup | |

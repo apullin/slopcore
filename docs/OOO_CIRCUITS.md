@@ -41,7 +41,7 @@ LUT levels / LUTs, from `make -C sim ooo-levels`:
 | before #189: x registers and ALUs only | 64 / 80 / 96 registers | 8 / 7,090 | 8 / 17,672 | **9** / 26,203 | 8 / 24,847 |
 | Reorder buffer | 32 places | 6 / 1,497 | | | |
 | Slow units, the queue with today's units | queue of 3 | **10** / 6,677 | | | |
-| Memory queue and load pipe | 8 places, 64 pages | 7 / 1,910 | | | |
+| Memory queue and load pipe | 8 places, 64 pages | 6 / 1,840 | | | |
 | Decode | two groups of two decoded instructions wait | 7 / 2,618 | | | |
 
 LUTs used as RAM are included. The one queue for all lanes, the old rename and the
@@ -284,8 +284,9 @@ instruction: it is done, it tries again later, or the head has to do it.
 - Offsets, numbers and pages are in LUT RAM, with one copy for each lane that
   writes. The data of the stores have a ring of their own, because they go to
   the store queue in program order.
-- The longest way, 7 levels, goes through the small TLB: read, compare the 21
-  bits of the page number, allowed or not.
+- Two ways are the longest, with 6 levels: a new store takes its place in the
+  ring of the store data; and the small TLB is read, the 21 bits of the page
+  number are compared, allowed or not.
 
 ## Decode
 
@@ -323,11 +324,13 @@ Each testbench compares the circuit in every cycle with a simple reference,
 on random input and on the corners: full and empty queues, wrong guesses
 inside wrong guesses, traps, and results that are used in the first possible
 cycle. It counts flushes, traps, forwarded loads and cycles without room, and
-fails if one of them never happened. Decode is compared with a list of all
-instructions, for all short encodings and all long ones, as far as opcode,
-`funct3`, `funct7` and `rs2` go. The list was typed by hand, not taken from the
-decoder, and compared once with what `objdump` says. For the queues, rename, the
-reorder buffer, the store queue, the ALU and the branches there are also
+fails if one of them never happened. `ooo_pair` tests the memory queue, the load
+pipe and the store queue together, connected as in the core. Decode is compared
+with a list of all instructions, for all short encodings and all long ones, as
+far as opcode, `funct3`, `funct7` and `rs2` go. The list was typed by hand, not
+taken from the decoder, and compared once with what `objdump` says. For the
+queues, rename, the reorder buffer, the store queue, the ALU and the branches
+there are also
 [proofs](VERIFICATION.md#formal-proofs).
 
 On a machine with Vivado (costs money on AWS, ask first):
