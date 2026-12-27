@@ -174,16 +174,14 @@ module slop_decoder import slop_pkg::*; (
                      instr_i[31:26] == 6'b011000) begin
           ctrl_o.valid = 1'b1;                 // rori
           ctrl_o.reg_write = 1'b1;
-          ctrl_o.bext = 1'b1;
           ctrl_o.alu_src_imm = 1'b1;
-          ctrl_o.bext_op = 7'd25;
+          ctrl_o.alu_op = ALU_ROR;
         end else if (funct3 == 3'b101 &&
                      instr_i[31:26] == 6'b010010) begin
           ctrl_o.valid = 1'b1;                 // bexti
           ctrl_o.reg_write = 1'b1;
-          ctrl_o.bext = 1'b1;
           ctrl_o.alu_src_imm = 1'b1;
-          ctrl_o.bext_op = 7'd33;
+          ctrl_o.alu_op = ALU_BEXT;
         end else if (funct3 == 3'b101 &&
                      (instr_i[31:20] == 12'h287 ||
                       instr_i[31:20] == 12'h687 ||
@@ -224,6 +222,15 @@ module slop_decoder import slop_pkg::*; (
           ctrl_o.valid = 1'b1;
           ctrl_o.reg_write = 1'b1;
           ctrl_o.muldiv = 1'b1;
+        end else if ((funct7 == 7'b0110000) &&
+                     ((funct3 == 3'b001) || (funct3 == 3'b101))) begin
+          ctrl_o.valid = 1'b1;                 // rol, ror
+          ctrl_o.reg_write = 1'b1;
+          ctrl_o.alu_op = funct3[2] ? ALU_ROR : ALU_ROL;
+        end else if ((funct7 == 7'b0100100) && (funct3 == 3'b101)) begin
+          ctrl_o.valid = 1'b1;                 // bext
+          ctrl_o.reg_write = 1'b1;
+          ctrl_o.alu_op = ALU_BEXT;
         end else begin
           // B / Zicond / scalar-crypto OP space.
           ctrl_o.bext_op = 7'd63;
@@ -265,11 +272,6 @@ module slop_decoder import slop_pkg::*; (
             end
             7'b0100100: begin
               if (funct3 == 3'b001) ctrl_o.bext_op = 7'd32; // bclr
-              if (funct3 == 3'b101) ctrl_o.bext_op = 7'd33; // bext
-            end
-            7'b0110000: begin
-              if (funct3 == 3'b001) ctrl_o.bext_op = 7'd23; // rol
-              if (funct3 == 3'b101) ctrl_o.bext_op = 7'd25; // ror
             end
             7'b0110100: begin
               if (funct3 == 3'b001) ctrl_o.bext_op = 7'd34; // binv
@@ -305,17 +307,16 @@ module slop_decoder import slop_pkg::*; (
                      (instr_i[31:26] == 6'b000010)) begin
           ctrl_o.valid = 1'b1;                 // slli.uw
           ctrl_o.reg_write = 1'b1;
-          ctrl_o.bext = 1'b1;
           ctrl_o.alu_src_imm = 1'b1;
-          ctrl_o.bext_op = 7'd7;
+          ctrl_o.alu_op = ALU_SLL_UW;
           imm_o = imm_i;
         end else if ((funct3 == 3'b101) &&
                      (instr_i[31:25] == 7'b0110000)) begin
           ctrl_o.valid = 1'b1;                 // roriw
           ctrl_o.reg_write = 1'b1;
-          ctrl_o.bext = 1'b1;
           ctrl_o.alu_src_imm = 1'b1;
-          ctrl_o.bext_op = 7'd26;
+          ctrl_o.word_op = 1'b1;
+          ctrl_o.alu_op = ALU_ROR;
           imm_o = imm_i;
         end else begin
         ctrl_o.valid = 1'b1;
@@ -358,6 +359,11 @@ module slop_decoder import slop_pkg::*; (
           ctrl_o.valid = 1'b1;
           ctrl_o.reg_write = 1'b1;
           ctrl_o.muldiv = 1'b1;
+        end else if ((funct7 == 7'b0110000) &&
+                     ((funct3 == 3'b001) || (funct3 == 3'b101))) begin
+          ctrl_o.valid = 1'b1;                 // rolw, rorw
+          ctrl_o.reg_write = 1'b1;
+          ctrl_o.alu_op = funct3[2] ? ALU_ROR : ALU_ROL;
         end else begin
           // W-form B ops in OP-32 space.
           ctrl_o.bext_op = 7'd63;
@@ -371,10 +377,6 @@ module slop_decoder import slop_pkg::*; (
             ctrl_o.bext_op = 7'd5;               // sh2add.uw
           if (funct7 == 7'b0010000 && funct3 == 3'b110)
             ctrl_o.bext_op = 7'd6;               // sh3add.uw
-          if (funct7 == 7'b0110000 && funct3 == 3'b001)
-            ctrl_o.bext_op = 7'd24;              // rolw
-          if (funct7 == 7'b0110000 && funct3 == 3'b101)
-            ctrl_o.bext_op = 7'd26;              // rorw
           if (ctrl_o.bext_op != 7'd63) begin
             ctrl_o.valid = 1'b1;
             ctrl_o.reg_write = 1'b1;

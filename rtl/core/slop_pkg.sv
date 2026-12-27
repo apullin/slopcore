@@ -20,7 +20,11 @@ package slop_pkg;
     ALU_SRA,
     ALU_OR,
     ALU_AND,
-    ALU_COPY_B  // result = operand B (LUI)
+    ALU_COPY_B,  // result = operand B (LUI)
+    ALU_ROL,
+    ALU_ROR,
+    ALU_SLL_UW,  // SLL of A's low half, zero-extended (SLLI.UW)
+    ALU_BEXT     // bit B of A
   } alu_op_e;
 
   // Decoder output consumed by the datapath. One struct so stage 2

@@ -1,7 +1,8 @@
 // Unit test for slop_alu: directed edge cases plus randomized
 // comparison against an independent C++ golden model written from
 // the RV64I spec rules (W variants compute at 32-bit width and
-// sign-extend the result). Exits 0 on pass, 1 on first mismatch.
+// sign-extend the result), and for the rotates, SLLI.UW and BEXT
+// from the Zba/Zbb/Zbs rules. Exits 0 on pass, 1 on first mismatch.
 #include "Vslop_alu.h"
 #include "verilated.h"
 #include "verilated_cov.h"
@@ -16,7 +17,8 @@ namespace {
 // Must match alu_op_e declaration order in slop_pkg.sv. If the
 // order ever diverges these tests fail loudly (directed cases
 // cover every operation), and the end-to-end asm tests catch it too.
-enum AluOp { ADD, SUB, SLL, SLT, SLTU, XOR, SRL, SRA, OR, AND, COPY_B, N_OPS };
+enum AluOp { ADD, SUB, SLL, SLT, SLTU, XOR, SRL, SRA, OR, AND, COPY_B,
+             ROL, ROR, SLL_UW, BEXT, N_OPS };
 
 uint64_t Golden(int op, bool word, uint64_t a, uint64_t b) {
   if (word) {
@@ -36,6 +38,10 @@ uint64_t Golden(int op, bool word, uint64_t a, uint64_t b) {
       case OR: r = a32 | b32; break;
       case AND: r = a32 & b32; break;
       case COPY_B: r = b32; break;
+      case ROL: r = sh == 0 ? a32 : (a32 << sh) | (a32 >> (32 - sh)); break;
+      case ROR: r = sh == 0 ? a32 : (a32 >> sh) | (a32 << (32 - sh)); break;
+      case SLL_UW: r = a32 << sh; break;
+      case BEXT: r = (a32 >> sh) & 1u; break;
       default: r = 0; break;
     }
     return static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(r)));
@@ -53,6 +59,10 @@ uint64_t Golden(int op, bool word, uint64_t a, uint64_t b) {
     case OR: return a | b;
     case AND: return a & b;
     case COPY_B: return b;
+    case ROL: return sh == 0 ? a : (a << sh) | (a >> (64 - sh));
+    case ROR: return sh == 0 ? a : (a >> sh) | (a << (64 - sh));
+    case SLL_UW: return (a & 0xffffffffULL) << sh;
+    case BEXT: return (a >> sh) & 1u;
     default: return 0;
   }
 }
@@ -112,6 +122,26 @@ int main(int argc, char** argv) {
   }
 
   std::mt19937_64 rng(0x5eed5eedULL);
+
+  // Shifts and rotates: every amount (the bits above it random) with
+  // walking ones, their complements, runs of ones from either end (all
+  // ones, only the sign, only the upper half, ...) and random values.
+  for (int op : {SLL, SRL, SRA, ROL, ROR, SLL_UW, BEXT}) {
+    for (int word = 0; word < 2; ++word) {
+      for (uint64_t sh = 0; sh < 64; ++sh) {
+        for (int i = 0; i < 64; ++i) {
+          const uint64_t one = 1ULL << i;
+          const uint64_t values[] = {one, ~one, one - 1, ~(one - 1), rng(),
+                                     rng() | (1ULL << 63), rng() | (1ULL << 31),
+                                     rng() & ~(1ULL << 31)};
+          for (uint64_t a : values) {
+            if (!run_one(op, word != 0, a, (rng() & ~63ULL) | sh)) return 1;
+          }
+        }
+      }
+    }
+  }
+
   for (int i = 0; i < 200000; ++i) {
     const int op = static_cast<int>(rng() % N_OPS);
     const bool word = (rng() & 1u) != 0;
