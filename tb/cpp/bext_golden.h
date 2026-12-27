@@ -125,7 +125,6 @@ static uint64_t eval(int op, uint64_t a, uint64_t b) {
     case 4: return ((uint64_t)a32 << 1) + b;
     case 5: return ((uint64_t)a32 << 2) + b;
     case 6: return ((uint64_t)a32 << 3) + b;
-    case 7: return (uint64_t)a32 << (b & 63);
     case 8: return a & ~b;
     case 9: return a | ~b;
     case 10: return ~(a ^ b);
@@ -141,10 +140,6 @@ static uint64_t eval(int op, uint64_t a, uint64_t b) {
     case 20: return a <= b ? a : b;
     case 21: return (int64_t)(int8_t)a;
     case 22: return (int64_t)(int16_t)a;
-    case 23: return ror64(a, -(int)(b & 63));
-    case 24: return (int64_t)(int32_t)ror32(a32, -(int)(b & 31));
-    case 25: return ror64(a, b & 63);
-    case 26: return (int64_t)(int32_t)ror32(a32, b & 31);
     case 27: { uint64_t r = 0;
       for (int i = 0; i < 8; i++)
         if ((a >> (8*i)) & 0xFF) r |= 0xFFULL << (8*i);
@@ -154,7 +149,6 @@ static uint64_t eval(int op, uint64_t a, uint64_t b) {
     case 30: return (uint64_t)(clmul(a, b) >> 64);
     case 31: return (uint64_t)(clmul(a, b) >> 63);
     case 32: return a & ~(1ULL << (b & 63));
-    case 33: return (a >> (b & 63)) & 1;
     case 34: return a ^ (1ULL << (b & 63));
     case 35: return a | (1ULL << (b & 63));
     case 36: return b == 0 ? 0 : a;

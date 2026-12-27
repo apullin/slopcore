@@ -14,7 +14,8 @@
 #include <memory>
 
 namespace {
-enum AluOp { ADD, SUB, SLL, SLT, SLTU, XOR, SRL, SRA, OR, AND, COPY_B };
+enum AluOp { ADD, SUB, SLL, SLT, SLTU, XOR, SRL, SRA, OR, AND, COPY_B,
+             ROL, ROR, SLL_UW, BEXT };
 
 struct Ctrl {
   bool valid = false, reg_write = false, mem_read = false, mem_write = false;
@@ -259,8 +260,11 @@ Ctrl Golden(uint32_t insn) {
       if (f3 == 1 && (imm12 >> 6) == 0x12) { bext_imm(32, true); break; }
       if (f3 == 1 && (imm12 >> 6) == 0x1A) { bext_imm(34, true); break; }
       if (f3 == 1 && (imm12 >> 6) == 0x0A) { bext_imm(35, true); break; }
-      if (f3 == 5 && (imm12 >> 6) == 0x18) { bext_imm(25, true); break; }
-      if (f3 == 5 && (imm12 >> 6) == 0x12) { bext_imm(33, true); break; }
+      if (f3 == 5 && ((imm12 >> 6) == 0x18 || (imm12 >> 6) == 0x12)) {
+        c.valid = c.reg_write = c.alu_src_imm = true;
+        c.alu_op = (imm12 >> 6) == 0x18 ? ROR : BEXT;
+        break;
+      }
       if (f3 == 5 && imm12 == 0x287) { bext_imm(27, false); break; }
       if (f3 == 5 && imm12 == 0x687) { bext_imm(41, false); break; }
       if (f3 == 5 && imm12 == 0x6B8) { bext_imm(28, false); break; }
@@ -278,6 +282,9 @@ Ctrl Golden(uint32_t insn) {
         c.alu_op = AluFor(static_cast<int>(f3), alt);
       } else if (f7 == 1) {
         c.valid = c.reg_write = c.muldiv = true;
+      } else if ((f7 == 0x30 && (f3 == 1 || f3 == 5)) || (f7 == 0x24 && f3 == 5)) {
+        c.valid = c.reg_write = true;
+        c.alu_op = f7 == 0x24 ? BEXT : f3 == 1 ? ROL : ROR;
       } else {
         int bop = -1;
         switch (f7) {
@@ -289,8 +296,7 @@ Ctrl Golden(uint32_t insn) {
           case 0x10: bop = f3 == 2 ? 1 : f3 == 4 ? 2 : f3 == 6 ? 3 : -1; break;
           case 0x14: bop = f3 == 1 ? 35 : f3 == 2 ? 42 : f3 == 4 ? 43 : -1; break;
           case 0x20: bop = f3 == 4 ? 10 : f3 == 6 ? 9 : f3 == 7 ? 8 : -1; break;
-          case 0x24: bop = f3 == 1 ? 32 : f3 == 5 ? 33 : -1; break;
-          case 0x30: bop = f3 == 1 ? 23 : f3 == 5 ? 25 : -1; break;
+          case 0x24: bop = f3 == 1 ? 32 : -1; break;
           case 0x34: bop = f3 == 1 ? 34 : -1; break;
           case 0x19: bop = f3 == 0 ? 44 : -1; break;
           case 0x1B: bop = f3 == 0 ? 45 : -1; break;
@@ -316,14 +322,14 @@ Ctrl Golden(uint32_t insn) {
         break;
       }
       if (f3 == 1 && (imm12w >> 6) == 0x02) {
-        c.valid = c.reg_write = c.bext = c.alu_src_imm = true;
-        c.bext_op = 7;
+        c.valid = c.reg_write = c.alu_src_imm = true;
+        c.alu_op = SLL_UW;
         c.imm = imm_i;
         break;
       }
       if (f3 == 5 && (imm12w >> 5) == 0x30) {
-        c.valid = c.reg_write = c.bext = c.alu_src_imm = true;
-        c.bext_op = 26;
+        c.valid = c.reg_write = c.alu_src_imm = c.word_op = true;
+        c.alu_op = ROR;
         c.imm = imm_i;
         break;
       }
@@ -345,6 +351,9 @@ Ctrl Golden(uint32_t insn) {
         c.valid = c.reg_write = true;
       } else if (f7 == 1 && (f3 == 0 || f3 >= 4)) {
         c.valid = c.reg_write = c.muldiv = true;
+      } else if (f7 == 0x30 && (f3 == 1 || f3 == 5)) {
+        c.valid = c.reg_write = true;
+        c.alu_op = f3 == 1 ? ROL : ROR;
       } else {
         int bop = -1;
         if (f7 == 0x04 && f3 == 0) bop = 0;
@@ -352,8 +361,6 @@ Ctrl Golden(uint32_t insn) {
         if (f7 == 0x10 && f3 == 2) bop = 4;
         if (f7 == 0x10 && f3 == 4) bop = 5;
         if (f7 == 0x10 && f3 == 6) bop = 6;
-        if (f7 == 0x30 && f3 == 1) bop = 24;
-        if (f7 == 0x30 && f3 == 5) bop = 26;
         if (bop >= 0) {
           c.valid = c.reg_write = c.bext = true;
           c.bext_op = bop;
@@ -728,6 +735,13 @@ int main(int argc, char** argv) {
         if (!run_one(base)) return 1;
         if (!run_one(base | 0x80000000u)) return 1;  // sign-bit variant
       }
+    }
+  }
+  // OP-IMM, OP-IMM-32, OP, OP-32: every funct7 and rs2 field (B, Zicond
+  // and crypto encodings share this space with the base ISA).
+  for (uint32_t op : {0x13u, 0x1bu, 0x33u, 0x3bu}) {
+    for (uint32_t f = 0; f < (1u << 15); ++f) {  // funct7, rs2, funct3
+      if (!run_one(((f >> 3) << 20) | (9u << 15) | ((f & 7) << 12) | (13u << 7) | op)) return 1;
     }
   }
   // SYSTEM immediate sweep (ECALL=0, EBREAK=1, everything else illegal).
