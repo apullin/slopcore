@@ -808,6 +808,14 @@ $(BUILD)/fpga_top_tb_f2$(L2X): $(ROOT)/tb/cpp/fpga_top_tb.cpp $(AXI_TB_H) $(FPGA
 	  -CFLAGS -I$(abspath $(ROOT)/tb/cpp) -CFLAGS -DAXI_DW_BYTES=64 -CFLAGS -DSLOP_F2_MAP \
 	  -o $(abspath $@) $(FPGA_RTL) $(abspath $(ROOT)/tb/cpp/fpga_top_tb.cpp)
 
+# The whole F2: that map and the FPGA version of the core. With the retire trace,
+# for tools/core-model/replay_rtl.sh.
+$(BUILD)/fpga_top_tb_f2_fpga$(L2X): $(ROOT)/tb/cpp/fpga_top_tb.cpp $(AXI_TB_H) $(FPGA_RTL) $(CPU_INC) | $(BUILD) $(OBJ)
+	$(VERILATOR) $(VFLAGS_FAST) $(OBJ)/fpgatop_f2_fpga$(L2X) --top-module slop_fpga_top $(L2_DEF) \
+	  $(SRAM_DEF_fpga) +define+SLOP_COMMIT_TRACE -GAXI_DATA_W=512 "-GRAM_SIZE=64'h1400000000" \
+	  -CFLAGS -I$(abspath $(ROOT)/tb/cpp) -CFLAGS -DAXI_DW_BYTES=64 -CFLAGS -DSLOP_F2_MAP \
+	  -o $(abspath $@) $(FPGA_RTL) $(abspath $(ROOT)/tb/cpp/fpga_top_tb.cpp)
+
 # With the FPGA version of the core, which has the AES tables in block RAM.
 $(BUILD)/fpga_top_tb_fpga$(L2X): $(ROOT)/tb/cpp/fpga_top_tb.cpp $(AXI_TB_H) $(FPGA_RTL) $(CPU_INC) | $(BUILD) $(OBJ)
 	$(VERILATOR) $(VFLAGS_FAST) $(OBJ)/fpgatop_fpga$(L2X) --top-module slop_fpga_top $(L2_DEF) \

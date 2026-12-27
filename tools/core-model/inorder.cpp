@@ -6,7 +6,7 @@
 #include <cstdio>
 #include <deque>
 
-#include "model.h"
+#include "config.h"
 
 namespace {
 
@@ -250,6 +250,7 @@ Result RunInOrder(const Trace& t, const InOrderConfig& cfg) {
   uint64_t redirect_p = kNever;         // p at which EX (or MEM) sees the wrong guess
   uint64_t trap_p = kNever;
   size_t retired = 0;
+  uint64_t retired_at = 0;              // cycle of the last one
   bool amo_store = false;               // AMO: read phase done
   size_t mem_done = kNever;             // access already answered
   uint64_t io_until = 0;
@@ -264,6 +265,9 @@ Result RunInOrder(const Trace& t, const InOrderConfig& cfg) {
   };
 
   for (uint64_t now = 1; retired < n; now++) {
+    // Nothing takes that long, the longest gap in a trace has 2^24 cycles.
+    if (now - retired_at > 1 << 25)
+      Fail("today: nothing moves behind instruction " + std::to_string(retired) + " of " + t.name);
     BpredIn step;
     JpredIn jump_step;
     std::vector<bool> handed;           // branches from IF to ID: the guesses
@@ -355,6 +359,7 @@ Result RunInOrder(const Trace& t, const InOrderConfig& cfg) {
         r.retire[ex.front().index] = now;
         CountEvents(t, ex.front().index, &region, seen, &r);
         retired++;
+        retired_at = now;
         ex.pop_front();
       }
     }
@@ -388,7 +393,7 @@ Result RunInOrder(const Trace& t, const InOrderConfig& cfg) {
         ex.push_back({i, p + 1});
         if (guess[i].wrong || x.cls == kSystem) redirect_p = p + 1;
         const bool trapped = i + 1 < n && in[i + 1].trap;
-        if (trapped) trap_p = p + 1 + cfg.load + 1;
+        if (trapped) trap_p = p + busy + cfg.load + 1;  // the trap waits for a long operation
         if (WritesSatp(x)) asid = x.aux >> 44 & 0xffff;
         if (IsSfence(x.insn)) Fence(&tlb, x, asid);
         if (!cfg.btbkeep && (trapped || EmptiesTargets(x)))
