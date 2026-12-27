@@ -11,6 +11,11 @@
 // give the same guesses as the model, for the branches of that cycle and for
 // random other addresses. A history that is not restored exactly, or an
 // entry that learns something else, shows as another guess.
+//
+// Built with -DANY_ORDER it does the same for the out-of-order core: there
+// ooo_window.h stands behind IF. Wrong guesses come to light in any order, also
+// inside a path that is wrong itself, together with a commit or a trap, and
+// with up to 16 branches and JALR on their way.
 
 #include <cstdint>
 #include <cstdio>
@@ -21,6 +26,13 @@
 #include "verilated_cov.h"
 #include "Vslop_bpred.h"
 #include "bpred.h"
+#include "ooo_window.h"
+
+#ifdef ANY_ORDER
+constexpr bool kAnyOrder = true;
+#else
+constexpr bool kAnyOrder = false;
+#endif
 
 enum Kind { kPlain, kBranch, kJump, kRestart, kTrap };
 
@@ -29,6 +41,16 @@ struct Slot {
   Kind kind = kPlain;
   uint64_t pc = 0;
   bool guess = false;
+};
+
+// What waits in ooo_window.h.
+struct Op {
+  bool numbered = false, wrong = false;
+  bool branch = false;                // else a JALR
+  uint64_t pc = 0, next_pc = 0;       // where it really goes
+  bool taken = false;                 // what it really does
+  int64_t no = 0;                     // the next branch before it
+  uint64_t before = 0, after = 0;     // the real directions so far
 };
 
 struct Rates {        // percent
@@ -48,7 +70,7 @@ static uint64_t hash(uint64_t x) {
 struct Bench {
   Vslop_bpred* dut;
   VerilatedContext* ctx;
-  Bpred ref;
+  Bpred ref{2048, kAnyOrder};
   Rates rates;
   uint64_t code = 0;                  // which made-up code
   uint64_t size = 0;                  // of the code in bytes
@@ -61,6 +83,7 @@ struct Bench {
   bool interrupt = false;
   int on_their_way = 0;               // branches given by IF, not yet out of MEM or thrown away
   long five = 0;                      // traps with five of them
+  Window<Op> window;                  // kAnyOrder: instead of id to wb
 
   uint64_t H(uint64_t at) const { return hash(at ^ code << 40); }
   uint64_t Len(uint64_t at) const { return H(at) & 1 ? 4 : 2; }
@@ -95,6 +118,117 @@ struct Bench {
                   (unsigned long long)at, cycles, got, want);
   }
 
+  // One cycle of the out-of-order core.
+  void CycleAnyOrder() {
+    window.Plan(100 - rates.mem_wait, 100 - rates.ex_wait, rates.trap);
+    const Op back = window.wrong >= 0 ? window.items[size_t(window.wrong)].op : Op();
+    const bool trap = window.trap, restart = trap || window.wrong >= 0;
+    const Op old = window.committed ? *window.committed : Op();
+    dut->redirect_i = restart;
+    dut->trap_i = trap;
+    // Without a wrong guess, or without a commit, these mean nothing.
+    dut->wrong_no_i = (window.wrong >= 0 ? window.Number(window.wrong) : int64_t(rng())) & 15;
+    dut->taken_i = back.branch ? back.taken : rng() & 1;
+    dut->commit_i = old.numbered;
+    dut->commit_wrong_i = old.numbered ? old.wrong : rng() & 1;
+    dut->oldest_i = window.oldest & 15;
+
+    // The two instructions IF has. Any pair of addresses may be asked for.
+    const uint64_t pc2 = pc + Len(pc);
+    const Kind one = What(pc), two = What(pc2);
+    bool guess1, guess2;
+    Compare(pc2, &guess1, &guess2);
+    // A restart is a JALR here, and every other jump, too.
+    const auto numbered = [&](Kind k, uint64_t at) {
+      return k == kBranch || k == kRestart || (k == kJump && (H(at) >> 60 & 1));
+    };
+    const bool n1 = numbered(one, pc), n2 = numbered(two, pc2);
+    const bool leaves1 = one == kJump || one == kRestart || (one == kBranch && guess1);
+    const bool leaves2 = two == kJump || two == kRestart || (two == kBranch && guess2);
+    const int left = Window<Op>::kNumbers - window.numbered;
+    const bool give1 = !restart && !chance(rates.fetch_wait) && window.Room() >= 2 && left > 0;
+    const bool give2 = give1 && !leaves1 && !(n1 && n2) && chance(80);
+    dut->give_i = give1 && one == kBranch;
+    dut->give2_i = give2 && two == kBranch;
+    dut->give2_taken_i = guess2;
+    dut->jalr_i = (give1 && n1 && one != kBranch) || (give2 && n2 && two != kBranch);
+    dut->no_i = window.Next() & 15;
+    dut->no_pc_i = (give1 && n1 ? pc : pc2) >> 1 & 63;
+    Clock();
+
+    ref.LookUpAndTrain(pc);
+    if (old.branch) {
+      ref.Retire(old.pc, old.taken, old.wrong);
+      branches++;
+      wrong += old.wrong;
+    }
+    if (trap) {
+      if (!window.items.empty()) taken_so_far = window.items.front().op.before;
+      ref.GoBack(ref.mem, false, false);
+      pc = Target(rng());
+    } else if (restart) {
+      taken_so_far = back.after;
+      ref.GoBack(back.no, back.branch, back.taken);
+      pc = back.next_pc;
+      restarts += !back.branch;
+    }
+    window.Apply();
+    if (give1) pc = Hand(pc, one, n1, guess1);
+    if (give2) pc = Hand(pc2, two, n2, guess2);
+    pairs += give2 && n1 + n2;
+    cycles++;
+  }
+  // IF hands over an instruction. Where it goes on.
+  uint64_t Hand(uint64_t at, Kind kind, bool numbered, bool guess) {
+    Op op;
+    op.numbered = numbered;
+    op.branch = kind == kBranch;
+    op.pc = at;
+    op.no = ref.next;
+    op.before = op.after = taken_so_far;
+    uint64_t to = kind == kJump || kind == kRestart || (op.branch && guess) ? Target(at) : Wrap(at + Len(at));
+    op.next_pc = to;
+    if (op.branch) {
+      op.taken = Direction(at);
+      op.wrong = op.taken != guess;
+      op.after = taken_so_far = taken_so_far << 1 | op.taken;
+      op.next_pc = op.taken ? Target(at) : Wrap(at + Len(at));
+      ref.Give(guess);
+    } else if (numbered && chance(20)) {
+      op.wrong = true;
+      op.next_pc = Target(rng());
+    }
+    window.Give(op);
+    return to;
+  }
+
+  // IF asks for the guesses at pc and behind it, and at a random address.
+  void Compare(uint64_t pc2, bool* guess1, bool* guess2) {
+    const uint64_t other = rng() & 0xffff;
+    const int at = Len(pc) == 4;
+    const bool br = What(pc) == kBranch;
+    dut->pc_i = pc >> 1 & 0x7fff;
+    dut->br_i = br;
+    dut->pc2_i = uint32_t((pc2 >> 1 & 63) << 6 * at | (other >> 1 & 63) << 6 * !at);
+    dut->eval();
+    *guess1 = ref.Guess(pc), *guess2 = ref.Guess(pc2, br);
+    if (dut->taken_o != *guess1) Fail("first guess", pc, dut->taken_o, *guess1);
+    if ((dut->taken2_o >> at & 1) != *guess2)
+      Fail("second guess", pc2, dut->taken2_o >> at & 1, *guess2);
+    if ((dut->taken2_o >> !at & 1) != ref.Guess(other, br))
+      Fail("guess elsewhere", other, dut->taken2_o >> !at & 1, ref.Guess(other, br));
+  }
+  void Clock() {
+    dut->eval();
+    dut->clk_i = 1;
+    dut->eval();
+    ctx->timeInc(1);
+    dut->clk_i = 0;
+    dut->eval();
+    ctx->timeInc(1);
+  }
+
+  // One cycle of today's core.
   void Cycle() {
     // What moves in this cycle.
     const bool trap = wb.valid && wb.kind == kTrap;
@@ -159,18 +293,9 @@ struct Bench {
     // The two instructions IF has. Any pair of addresses may be asked for.
     const uint64_t pc2 = pc + Len(pc);
     const Kind one = What(pc), two = What(pc2);
-    const uint64_t other = rng() & 0xffff;
-    const int at = Len(pc) == 4;
     const bool br = one == kBranch;
-    dut->pc_i = pc >> 1 & 0x7fff;
-    dut->br_i = br;
-    dut->pc2_i = uint32_t((pc2 >> 1 & 63) << 6 * at | (other >> 1 & 63) << 6 * !at);
-    dut->eval();
-    const bool guess1 = ref.Guess(pc), guess2 = ref.Guess(pc2, br);
-    if (dut->taken_o != guess1) Fail("first guess", pc, dut->taken_o, guess1);
-    if ((dut->taken2_o >> at & 1) != guess2) Fail("second guess", pc2, dut->taken2_o >> at & 1, guess2);
-    if ((dut->taken2_o >> !at & 1) != ref.Guess(other, br))
-      Fail("guess elsewhere", other, dut->taken2_o >> !at & 1, ref.Guess(other, br));
+    bool guess1, guess2;
+    Compare(pc2, &guess1, &guess2);
 
     const bool leaves1 = one == kJump || (br && guess1);
     const bool leaves2 = two == kJump || (two == kBranch && guess2);
@@ -178,13 +303,7 @@ struct Bench {
     dut->give_i = give1 && br;
     dut->give2_i = give2 && two == kBranch;
     dut->give2_taken_i = guess2;
-    dut->eval();
-    dut->clk_i = 1;
-    dut->eval();
-    ctx->timeInc(1);
-    dut->clk_i = 0;
-    dut->eval();
-    ctx->timeInc(1);
+    Clock();
     ref.Clock(in);
     if (give1 && br) ref.Give(guess1);
     if (give2 && two == kBranch) ref.Give(guess2);
@@ -246,14 +365,16 @@ int main(int argc, char** argv) {
         b.size = size;
         b.code = ++run;
         const long before = b.branches, wrong = b.wrong;
-        for (int i = 0; i < 40000; i++) b.Cycle();
+        for (int i = 0; i < 40000; i++) kAnyOrder ? b.CycleAnyOrder() : b.Cycle();
         if (round == 0)
           std::printf("  %3d%% branches, %6llu bytes: %6ld branches, %5.1f%% guessed wrong\n", r.branch,
                       (unsigned long long)size, b.branches - before,
                       100.0 * double(b.wrong - wrong) / double(b.branches - before + 1));
       }
   if (cov_path) context.coveragep()->write(cov_path);
-  const bool reached = b.pairs > 10000 && b.traps > 10000 && b.restarts > 10000 && b.five > 1000;
+  if (kAnyOrder) b.traps = b.window.traps;
+  const bool reached = b.pairs > 10000 && b.restarts > 10000 &&
+                       (kAnyOrder ? b.window.Reached() : b.traps > 10000 && b.five > 1000);
   std::printf("BPRED TB %s: %ld cycles, %ld branches, %ld guessed wrong, %ld pairs, %ld traps "
               "(%ld with five branches on their way), %ld restarts, %ld fails\n",
               b.fails || !reached ? "FAIL" : "PASS", b.cycles, b.branches, b.wrong, b.pairs, b.traps,

@@ -11,6 +11,9 @@
 // restart fetch from EX or trap in WB; ID, EX and MEM wait at random. In every
 // cycle the RTL must give the same guesses as the model. A path, a stack or a
 // number that is not restored exactly shows as another guess.
+//
+// Built with -DANY_ORDER it does the same for the out-of-order core, with
+// ooo_window.h behind IF instead of the pipeline.
 
 #include <cstdint>
 #include <cstdio>
@@ -22,6 +25,13 @@
 #include "verilated_cov.h"
 #include "Vslop_jpred.h"
 #include "jpred.h"
+#include "ooo_window.h"
+
+#ifdef ANY_ORDER
+constexpr bool kAnyOrder = true;
+#else
+constexpr bool kAnyOrder = false;
+#endif
 
 enum Kind { kPlain, kBranch, kJump, kCall, kReturn, kIndirect, kIndirectCall, kRestart, kTrap };
 
@@ -51,10 +61,25 @@ static bool Is(Kind k, Kind a, Kind b) { return k == a || k == b; }
 static bool IsIndirect(Kind k) { return Is(k, kIndirect, kIndirectCall); }
 static bool IsCall(Kind k) { return Is(k, kCall, kIndirectCall); }
 
+// The program's own state: its stack, and a hash of the last real targets.
+struct Program {
+  std::vector<uint64_t> calls;
+  uint64_t jumps = 0;
+};
+
+// What waits in ooo_window.h.
+struct Op {
+  bool numbered = false, wrong = false;
+  Slot slot;                          // what IF did with it
+  uint64_t next = 0;                  // where it really goes
+  Program before, after;
+  Jpred::Count count;                 // before it
+};
+
 struct Bench {
   Vslop_jpred* dut;
   VerilatedContext* ctx;
-  Jpred ref;
+  Jpred ref{8, Jpred::kIndexBits, kAnyOrder};
   Rates rates;
   uint64_t code = 0;                  // which made-up code
   uint64_t size = 0;                  // of the code in bytes
@@ -62,8 +87,9 @@ struct Bench {
   uint64_t pc = 0;
   Slot id[2], ex, mem, wb;
   int waiting = 0;                    // instructions in id
-  std::vector<uint64_t> calls;        // the program's own stack
-  uint64_t jumps_so_far = 0;          // hash of the last real targets
+  Program program;
+  Window<Op> window;                  // kAnyOrder: instead of id to wb
+  Jpred::Count committed;             // the return stack after the last one that committed
   long cycles = 0, returns = 0, wrong_returns = 0, jumps = 0, wrong_jumps = 0, repairs = 0,
        traps = 0, restarts = 0, fails = 0;
 
@@ -89,6 +115,7 @@ struct Bench {
       case kBranch: return rng() % 4 < (h >> 44 & 3) ? Target(h) : next;
       case kJump: case kCall: return Target(h);
       case kReturn: {
+        std::vector<uint64_t>& calls = program.calls;
         for (int leave = chance(3) ? int(rng() % 4) : 0; leave > 0 && calls.size() > 1; leave--)
           calls.pop_back();
         if (calls.empty()) return Target(h);
@@ -99,7 +126,7 @@ struct Bench {
       case kIndirect: case kIndirectCall:
         if ((h >> 44 & 3) == 0) return Target(h);
         if ((h >> 44 & 3) == 1) return Target(hash(h ^ rng() % 4));
-        return Target(hash(h ^ jumps_so_far % 5));
+        return Target(hash(h ^ program.jumps % 5));
       default: return next;
     }
   }
@@ -122,6 +149,157 @@ struct Bench {
     return s;
   }
 
+  // The instruction runs: where it goes, and what that does to the program.
+  uint64_t Run(const Slot& s) {
+    const uint64_t next = Next(s);
+    if (IsCall(s.kind)) program.calls.push_back(Wrap(s.pc + Len(s.pc)));
+    if (program.calls.size() > 40) program.calls.erase(program.calls.begin());
+    if (IsIndirect(s.kind)) program.jumps = hash(program.jumps % 5 ^ next);
+    return next;
+  }
+  bool Taken(const Slot& s, uint64_t next) const {
+    return s.kind != kBranch ? s.kind > kBranch && s.kind < kRestart : next != Wrap(s.pc + Len(s.pc));
+  }
+  void Count(const Slot& s, bool wrong) {
+    if (s.kind == kReturn) returns++, wrong_returns += wrong;
+    if (IsIndirect(s.kind)) jumps++, wrong_jumps += wrong;
+  }
+
+  // The guesses, and what IF hands over in this cycle: one, or none.
+  void Compare() {
+    dut->eval();
+    const auto full = [](uint64_t va) { return Jpred::Kept(va << 1); };
+    if (full(dut->ret_o) != ref.Return()) Fail("return", full(dut->ret_o), ref.Return());
+    if (dut->known_o != ref.known) Fail("a guess", dut->known_o, ref.known);
+    else if (ref.known && full(dut->to_o) != ref.to) Fail("jump", full(dut->to_o), ref.to);
+  }
+  void Clock() {
+    dut->clk_i = 1;
+    dut->eval();
+    ctx->timeInc(1);
+    dut->clk_i = 0;
+    dut->eval();
+    ctx->timeInc(1);
+  }
+
+  // One cycle of the out-of-order core.
+  void CycleAnyOrder() {
+    window.Plan(100 - rates.mem_wait, 100 - rates.ex_wait, rates.trap);
+    const Op back = window.wrong >= 0 ? window.items[size_t(window.wrong)].op : Op();
+    const Op old = window.committed ? *window.committed : Op();
+    const bool trap = window.trap, restart = trap || window.wrong >= 0;
+    const bool taken = Taken(back.slot, back.next);
+    dut->redirect_i = restart;
+    dut->trap_i = trap;
+    // Without a wrong guess these mean nothing.
+    dut->wrong_no_i = (window.wrong >= 0 ? window.Number(window.wrong) : int64_t(rng())) & 15;
+    dut->ex_jump_i = back.numbered ? taken : rng() & 1;
+    dut->ex_to_i = (back.numbered && taken ? back.next : rng()) >> 1 & 0x3fffffffff;
+    dut->none_i = !window.numbered;
+    dut->oldest_i = window.oldest & 15;
+    dut->commit_i = old.numbered;
+    dut->commit_wrong_i = old.wrong;
+    dut->calls_i = 0;
+    for (int i = 0; i < window.commits; i++)
+      if (window.items[size_t(i)].op.slot.kind == kCall) dut->calls_i |= 1 << i;
+
+    const bool give1 = !restart && !chance(rates.fetch_wait) && window.Room() >= 2 &&
+                       window.numbered < Window<Op>::kNumbers;
+    const auto numbered = [](Kind k) { return k == kBranch || k == kReturn || IsIndirect(k); };
+    const Slot one = Guess(pc), two = Guess(Wrap(pc + Len(pc)));
+    const bool give2 = give1 && !one.guess && !IsIndirect(one.kind) &&
+                       !(numbered(one.kind) && numbered(two.kind)) && chance(80);
+    const Slot last = give2 ? two : give1 ? one : Slot();
+    const uint64_t after = IsCall(last.kind) ? Wrap(last.pc + Len(last.pc)) : rng();
+    dut->pc_i = pc >> 1 & 0x3ffff;
+    dut->jump_i = last.guess;
+    dut->call_i = IsCall(last.kind);
+    dut->after_i = after >> 1 & 0x3fffffffff;
+    dut->ret_i = last.kind == kReturn;
+    dut->ind_i = IsIndirect(last.kind);
+    dut->give_i = (give1 && numbered(one.kind)) || (give2 && numbered(two.kind));
+    dut->no_i = window.Next() & 15;
+    Compare();
+    Clock();
+
+    const int64_t pops = ref.now.pops;
+    ref.LookUpAndLearn(pc);
+    for (int i = 0; i < window.commits; i++) {
+      const Kind k = window.items[size_t(i)].op.slot.kind;
+      ref.Move(&committed, IsCall(k), k == kReturn);
+    }
+    if (old.numbered) Count(old.slot, old.wrong);
+    if (old.wrong && IsIndirect(old.slot.kind))
+      ref.learn = {true, old.slot.guess, old.count.indirect, old.next};
+    if (trap) {
+      const Op* first = nullptr;      // the oldest one with a number
+      for (const auto& x : window.items)
+        if (x.op.numbered) {
+          first = &x.op;
+          break;
+        }
+      if (!window.items.empty()) program = window.items.front().op.before;
+      Jpred::Count to = first ? first->count : ref.now;
+      to.top = committed.top;
+      ref.GoBack(to);
+      pc = Target(rng());
+    } else if (restart) {
+      program = back.after;
+      const Kind k = back.slot.kind;
+      ref.GoBack(ref.Behind(back.count, taken, back.next, IsCall(k), k == kReturn, IsIndirect(k)));
+      pc = back.next;
+      restarts++;
+    }
+    repairs += restart && pops != ref.now.pops;
+    window.Apply();
+    if (give1) Hand(one, numbered(one.kind));
+    if (give2) Hand(two, numbered(two.kind));
+    if (give1) pc = last.to;
+    if (!restart)
+      ref.HandOver(last.guess, IsCall(last.kind), last.kind == kReturn, IsIndirect(last.kind), after);
+    cycles++;
+  }
+  void Hand(const Slot& s, bool numbered) {
+    Op op;
+    op.numbered = numbered;
+    op.slot = s;
+    op.before = program;
+    op.next = Run(s);
+    op.after = program;
+    op.wrong = numbered && (s.kind == kBranch ? Taken(s, op.next) != s.guess : op.next != s.to);
+    op.count = ref.now;
+    window.Give(op);
+  }
+
+  // Direct calls have no number. Those that a trap throws away must leave the
+  // return stack, and those that have committed must stay.
+  void CallsAndTrap() {
+    const auto cycle = [&](uint64_t call_to, bool commits, bool trap) {
+      dut->pc_i = dut->ex_jump_i = dut->ex_to_i = dut->wrong_no_i = dut->oldest_i = 0;
+      dut->ret_i = dut->ind_i = dut->give_i = dut->no_i = dut->commit_i = dut->commit_wrong_i = 0;
+      dut->none_i = 1;
+      dut->jump_i = dut->call_i = call_to != 0;
+      dut->after_i = call_to >> 1;
+      dut->calls_i = commits ? 2 : 0;
+      dut->redirect_i = dut->trap_i = trap;
+      dut->eval();
+      Clock();
+    };
+    cycle(0, false, true);
+    for (int waiting = 0; waiting <= 6; waiting++) {
+      const uint64_t base = 0x1000 * uint64_t(waiting + 1);
+      cycle(base, false, false);
+      cycle(base + 4, true, false);                 // the first one commits,
+      for (int i = 0; i < waiting; i++) cycle(base + 8 + 4 * uint64_t(i), false, false);
+      cycle(0, true, false);                        // and the second one, not the others
+      cycle(0, false, true);
+      dut->eval();
+      const uint64_t got = Jpred::Kept(dut->ret_o << 1);
+      if (got != base + 4) Fail("return after calls and a trap", got, base + 4);
+    }
+  }
+
+  // One cycle of today's core.
   void Cycle() {
     // What moves in this cycle.
     const bool trap = wb.valid && wb.kind == kTrap;
@@ -135,23 +313,16 @@ struct Bench {
     bool restart = trap;
     uint64_t to = Target(H(wb.pc ^ 0x55554));
     if (done) {
-      const uint64_t next = Next(ex);
+      const uint64_t next = Run(ex);
       in.done = true;
-      in.taken = ex.kind != kBranch ? ex.kind > kBranch && ex.kind < kRestart
-                                    : next != Wrap(ex.pc + Len(ex.pc));
+      in.taken = Taken(ex, next);
       in.was_call = IsCall(ex.kind);
       in.was_ret = ex.kind == kReturn;
       in.was_indirect = IsIndirect(ex.kind);
       in.target = in.taken ? next : rng();
       in.guessed = ex.guess;
       in.wrong = in.taken != ex.guess || next != ex.to;
-      if (in.was_call) calls.push_back(Wrap(ex.pc + Len(ex.pc)));
-      if (calls.size() > 40) calls.erase(calls.begin());
-      if (in.was_ret) returns++, wrong_returns += in.wrong;
-      if (in.was_indirect) {
-        jumps++, wrong_jumps += in.wrong;
-        jumps_so_far = hash(jumps_so_far % 5 ^ next);
-      }
+      Count(ex, in.wrong);
       if (ex.kind == kRestart) restarts++;
       if (in.wrong || ex.kind == kRestart) restart = true, to = next;
     }
@@ -202,17 +373,8 @@ struct Bench {
     dut->redirect_i = restart;
     dut->trap_i = trap;
     dut->mem_go_i = mem_go;
-    dut->eval();
-    const auto full = [](uint64_t va) { return Jpred::Kept(va << 1); };
-    if (full(dut->ret_o) != ref.Return()) Fail("return", full(dut->ret_o), ref.Return());
-    if (dut->known_o != ref.known) Fail("a guess", dut->known_o, ref.known);
-    else if (ref.known && full(dut->to_o) != ref.to) Fail("jump", full(dut->to_o), ref.to);
-    dut->clk_i = 1;
-    dut->eval();
-    ctx->timeInc(1);
-    dut->clk_i = 0;
-    dut->eval();
-    ctx->timeInc(1);
+    Compare();
+    Clock();
     const int64_t pops = ref.now.pops;
     ref.Clock(in);
     repairs += restart && pops != ref.now.pops;
@@ -272,7 +434,7 @@ int main(int argc, char** argv) {
         b.code = ++run;
         const long jumps = b.jumps, wrong_jumps = b.wrong_jumps, returns = b.returns,
                    wrong_returns = b.wrong_returns;
-        for (int i = 0; i < 40000; i++) b.Cycle();
+        for (int i = 0; i < 40000; i++) kAnyOrder ? b.CycleAnyOrder() : b.Cycle();
         if (round == 0)
           std::printf("  %6llu bytes: %5ld indirect jumps, %5.1f%% not guessed, %5ld returns, "
                       "%5.1f%% wrong\n",
@@ -281,8 +443,11 @@ int main(int argc, char** argv) {
                       b.returns - returns,
                       100.0 * double(b.wrong_returns - wrong_returns) / double(b.returns - returns + 1));
       }
+  if (kAnyOrder) b.CallsAndTrap();
   if (cov_path) context.coveragep()->write(cov_path);
+  if (kAnyOrder) b.traps = b.window.traps;
   const bool reached = b.repairs > 10000 && b.traps > 10000 && b.restarts > 10000 &&
+                       (!kAnyOrder || b.window.Reached()) &&
                        b.jumps - b.wrong_jumps > 10000 && b.returns - b.wrong_returns > 10000;
   std::printf("JPRED TB %s: %ld cycles, %ld indirect jumps, %ld not guessed, %ld returns, "
               "%ld wrong, %ld stack repairs, %ld traps, %ld restarts, %ld fails\n",
