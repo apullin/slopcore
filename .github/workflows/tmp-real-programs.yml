@@ -1,0 +1,61 @@
+name: Temporary, real programs in QEMU
+"on":
+  push:
+    branches: [tmp-real-programs]
+permissions:
+  contents: read
+concurrency:
+  group: tmp-real-programs-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  PACKAGES: git ca-certificates curl make g++ gcc pkgconf libglib2.0-dev zstd e2fsprogs device-tree-compiler qemu-system-riscv
+  CXXFLAGS: -O3 -march=native
+jobs:
+  planted:
+    runs-on: ubuntu-24.04
+    container: debian:trixie
+    timeout-minutes: 60
+    defaults: {run: {shell: bash}}
+    steps:
+      - run: apt-get update -qq; apt-get install -y -qq $PACKAGES verilator gcc-riscv64-unknown-elf > /dev/null
+      - uses: actions/checkout@v4
+      - run: |
+          git config --global --add safe.directory "$PWD"
+          make -C tools/core-model check
+          CXXFLAGS= tools/core-model/record.sh coremark programs > /dev/null
+          tools/core-model/record_qemu.sh check
+      - run: |
+          F=tools/core-model/qemu_trace.cpp
+          cp $F /tmp/good
+          change() { OLD=$1 NEW=$2 perl -0777 -pi -e 's/\Q$ENV{OLD}\E/$ENV{NEW}/ or die "not found"' $F; }
+          try() { if "$@" > /tmp/out 2>&1; then echo "NOT FOUND"; bad=1; else echo "found"; fi; grep -E "events are" /tmp/out; cp /tmp/good $F; }
+          bad=0
+          echo "=== planted: addresses of loads are 8 too high"
+          change 's.record.aux = va;' 's.record.aux = va + (s.last->x.cls == kLoad ? 8 : 0);'
+          try tools/core-model/record_qemu.sh check
+          echo "=== planted: one instruction in a million is lost"
+          change '  Write(s.record);' '  static uint64_t n = 0; if (++n % 1000000) Write(s.record);'
+          try tools/core-model/record_qemu.sh check
+          echo "=== planted: compressed branches look like additions"
+          change 's.record = {pc, 0, c.x.insn,' 's.record = {pc, 0, c.x.cls == kBranch && c.x.len == 2 ? 1u : c.x.insn,'
+          try tools/core-model/record_qemu.sh check
+          exit $bad
+  used:
+    runs-on: ubuntu-24.04
+    container: debian:trixie
+    timeout-minutes: 180
+    defaults: {run: {shell: bash}}
+    steps:
+      - run: apt-get update -qq; apt-get install -y -qq $PACKAGES > /dev/null
+      - uses: actions/checkout@v4
+      - run: tools/core-model/record_qemu.sh > /dev/null
+      - run: |
+          cat > one.sh <<'END'
+          m=$2 k=; [ $m != today ] || k=btbkeep=1
+          l1="lat=40 icache=32 iways=8 dcache=32 dways=8"
+          a="$m $l1 l2=1024 l2lat=7 tlb=64 tlb2=1024 fence=1 btb=4096 btbways=4 $k pred=ahead:2048+4096 returns=8"
+          build/core-model/core-model run csv $m lat=40 + $m $l1 + $m $l1 used=1 + $a + $a used=1 : $1 > ${1%.trc.gz}.$m.speed
+          END
+          for t in build/core-model/real/*-[13579].trc.gz; do for m in today design ooo2 ooo4; do echo $t $m; done; done | xargs -P 4 -n 2 bash one.sh
+      - uses: actions/upload-artifact@v4
+        with: {name: used, path: build/core-model/real/*.speed}
