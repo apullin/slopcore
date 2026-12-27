@@ -26,7 +26,7 @@ implemented_extensions:
   - { name: I, version: "= 2.1" }
   - { name: M, version: "= 2.0" }
   # A via MEM-stage RMW on the combinational memory port
-  # (slop_core.sv amo_result + reservation registers).
+  # (rtl/core/slop_amo.sv: amo_result + reservation registers).
   - { name: A, version: "= 2.1.0" }
   - { name: Zaamo, version: "= 1.0.0" }
   - { name: Zalrsc, version: "= 1.0.0" }
@@ -51,7 +51,7 @@ implemented_extensions:
   - { name: Zbkx, version: "= 1.0.0" }
   - { name: Zkne, version: "= 1.0.1" }
   # C via rtl/core/slop_rvc.sv decompressor + fetch
-  # realigner in slop_core.sv (IALIGN=16).
+  # realigner in slop_fetch.sv (IALIGN=16).
   - { name: C, version: "= 2.0" }
   - { name: Zca, version: "= 1.0.0" }
   - { name: Zcb, version: "= 1.0.0" }
@@ -60,7 +60,7 @@ implemented_extensions:
   # Integer vector (stage 8, issue #23): combinational RVV
   # 1.0 integer unit (rtl/core/slop_vec.sv) + MEM-stage
   # element sequencer for all load/store classes in
-  # slop_core.sv; VLEN=512, ELEN=64 (see params below).
+  # slop_vls.sv; VLEN=512, ELEN=64 (see params below).
   # FP vector (stage 9, issue #29): the OPF classes execute
   # per element through the shared scalar fp_eval in
   # slop_fpu_pkg.sv from slop_vec.sv, so the Vf*
