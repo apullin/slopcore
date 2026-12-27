@@ -8,24 +8,25 @@ namespace {
 
 const char kAbout[] = R"(// Random instruction blocks cut by a code-page boundary, run in M (bare,
 // the reference) and S (Sv39, identity-mapped 4K pages), and compared
-// register for register. Each block is a random mix of ALU/Zb*/Zicond, M (multi-cycle), loads and
-// stores (two data pages per block), pointer chases (an address from a
-// load), AMOs, LR/SC, FP (multi-cycle, dynamic rounding, flags), CSR
-// (sscratch, fflags, frm), vector (arithmetic, loads/stores, indexed,
-// vmv.x.s), forward branches and calls, FENCE.I/SFENCE.VMA/WFI and RVC
-// forms; its first part ends a code page and the rest starts the next
-// one, at a random instruction (sometimes with a 32-bit instruction
-// straddling the boundary). With FPGA_TIMING the translated fetch
-// reloads the fetch page register there (+1 cycle) and cold blocks
-// (SFENCE.VMA first, one in three) walk for fetch and data, so the
-// bubbles land at random points of random dependence chains.
+// register for register. Each block is a random mix of ALU/Zb*/Zicond, M
+// (multi-cycle), loads and stores (two data pages per block), pointer
+// chases (an address from a load), AMOs, LR/SC, FP (multi-cycle, dynamic
+// rounding, flags), CSR (sscratch, fflags, frm), vector (arithmetic,
+// loads/stores, indexed, vmv.x.s), forward branches and calls,
+// FENCE.I/SFENCE.VMA/WFI and RVC forms; its first part ends a code page
+// and the rest starts the next one, at a random instruction (sometimes
+// with a 32-bit instruction straddling the boundary). With FPGA_TIMING the
+// translated fetch reloads the fetch page register there (+1 cycle) and
+// cold blocks (SFENCE.VMA first, one in three) walk for fetch and data, so
+// the bubbles land at random points of random dependence chains.
 //
 // Data: 16 pages from 0x300000, the first 2 KiB of each initialized; every
 // 8th doubleword is a pointer to another such doubleword, the others are
-// values (stores never hit pointers). Each block stores x11-x17, x28-x31, f1-f4, its instret delta (drained
-// reads, exact) and v1, v2; S must equal M (the instret delta is
-// not compared for the block an interrupt landed in: the test is
-// interrupt-transparent and also runs with --irq-timer-after sweeps).
+// values (stores never hit pointers). Each block stores x11-x17, x28-x31,
+// f1-f4, its instret delta (drained reads, exact) and v1, v2; S must equal
+// M (the instret delta is not compared for the block an interrupt landed
+// in: the test is interrupt-transparent and also runs with
+// --irq-timer-after sweeps).
 // Exit store 0 = pass; else (mode << 16) | (block + 1) (+ 0x8000 when
 // only the instret delta differs), mode 1 = S, 2 = U; 0xE000 | mcause
 // on an unexpected trap; 0xF000 | mode if a run stored too few results.
@@ -411,7 +412,7 @@ void setup() {
   for (const string& reg : kPool) {
     if (real() < 0.6) {
       const uint64_t low = rng(), high = rng();
-      out("    li ", reg, ", ", static_cast<int64_t>((high << 32 | low) ^ 1ull << 63));
+      out("    li ", reg, ", ", static_cast<int64_t>((high << 32 | low) ^ (1ull << 63)));
     } else {
       out("    li ", reg, ", ", between(-40, 39));
     }

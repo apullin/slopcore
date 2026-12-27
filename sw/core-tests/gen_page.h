@@ -182,7 +182,8 @@ inline void emit(const Code& code) {
 }
 
 // Page k holds the second part of piece k - 1, then the start of piece k and
-// its first part, whose last `bytes` bytes end the page.
+// its first part: `bytes` bytes at the end of the page. More than that goes
+// over the boundary: the rest of an instruction that straddles it.
 inline void start_page(int k) {
   if (k == 0) out("    .balign 4096\nbnd_start:");
   out("page_", k, ":");
