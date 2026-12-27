@@ -20,7 +20,7 @@
 #       b) the signature-mode .sig.elf (the binary Sail executed)
 #          with CORE_TB_SIGDUMP=1 and CORE_TB_HTIF_CONSOLE=1 (its
 #          halt/print macros are Sail's HTIF ones), every signature
-#          word compared with Sail's .sig (scripts/act_sig_cases.py).
+#          word compared with Sail's .sig (scripts/act_sig_cases.cpp).
 #  3. Writes OUT_DIR/cases.csv (one row per test case, default
 #     configuration) and OUT_DIR/runs.csv (one row per test x
 #     configuration).
@@ -41,6 +41,7 @@ JOBS=${JOBS:-4}
 [ -x "$TB" ] || { echo "build core_tb first: make -C sim ../build/sim/core_tb"; exit 1; }
 [ -f "$WORK/elfs/rv64i/Zalrsc/Zalrsc-sc.w-00.elf" ] ||
   { echo "generate first: EXTENSIONS=Zalrsc scripts/build_act4_core.sh"; exit 1; }
+make -s build/tools/act_sig_cases
 mkdir -p "$OUT/src" "$OUT/elf" "$OUT/dump"
 
 # 1. noretry variants through the ACT flow
@@ -91,7 +92,7 @@ one() {
   # shellcheck disable=SC2086
   CORE_TB_HTIF_CONSOLE=1 CORE_TB_SIGDUMP=1 "$TB" "$OUT/elf/$n.sig.elf" 5000000 $args \
     > "$OUT/dump/$n.$cfg.dump" 2>&1; sv=$?
-  sres=$(python3 -I "$ROOT/scripts/act_sig_cases.py" "$OUT/src/$n.S" "$OUT/elf/$n.sail.sig" \
+  sres=$("$ROOT/build/tools/act_sig_cases" "$OUT/src/$n.S" "$OUT/elf/$n.sail.sig" \
            "$OUT/dump/$n.$cfg.dump" "$n" 2>&1 >/dev/null)
   local words mis
   words=$(echo "$sres" | sed -n 's/.*core=\([0-9]*\);.*/\1/p')
@@ -118,7 +119,7 @@ set -e
 { echo "test,case,coverpoint,slots,sail,core,result"
   for t in sc.w sc.d sc.w-noretry sc.d-noretry; do
     n=Zalrsc-$t-00
-    python3 -I scripts/act_sig_cases.py "$OUT/src/$n.S" "$OUT/elf/$n.sail.sig" \
+    build/tools/act_sig_cases "$OUT/src/$n.S" "$OUT/elf/$n.sail.sig" \
       "$OUT/dump/$n.default.dump" "$n" --csv 2>>"$OUT/summary.txt" | tail -n +2
   done; } > "$OUT/cases.csv"
 runs=$(( $(wc -l < "$OUT/runs.csv") - 1 ))

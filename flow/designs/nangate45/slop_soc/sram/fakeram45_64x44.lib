@@ -2,7 +2,7 @@ library(fakeram45_64x44) {
     technology (cmos);
     delay_model : table_lookup;
     revision : 1.0;
-    comment : "1RW fakeram45 estimate, see gen_fakeram45_1r1w.py";
+    comment : "1RW fakeram45 estimate, see gen_fakeram45_1r1w.cpp";
     time_unit : "1ns";
     voltage_unit : "1V";
     current_unit : "1uA";

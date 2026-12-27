@@ -10,7 +10,7 @@
 #   VRF banks, 3x 256x64 1R1W byte-write: sky130_sram_1rw1r_64x256_8
 #   L1 data ways, 2x 512x64: sky130_sram_1rw1r_128x256_8 as 256x128
 #   L1 tag ways, 2x 64x44: sky130_sram_1rw1r_44x64_8
-# The .v models (sram/gen_openram_models.py) give slang the ports;
+# The .v models (sram/gen_openram_models.cpp) give slang the ports;
 # the .libs blackbox them.
 export DESIGN_NAME = slop_soc_top
 export PLATFORM    = sky130hd

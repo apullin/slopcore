@@ -1012,7 +1012,7 @@ runs at every RTL step; since step 15 it covers `slop_core` too
 cell counts of the source text are not an identity test: they differ
 for byte-identical RTL depending on what else is read. Since gates
 round 3, `scripts/fpga_timing_stat.sh` compares the elaborated
-netlists in canonical form (`scripts/netlist_canon.py` removes names
+netlists in canonical form (`scripts/netlist_canon.cpp` removes names
 and order) for `slop_core` (default, SRAM_OREG) and `slop_soc_top`
 (default, SRAM_OREG, and the nangate45 and sky130 macro configs): they
 are identical to `main`'s, and so are the synthesized cell counts.

@@ -78,9 +78,15 @@ lint: ## Verilator lint on all synthesizable RTL
 	verilator --lint-only -Wall -Wno-DECLFILENAME --top-module slop_axi_memeng -GAXI_DATA_W=64 rtl/fpga/slop_axi_memeng.sv
 	verilator --lint-only -Wall -Wno-DECLFILENAME --top-module slop_axi_decerr rtl/fpga/slop_axi_decerr.sv
 
-# CSR description (docs/CSRS.md).
+# Programs that write files of this repository: the CSR description
+# (docs/CSRS.md) and the SRAM macros of the chip flows (docs/SOC_AREA.md).
 HOST_CXX ?= c++
+NANGATE45_SRAM := flow/designs/nangate45/slop_soc/sram
+SKY130_SRAM    := flow/designs/sky130hd/slop_soc/sram
 $(BUILD)/gen_regs: regs/gen_regs.cpp
+$(BUILD)/gen_fakeram45_1r1w: $(NANGATE45_SRAM)/gen_fakeram45_1r1w.cpp
+$(BUILD)/gen_openram_models: $(SKY130_SRAM)/gen_openram_models.cpp
+$(BUILD)/gen_regs $(BUILD)/gen_fakeram45_1r1w $(BUILD)/gen_openram_models:
 	@mkdir -p $(BUILD)
 	$(HOST_CXX) -std=c++17 -O1 -Wall -Wextra -Werror -o $@ $<
 
@@ -101,6 +107,26 @@ $(BUILD)/gen_aes_tower $(BUILD)/kernels_model:
 constants-check: $(BUILD)/gen_aes_tower $(BUILD)/kernels_model ## Fail if the RTL's AES S-box or the kernels' expected results are wrong
 	$(BUILD)/gen_aes_tower --check rtl/core/slop_bext_pkg.sv
 	$(BUILD)/kernels_model --check sw/bench/kernels/kernels_kat.h
+
+.PHONY: sram-models
+sram-models: $(BUILD)/gen_fakeram45_1r1w $(BUILD)/gen_openram_models ## Write the SRAM macro views and models again
+	$(BUILD)/gen_fakeram45_1r1w $(NANGATE45_SRAM)
+	$(BUILD)/gen_openram_models $(SKY130_SRAM)
+
+# Programs that scripts/*.sh run: scripts/NAME.cpp becomes build/tools/NAME.
+$(BUILD)/tools/%: scripts/%.cpp
+	@mkdir -p $(@D)
+	$(HOST_CXX) -std=c++17 -O2 -Wall -Wextra -Werror -o $@ $<
+
+.PHONY: host-tools host-tools-check
+host-tools: $(patsubst scripts/%.cpp,$(BUILD)/tools/%,$(wildcard scripts/*.cpp)) ## Build all of them
+
+# Tools whose output is a stream must fail when they cannot write it: a disk
+# that fills up would otherwise leave a short vector file that passes.
+host-tools-check: host-tools ## Run them with a closed output
+	echo 0 0 0 0 | $(BUILD)/tools/testfloat_fpu_vectors f64_add min 2>&1 >&- | grep "cannot write"
+	echo 0 0 0 0 | $(BUILD)/tools/testfloat_cva6 f64_add 2>&1 >&- | grep "cannot write"
+	$(BUILD)/tools/act_sig_cases /dev/null /dev/null /dev/null none --csv 2>&1 >&- | grep "cannot write"
 
 core-test: ## In-house core C++ Verilator TBs + directed asm + coverage (issue #18)
 	$(MAKE) -C sim

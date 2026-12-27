@@ -41,7 +41,7 @@ trap writes 3.
 Files:
 
 - `link.ld` — checker linker script (DRAM at `0x80000000`).
-- `../../scripts/testfloat_cva6.py` — vector text to checker
+- `../../scripts/testfloat_cva6.cpp` — vector text to checker
   assembly (operations: `f32/f64` add/sub/mul/div/sqrt/mulAdd,
   rounding RNE, tininess-after as generated).
 - `../../scripts/build_testfloat.sh` — builds `testfloat_gen`
