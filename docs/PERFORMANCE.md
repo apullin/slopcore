@@ -418,6 +418,8 @@ so every run of the same image gives identical counts (§6).
   every cycle. The bridge's own cycles come on top of the 24. The
   regression's `--axi-lat 8:40` range is centred on this value; its
   seeded random gaps and backpressure are left out.
+  `L2_KIB=1024` adds a second-level cache of 1 MiB (`docs/CORE.md`
+  "Second-level cache"); without it there is none, as on the F2.
 
 Run both models to see how sensitive a benchmark is to memory latency.
 The effective miss penalty is `ic_miss_cyc / ic_miss` and

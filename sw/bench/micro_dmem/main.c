@@ -10,7 +10,7 @@
  * sees the steady state. Streams: 64 KiB buffers (4x the default D$),
  * one warm-up pass, then the region continues at the buffer start.
  * Copies: from one buffer to another, both together 256 KiB (fits into
- * a second-level cache) or 4 MiB (does not), after one full copy. The
+ * a second-level cache) or 2 MiB (does not), after one full copy. The
  * expected results are computed in C before the warm-up, so nothing
  * but the kernels touches the D$ between the warm-up and the region. */
 #include "micro.h"
@@ -24,7 +24,7 @@ uint64_t k_copy(uint64_t trips, uint64_t *dst, const uint64_t *src);
 
 #define LINE 64
 #define CHASE_MAX (2048 * 1024)
-#define COPY_MAX (2048 * 1024)
+#define COPY_MAX (1024 * 1024)
 #define STREAM_BYTES (64 * 1024)
 #define STREAM_WORDS (STREAM_BYTES / 8)
 #define STREAM_TRIP_WORDS 64 /* 8 lines per kernel trip */
@@ -72,12 +72,14 @@ static void chase_region(unsigned id, const char *label, uint32_t kib, int rando
   micro_check(label, "node after region", q, (uint64_t)(uintptr_t)node(want));
 }
 
+static uint64_t pattern(uint64_t word) { return (word + 1) * 0x9E3779B97F4A7C15ull; }
+
 /* Copies the first `ops` words of a buffer again after a whole pass. */
 static void copy_region(unsigned id, const char *label, uint64_t *dst, uint64_t *src,
                         uint64_t bytes) {
   const uint64_t words = bytes / 8, trips = micro_trips(64), ops = trips * 64;
   SLOP_CHECK(ops <= words);
-  for (uint64_t w = 0; w < words; w++) src[w] = micro_rand();
+  for (uint64_t w = 0; w < words; w++) src[w] = pattern(w);
   uint64_t r;
   MICRO_REGION(id, label, ops, k_copy(words / 64, dst, src), r = k_copy(trips, dst, src));
   uint64_t bad = 0;
@@ -85,8 +87,6 @@ static void copy_region(unsigned id, const char *label, uint64_t *dst, uint64_t 
   micro_check(label, "words that differ", bad, 0);
   micro_check(label, "end position", r, (uint64_t)(uintptr_t)(dst + ops));
 }
-
-static uint64_t pattern(uint64_t word) { return (word + 1) * 0x9E3779B97F4A7C15ull; }
 
 int main(void) {
   static const struct {
@@ -153,7 +153,7 @@ int main(void) {
   /* Beyond the L1: these came later, so the older regions keep their ids. */
   chase_region(4 + nchase, "chase_rand_2m", 2048, 1);
   copy_region(5 + nchase, "copy_256k", cdst, csrc, 128 * 1024);
-  copy_region(6 + nchase, "copy_4m", cdst, csrc, COPY_MAX);
+  copy_region(6 + nchase, "copy_2m", cdst, csrc, COPY_MAX);
 
   micro_finish(6 + nchase);
 }

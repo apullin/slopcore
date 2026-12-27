@@ -24,7 +24,9 @@
  *     the pmem disk window survives the reboot -- the host loads
  *     "PMEMDISK" at PMEM (0xC_8000_0000), the first boot finds it and
  *     writes "REBOOTED", the second boot must find "REBOOTED" (the host
- *     reloads only the boot images on a reboot).
+ *     reloads only the boot images on a reboot); bit 2 = write a 512 KiB
+ *     "disk" at PMEM, FENCE.I; bit 3 = the disk loaded there must be the
+ *     one that bit 2 wrote.
  * Prints "F2 PLATFORM PASS" (or "F2 PLATFORM FAIL <n>") before the
  * finisher write. */
 #include <stdint.h>
@@ -39,6 +41,7 @@
 #define PMEM ((volatile uint64_t *)0xC80000000UL)
 #define PMEM_LOADED 0x4B5349444D454D50ull   /* "PMEMDISK" */
 #define PMEM_REBOOT 0x4445544F4F424552ull   /* "REBOOTED" */
+#define DISK_WORDS (512u * 1024 / 8)
 #define EVICT_BASE 0x80200000UL
 
 static void putc_(char c) {
@@ -163,7 +166,19 @@ int main(void) {
     }
   }
 
-  /* 4. Optional out-of-window read, then end per the mode word. */
+  /* 4. Optional disk and out-of-window read, then end per the mode word. */
+  if (mode & 4) {
+    for (unsigned k = 0; k < DISK_WORDS; k++) PMEM[k] = pat((uint64_t)PMEM, (int)k);
+    __asm__ volatile("fence.i" ::: "memory");   /* write the D$ back */
+    puts_("F2 PLATFORM: disk written\r\n");
+  }
+  if (mode & 8) {
+    for (unsigned k = 0; k < DISK_WORDS && fails < 4; k++) {
+      const uint64_t v = PMEM[k];
+      if (v != pat((uint64_t)PMEM, (int)k)) fail(4, "disk", (uint64_t)&PMEM[k], v);
+    }
+    puts_("F2 PLATFORM: disk checked\r\n");
+  }
   if (mode & 1) {
     const uint64_t v = *(volatile uint64_t *)0x1480000000ull;
     if (v != 0) fail(4, "oob read", v, 0);

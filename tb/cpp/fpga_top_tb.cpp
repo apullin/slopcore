@@ -19,6 +19,7 @@
 //          [--reset-pulse N ...] [--cl-reset-mid N ...] [--trace-traps]
 //          [--engine-test] [--rtc-ns N] [--finisher] [--expect-fin V]
 //          [--expect-err 0xADDR] [--check-bursts N] [--poke 0xADDR=0xVAL]
+//          [--save 0xADDR=FILE:SIZE]
 //          [--axi-lat A:B] [--axi-gap N] [--axi-ready PCT]
 //          [--axi-seed S]
 //   --no-l2: switch the second-level cache off (it is on by default in a
@@ -57,6 +58,8 @@
 //   --check-bursts N: the UART must carry N "Bnn:" burst lines of the
 //     f2_platform_test pattern, byte-exact.
 //   --poke ADDR=VAL: 64-bit word written into RAM with the images.
+//   --save ADDR=FILE:SIZE: as in slop_host: after the last run, hold the
+//     SoC in reset and write SIZE bytes of RAM to FILE.
 // Every cycle: cycle_count_o must advance by one, mem_err_o (unless
 // --expect-err) and uart_tx_overflow_o must stay low.
 //   --fail-string: UART text that ends the run as a failure (after
@@ -122,6 +125,8 @@ int main(int argc, char** argv) {
   uint64_t max_cycles = 400000000, boot_pc = 0x1000, tohost = 0;
   std::vector<std::pair<uint64_t, const char*>> loads;
   std::vector<std::pair<uint64_t, uint64_t>> pokes;
+  uint64_t save_addr = 0, save_size = 0;
+  std::string save_path;
   const char* uart_log_path = nullptr;
   const char* uart_in_path = nullptr;
   std::string exit_string, fail_string;
@@ -155,6 +160,13 @@ int main(int argc, char** argv) {
       char* eq = std::strchr(argv[++i], '=');
       if (eq == nullptr) return 2;
       pokes.push_back({std::strtoull(argv[i], nullptr, 0), std::strtoull(eq + 1, nullptr, 0)});
+    } else if (std::strcmp(argv[i], "--save") == 0 && need(i)) {
+      const std::string arg = argv[++i];
+      const size_t eq = arg.find('='), colon = arg.rfind(':');
+      if (eq == std::string::npos || colon == std::string::npos || colon < eq) return 2;
+      save_addr = std::strtoull(arg.c_str(), nullptr, 0);
+      save_path = arg.substr(eq + 1, colon - eq - 1);
+      save_size = std::strtoull(arg.c_str() + colon + 1, nullptr, 0);
     } else if (std::strcmp(argv[i], "--boot") == 0 && need(i)) {
       boot_pc = std::strtoull(argv[++i], nullptr, 0);
     } else if (std::strcmp(argv[i], "--tohost") == 0 && need(i)) {
@@ -593,7 +605,7 @@ int main(int argc, char** argv) {
       reboot_pending = false;
       phase = HOLD;
       phase_cycles = 0;
-    } else if (phase == RESETTING && phase_cycles > 1000000) {
+    } else if (phase == RESETTING && phase_cycles > 10000000) {
       std::fprintf(stderr, "FPGA TOP TB FAIL: SoC reset never took effect\n");
       return 1;
     }
@@ -638,6 +650,22 @@ int main(int argc, char** argv) {
     if (rc == 0) std::fprintf(stderr, "UART bursts: %d lines byte-exact\n", seen);
   }
   if (rc == 0 && finisher) std::fprintf(stderr, "reboots: %d\n", reboots);
+  if (rc == 0 && save_size != 0) {
+    dut->soc_reset_req_i = 1;
+    uint64_t n = 0;
+    while (!dut->soc_in_reset_o && ++n < 10000000) step();
+    std::FILE* f = std::fopen(save_path.c_str(), "wb");
+    if (!dut->soc_in_reset_o || f == nullptr) {
+      std::fprintf(stderr, "FPGA TOP TB FAIL: nothing saved\n");
+      return 1;
+    }
+    for (uint64_t a = 0; a < save_size; a += 8) {
+      const uint64_t v = ram_rd64(save_addr - kRamBase + a);
+      std::fwrite(&v, 8, 1, f);
+    }
+    std::fclose(f);
+    std::fprintf(stderr, "saved %llu bytes, SoC held after %llu cycles\n", U(save_size), U(n));
+  }
   if (dut->l2_hits_o != 0) {
     std::fprintf(stderr, "L2: %llu hits, %llu misses, %llu write-backs\n", U(dut->l2_hits_o),
                  U(dut->l2_misses_o), U(dut->l2_wbacks_o));

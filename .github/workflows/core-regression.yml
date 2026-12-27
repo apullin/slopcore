@@ -146,10 +146,22 @@ jobs:
 
   # Slower than the other jobs. A pull request runs it only if it changes
   # something the library's tests depend on; main always does.
+  # Two jobs, because eight long simulations on one runner made this the
+  # slowest check of all.
   crypto-lib:
-    name: Crypto library
+    name: Crypto library (${{ matrix.part }})
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: answers
+            simulators: soc_rtl_tb
+            targets: crypto-lib-1 crypto-lib-2 crypto-lib-3
+          - part: timing
+            simulators: soc_rtl_tb fpga_top_tb_fpga
+            targets: crypto-lib-secrets fpgatop-aes-reset
     steps:
       - name: Check out Slopcore
         uses: actions/checkout@v4
@@ -180,25 +192,28 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/ccache
-          key: ccache-cryptolib-${{ github.sha }}
+          key: ccache-cryptolib-${{ matrix.part }}-${{ github.sha }}
           restore-keys: |
+            ccache-cryptolib-${{ matrix.part }}-
             ccache-cryptolib-
             ccache-sdk-
 
-      - name: Crypto library on the RTL SoC, and AES after resets on the FPGA top
+      # answers: published ones and OpenSSL's. timing: the same time for
+      # different secrets, and AES after resets on the FPGA top.
+      - name: Crypto library on the RTL SoC
         if: steps.changed.outputs.run == 'true'
         shell: bash
         run: |
           set -o pipefail
-          make -C sim ../build/sim/soc_rtl_tb ../build/sim/fpga_top_tb_fpga
-          make -C sim -j4 --output-sync=target crypto-lib fpgatop-aes-reset \
+          for tb in ${{ matrix.simulators }}; do make -C sim ../build/sim/$tb; done
+          make -C sim -j4 --output-sync=target ${{ matrix.targets }} \
             2>&1 | tee build-ci-cryptolib.log
           grep -E "crypto_|FPGA TOP TB PASS" build-ci-cryptolib.log >> "$GITHUB_STEP_SUMMARY"
 
       # Many more random cases than on the simulator, at every optimisation
       # level, and once with a trap on undefined behaviour in C.
       - name: Crypto library on Linux, against OpenSSL (run by QEMU)
-        if: steps.changed.outputs.run == 'true'
+        if: steps.changed.outputs.run == 'true' && matrix.part == 'answers'
         run: |
           CPU=rv64
           eval "$(grep '^CPU+=,z[bk]' scripts/qemu_slop_boot.sh)"
@@ -251,7 +266,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y verilator ccache gcc-riscv64-unknown-elf \
-            build-essential python3
+            build-essential
+
+      - name: Replace python3 by a script that fails
+        if: steps.changed.outputs.run == 'true'
+        uses: ./.github/actions/no-python
 
       - name: Cache compiled C++
         if: steps.changed.outputs.run == 'true'
