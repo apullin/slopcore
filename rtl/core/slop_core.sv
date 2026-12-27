@@ -2889,26 +2889,6 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
     else                                   pc_d = bp_taken ? bp_target : bp_seq;
   end
 
-  slop_bpred #(.IW(BPRED_IW)) u_bpred (
-      .clk_i         (clk_i),
-      .rst_ni        (rst_ni),
-      .pc_i          (pc_q[15:1]),
-      .pc2_i         ({f2c_pc[1][6:1], f2c_pc[0][6:1]}),
-      .br_i          (bp_br),
-      .taken_o       (bp_dir),
-      .taken2_o      (f2c_dir),
-      .give_i        (if_give1 && !fetch_fault && bp_br),
-      .give2_i       (if_give2 && f2_br),
-      .give2_taken_i (f2_taken),
-      .done_i        (ex_done && idex_ctrl_q.branch),
-      .taken_i       (branch_taken),
-      .wrong_i       (ex_mispredict),
-      .redirect_i    (if_redirect),
-      .trap_i        (trap_take),
-      .mem_go_i      (!freeze && !mem_stall),
-      .mem_pc_i      (exmem_pc_q[6:1])
-  );
-
   // Return stack. IF pushes and pops it ahead of EX; after a flush or a
   // trap its pointer restarts from EX's, which only counts calls and
   // returns that were really executed.
@@ -2999,6 +2979,27 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
       tb_d_q[tb_idx] <= fb_d[0];
     end
   end
+
+  slop_bpred #(.IW(BPRED_IW)) u_bpred (
+      .clk_i         (clk_i),
+      .rst_ni        (rst_ni),
+      .pc_i          (pc_q[15:1]),
+      .pc2_i         ({f2c_pc[1][6:1], f2c_pc[0][6:1]}),
+      .br_i          (bp_br),
+      .taken_o       (bp_dir),
+      .taken2_o      (f2c_dir),
+      .give_i        (if_give1 && !fetch_fault && bp_br),
+      .give2_i       (if_give2 && f2_br),
+      .give2_taken_i (f2_taken),
+      .done_i        (ex_done && idex_ctrl_q.branch),
+      .taken_i       (branch_taken),
+      .wrong_i       (ex_mispredict),
+      .redirect_i    (if_redirect),
+      .trap_i        (trap_take),
+      .mem_go_i      (!freeze && !mem_stall),
+      .mem_pc_i      (exmem_pc_q[6:1])
+  );
+
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       for (int s = 0; s < 2; s++) begin

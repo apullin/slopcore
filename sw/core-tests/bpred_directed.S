@@ -19,7 +19,7 @@
 .equ TAPS, 6
 .equ WARM, 60                        // times it repeats, to learn
 .equ ROUNDS, 60                      // and while wrong guesses count
-.equ LIMIT, 860                      // wrong guesses in them: 5% of 17,220
+.equ LIMIT, 520                      // wrong guesses in them: 3% of 17,220
 
 .macro STEP                          // s0: 1 to 7
     slli t1, s0, 63

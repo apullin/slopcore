@@ -316,12 +316,14 @@ module slop_bpred #(
     // does no harm: whatever an entry holds, it is only a hint.
     (* ram_style = "block" *) logic [TW-1:0] tag_ram [2**IW];
     (* ram_style = "block" *) entry_t        entry_ram [2**IW];
+`ifndef SLOP_RANDOM_TABLES
     initial begin
       for (int i = 0; i < 2**IW; i++) begin
         tag_ram[i] = '0;
         entry_ram[i] = '0;
       end
     end
+`endif
     logic [TW-1:0] tag_q;
     entry_t        entry_q, entry_d;
     assign seen[t] = '{tag: tag[t], match: tag_q == tag[t], e: entry_q};
@@ -346,6 +348,7 @@ module slop_bpred #(
       end
     end
   end
+`ifndef SLOP_RANDOM_TABLES   // core-xinit
   initial begin
     for (int i = 0; i < 8; i++) begin
       known_ram[i] = '0;
@@ -354,6 +357,7 @@ module slop_bpred #(
     end
     for (int i = 0; i < 64; i++) fast_ram[i] = 2'b01;
   end
+`endif
 
 `ifndef SYNTHESIS
   // A wrong history shows in no result, only in more wrong guesses. So
