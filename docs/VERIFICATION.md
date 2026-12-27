@@ -100,7 +100,9 @@ assumption that is too strong rules out the very case that goes wrong. So:
 
 If a proof fails, it names the promises and facts that do not hold, after
 the reset (`base`) or one cycle later (`step`). In the second case the state
-may be one the unit never reaches: then a fact is missing.
+may be one the unit never reaches: then a fact is missing. What stands behind
+`NO ANSWER IN TIME` was not found wrong, but the solver had used up its 30 minutes
+for this step; the first one there is the hard one.
 
 What the proofs do not say: they hold for the sizes in `run.cpp` (the cache
 has 2 sets, 2 ways and 16-byte lines there; the FIFO has up to 1,024 entries;
