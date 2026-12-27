@@ -81,7 +81,7 @@ CoreMark are named where they differ much.
 | 7 | Only an instruction that can no longer be removed asks the MMU for a page | Costs 0.1%, real programs 0.7%. No page walk for a wrong path, the D bit is exact, the MMU stays as it is | Walks for everybody that only read, and the head sets the A and D bits |
 | 8 | In the first release a load waits in the same way before it asks memory for a line | Costs 0.7%, real programs 1.4%. Today's D$ gives no hits for about 50 cycles after a miss, and a wrong path must not cause that | Every load asks at once: from step 9 on, with the new D$ |
 | 9 | No load queue | Only this core writes memory: one hart, no DMA ([PROGRAMMING.md](PROGRAMMING.md)). A second hart (#60) needs one | |
-| 10 | The store queue is searched by the low 12 address bits | They are the same before and after translation, so the search runs beside it. 364 LUTs instead of 1,334 | Full addresses, bytes of several stores put together |
+| 10 | The store queue is searched by the low 12 address bits | They are the same before and after translation, so the search runs beside it. 633 LUTs and 184 as RAM instead of 1,334, 6 levels instead of 7 | Full addresses, bytes of several stores put together |
 | 11 | FP loads and stores in the window, FP arithmetic at the head | 0.74 instead of 0.13 for about 700 LUTs (e) | The [other ways](#floating-point-and-vector) |
 | 12 | The first release keeps today's fetch | The new front end brings 0.3%, CoreMark 3%, real programs 0.9%. It is there for the clock | |
 
@@ -325,7 +325,7 @@ holds the wires between them and today's modules.
 | `slop_ooo_exec.sv`, `_regfile`, `_alu`: registers, ALUs, branches | `alu_go_t` x2, `slow_go_t`, `mem_go_t`, `data_go_t`, `head_go_t`, `cache_tell_t`, `write_t` of the load pipe | `write_t` x2, `report_t` x2, `resolve_t`, operands for all other units |
 | `slop_ooo_slow.sv`: multiply, divide, crypto | `uop_t` x2, `wait_t`, `places_t`, `wake_t`, operands | `slow_go_t`, `pause_t`, `book_t`, results |
 | `slop_ooo_mem.sv`: memory queue, small TLB, load pipe | `uop_t` x2, `wait_t`, `places_t`, `pause_t`, address, `page_t`, `found_t`, `cache_tell_t`, `book_t` and results of slow units and head | `mem_go_t`, `data_go_t`, `search_t`, `leave_t`, `page_ask_t`, `cache_ask_t`, `cache_page_t`, `wake_t`, `write_t`, `report_t`, `mem_left_t` |
-| `slop_ooo_sq.sv`: store queue | `search_t`, `leave_t`, `data_go_t` and the data, `commit_t` | `found_t`, `report_t`, `store_put_t`, `mem_left_t` |
+| `slop_ooo_sq.sv`: store queue | `search_t`, `leave_t`, `data_go_t` and the data, `commit_t`, "taken" from the D$ | `found_t`, `report_t`, `store_put_t`, `mem_left_t` |
 | `slop_ooo_dport.sv`: adapter to today's D$; from step 9 `slop_ooo_dcache.sv` | `cache_ask_t`, `cache_page_t`, `store_put_t`; today's data port for head and walker | `cache_tell_t`; today's answers |
 | `slop_ooo_rob.sv`: reorder buffer | `uop_t` x2, `report_t` x5, `head_runs_t`, `head_next_t` | `commit_t` x2, `flush_t`, `progress_t` |
 | `slop_ooo_head.sv` | `uop_t` x2 with `ctrl_t`, `wait_t`, `places_t`, `wake_t`, operands, `mem_left_t` | `head_go_t`, `pause_t`, `head_runs_t`, `book_t` and results, `report_t`, `head_next_t`; requests to CSRs, FPU, vector unit, MMU and D$ |
@@ -342,7 +342,7 @@ holds the wires between them and today's modules.
 **The circuits of #187** change in step 1, and their proofs (#269) with them. Queue (done): two
 of 6 with one pick each, no branch bits, one outside result per cycle. Rename: two maps
 and a ring instead of map, free list and snapshots, and a smaller one for f registers.
-Store queue: search by offset, the youngest overlap decides. Registers and ALUs: bank
+Store queue (done): search by offset, the youngest overlap decides. Registers and ALUs: bank
 bits instead of the table of last writers, 6 read ports, 64-bit constants, branches.
 
 ## Size and longest paths
@@ -354,6 +354,7 @@ LUTs as Yosys counts them for the F2's FPGA. "Study" circuits only measure size.
 | Two ALUs, branches, bypass, registers (study) | 4,762 + 1,440 | 755 | 8 |
 | ALU queues, with constants; with the early wakeup | 2,207 + 184; 2,605 + 184 | 1,226; 1,552 | 5; 6 |
 | Load pipe, small TLB, store search (study) | 1,020 + 120 | 963 | 7 |
+| Store queue; its search is in the study above too | 633 + 184 | 484 | 6 |
 | Reorder buffer | 1,401 + 96 | 211 | 6 |
 | Rename for x and f (study) | 834 + 280 | 164 | 6 |
 | Memory queue, order of the store data (study) | 830 + 304 | 377 | 7 |
@@ -368,7 +369,7 @@ RAM not counted. Vector unit, FPU, CSRs and MMU stay and are 34,000 of them (m).
 | Operand, ALU, bypass, operand | 8 | the 14 rarest operations in two cycles: -0.2%; all shifts in two: -1.5% |
 | M2: tags, way, store data, align, bypass | 7 | load in 4 cycles: -3.8%, CoreMark -8% |
 | M2: from the hit to all queues, steps 6 to 9 | about 7 (e) | the early wakeup takes this path away |
-| Search in the store queue | 7 | one more stage in front of it |
+| Search in the store queue | 6 | one more stage in front of it |
 | Reorder buffer: who may leave | 6 | |
 | Pick, clear, ready | 5; 6 with the early wakeup | |
 | FPU, vector unit, CSRs, MMU as they are | up to 31 | registers around them, or half the clock (#158): step 12 |

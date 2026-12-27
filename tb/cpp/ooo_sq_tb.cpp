@@ -1,244 +1,453 @@
-// Testbench of the store queue (rtl/ooo/slop_ooo_sq.sv). The reference is
-// a list of all stores in program order. For every byte of a load it goes
-// back through the older ones until it finds one that writes it. Few
-// different addresses, many of them equal but for one bit, and all sizes
-// of access, so that everything overlaps with everything.
+// Testbench of the store queue (rtl/ooo/slop_ooo_sq.sv). It plays rename, the
+// load pipe, the reorder buffer and the cache around it, with loads and stores
+// to few addresses, so that everything overlaps with everything.
+//
+// Two references. One is a list of the stores: in every cycle it says exactly
+// what the outputs must show. The other knows nothing about the circuit: it
+// says what a load must read, byte by byte, from the youngest older store that
+// writes the byte, else from the memory, and is compared with what the load
+// pipe makes of the answer.
+//
+// The registers of slop_ooo_sq_top are those of the neighbours: what is driven
+// here is seen by the circuit one cycle later.
 #include <algorithm>
 #include <deque>
+#include <map>
 #include <vector>
 
 #include "Vslop_ooo_sq_top.h"
 #include "ooo_tb.h"
 
-// The size of this build, from sim/Makefile: LANES, ENTRIES, PORTS.
-constexpr int kAddrW = 53;
-constexpr int kIndexW = ENTRIES > 8 ? 4 : 3;
+constexpr int kLanes = 2, kStoreBits = 3;  // slop_ooo_pkg
+enum Answer { kData, kLater, kRedo };
 
+struct Address {
+  uint64_t page = 0;
+  int offset = 0;                 // bits 11 to 0
+  uint32_t bytes = 0;             // of the aligned 8
+  int Word() const { return offset >> 3; }
+};
 struct Store {
-  bool known = false, has = false;
-  uint64_t addr = 0, data = 0;
-  uint32_t mask = 0;
+  int rob = 0;
+  Address to;
+  uint64_t data = 0;              // the register
+  bool redo = false;              // the load pipe never gives it a page
+  bool known = false, page = false, has = false, told = false, final = false, taken = false;
+  bool sent = false;              // its data were read
+  bool Whole() const { return page && has; }
+  uint64_t Byte(int b) const { return data >> 8 * (b - __builtin_ctz(to.bytes)) & 255; }
 };
-// The stores in the queue. Store n of the program has place n: index
-// n % ENTRIES, lap n / ENTRIES % 2.
-struct Queue {
-  std::deque<Store> list;
-  uint64_t first = 0;            // number of the oldest one
-};
-struct Load {
-  bool valid = false;
-  uint64_t before = 0;           // number of the first store after it
-  uint64_t addr = 0;
-  uint32_t mask = 0;
-};
-struct Answer {
-  bool forward = false, cache = false, wait = false;
-  uint64_t data = 0;
+struct Insn {
+  bool is_store = false;
+  uint64_t n = 0;                 // number of the store; of a load, of the first store behind it
+  Address from;                   // of a load
+  bool done = false;
+  uint64_t asked = 0;             // cycle in which it was sent to M1
 };
 struct Inputs {
-  int add = 0;
-  struct { bool valid; uint64_t n, addr, data; uint32_t mask; } sta[PORTS] = {}, std[PORTS] = {};
-  bool pop = false, flush = false;
-  uint64_t flush_at = 0;
-  Load load[PORTS];
+  bool search = false, is_store = false, leave = false, go = false, flush = false, ready = false;
+  bool data = false;              // data_i counts
+  uint64_t n = 0, go_n = 0, data_n = 0, leave_n = 0;
+  bool leave_store = false;       // else it is the answer to a load
+  Address address;
+  size_t load = 0;                // which one of the window
+  uint64_t ram = 0;               // what it read from the cache
+  Answer answer = kData;
+  int commits = 0;                // so many instructions of the window
 };
 struct Outputs {
-  bool room = false;
-  uint64_t next = 0;
-  Answer load[PORTS];
+  bool found = false;             // a load is in M2
+  bool overlap = false, covers = false;
+  Store by;                       // the store that decides
+  Address address;
+  uint64_t ram = 0, want = 0;     // from the cache; what the program must read
+  size_t load = 0;
+  bool report = false, put = false;
+};
+struct Mix {
+  unsigned busy, stores, pipe, page, data, commit, flush, ready;
+  int addresses, pages;
+  bool in_order;                  // the load pipe takes the oldest one that may start
 };
 
-static uint64_t Place(uint64_t n) { return n % ENTRIES | (n / ENTRIES % 2) << kIndexW; }
+static Vslop_ooo_sq_top* dut;
+// Store n of the program has place n: index n % PLACES, lap n / PLACES % 2.
+static std::deque<Store> stores;  // from store `first` on, the last one taken by the cache too
+static uint64_t first = 0, left = 0;  // left: the oldest one that is not in the cache
+static std::deque<Insn> window;   // in program order, not retired
+static std::map<uint64_t, uint64_t> memory;
+static uint64_t old_key = 0, old_word = 0;  // before the write of the last cycle
+static bool wrote = false;
 
-static Answer Ask(const Queue& q, const Load& ld) {
-  Answer a;
-  if (!ld.valid) return a;
-  bool ok = true;
-  uint32_t found = 0;
-  const size_t older = ld.before - q.first;
-  for (size_t i = 0; i < older; i++) {
-    const Store& s = q.list[i];
-    ok = ok && s.known && (s.has || s.addr != ld.addr || !(s.mask & ld.mask));
+static long forwarded = 0, cached = 0, just_there = 0, just_written = 0, old_ram = 0, part = 0,
+            other_page = 0, no_page = 0, no_data = 0, two_ready = 0, two_final = 0,
+            flushes = 0, flush_commit = 0, flush_put = 0, late = 0, full = 0, all_final = 0,
+            waited = 0, data_first = 0, back_to_back = 0, again = 0, redone = 0;
+
+static uint64_t Place(uint64_t n) { return n % PLACES | (n / PLACES % 2) << kStoreBits; }
+static Store& At(uint64_t n) { return stores[n - first]; }
+static uint64_t Next() { return first + stores.size(); }
+static uint64_t Key(const Address& a) { return a.page << 9 | uint64_t(a.Word()); }
+static uint64_t Word(uint64_t key) {
+  const auto it = memory.find(key);
+  return it != memory.end() ? it->second : key * 0x9E3779B97F4A7C15ULL;
+}
+static uint64_t Spread(uint32_t bytes) {
+  uint64_t v = 0;
+  for (int b = 0; b < 8; b++) if (bytes >> b & 1) v |= 0xFFULL << 8 * b;
+  return v;
+}
+
+// What a load must read, whatever the circuit does.
+static uint64_t MustRead(const Insn& x) {
+  uint64_t v = Word(Key(x.from));
+  for (uint64_t n = left; n < x.n; n++) {
+    const Store& s = At(n);
+    for (int b = 0; b < 8; b++)
+      if (Key(s.to) == Key(x.from) && (s.to.bytes >> b & 1))
+        v = (v & ~(0xFFULL << 8 * b)) | s.Byte(b) << 8 * b;
   }
-  for (int b = 0; b < 8; b++)
-    for (size_t i = older; i-- > 0 && (ld.mask >> b & 1);) {
-      const Store& s = q.list[i];
-      if (!s.known || s.addr != ld.addr || !(s.mask >> b & 1)) continue;
-      found |= 1u << b;
-      a.data |= (s.data >> (8 * b) & 255) << (8 * b);
-      break;
+  return v & Spread(x.from.bytes);
+}
+
+// One cycle of the reference: what the circuit shows, and what it sees, in this
+// cycle. Returns what it must show in the next one.
+static Outputs Step(const Outputs& now, const Inputs& in) {
+  Outputs next;
+  // The oldest store that is ready is told. All others wait for it.
+  uint64_t told = left;
+  while (told < Next() && At(told).told) told++;
+  long ready = 0;
+  for (uint64_t n = told; n < Next(); n++) ready += At(n).Whole();
+  waited += ready > 1;
+
+  uint64_t by = 0;                // the store that decides, and
+  bool was_whole = false;
+  if (in.search && !in.is_store && !in.flush) {
+    next.found = true;
+    next.address = in.address;
+    next.ram = in.ram;
+    next.load = in.load;
+    next.want = MustRead(window[in.load]);
+    int same = 0;
+    for (uint64_t n = first; n < in.n; n++) {
+      const Store& s = At(n);
+      Check("test: older store without address", 0, s.known, 1);
+      if (s.to.Word() != in.address.Word() || !(s.to.bytes & in.address.bytes)) continue;
+      next.overlap = true;
+      by = n;
+      same++;
     }
-  a.forward = ok && found == ld.mask;
-  a.cache = ok && !found;
-  a.wait = !a.forward && !a.cache;
+    if (next.overlap) was_whole = At(by).Whole();
+    if (next.overlap && At(by).taken) {
+      just_written++;
+      old_ram += ((in.ram ^ next.want) & Spread(in.address.bytes)) != 0;
+    }
+  }
+
+  if (now.report) At(told).told = true;
+  const bool page = in.leave && in.leave_store && in.answer == kData;
+  if (!in.flush) {
+    if (in.search && in.is_store) {
+      again += At(in.n).known;
+      data_first += !At(in.n).known && At(in.n).has;
+      At(in.n).known = true;
+    }
+    if (page) At(in.leave_n).page = true;
+    if (in.data) At(in.data_n).has = true;
+    if (in.go) At(in.go_n).sent = true;
+    two_ready += page && in.data && in.leave_n != in.data_n;
+  } else {
+    flushes++;
+    late += in.search + in.leave + in.data + in.go;
+    flush_put += now.put;
+  }
+  if (next.overlap) {
+    next.by = At(by);
+    next.covers = !(in.address.bytes & ~next.by.to.bytes) && next.by.Whole();
+    just_there += next.covers && !was_whole;
+  }
+
+  int finals = 0;
+  for (int i = 0; i < in.commits; i++) {
+    if (window[0].is_store) {
+      At(window[0].n).final = true;
+      finals++;
+    }
+    window.pop_front();
+  }
+  if (next.found) next.load -= size_t(in.commits);
+  two_final += finals == 2;
+  flush_commit += in.flush && finals;
+  if (in.flush) {
+    while (!stores.empty() && !stores.back().final) stores.pop_back();
+    window.clear();
+  }
+  // The cache.
+  if (!stores.empty() && stores.front().taken) {
+    stores.pop_front();
+    first++;
+  }
+  wrote = now.put && in.ready;
+  if (wrote) {
+    Store& s = At(left);
+    old_key = Key(s.to);
+    old_word = Word(old_key);
+    uint64_t v = old_word;
+    for (int b = 0; b < 8; b++)
+      if (s.to.bytes >> b & 1) v = (v & ~(0xFFULL << 8 * b)) | s.Byte(b) << 8 * b;
+    memory[old_key] = v;
+    s.taken = true;
+    left++;
+  }
+  // What the registers show now.
+  next.put = left < Next() && At(left).final;
+  back_to_back += wrote && next.put;
+  told = left;
+  while (told < Next() && At(told).told) told++;
+  next.report = told < Next() && At(told).Whole();
+  return next;
+}
+
+static void Compare(const Outputs& want) {
+  if (want.found) {
+    Check("overlap", 0, dut->overlap_o, want.overlap);
+    if (want.overlap) Check("covers", 0, dut->covers_o, want.covers);
+    const uint64_t mask = Spread(want.address.bytes);
+    if (want.covers) {
+      Check("page", 0, dut->page_o, want.by.to.page);
+      uint64_t v = 0;
+      for (int b = 0; b < 8; b++)
+        if (want.address.bytes >> b & 1) v |= want.by.Byte(b) << 8 * b;
+      Check("data", 0, dut->data_o & mask, v);
+    }
+    // The load pipe: the data, or later.
+    const bool same_page = dut->page_o == want.address.page;
+    const bool done = !dut->overlap_o || (dut->covers_o && same_page);
+    if (done) {
+      Check("load", 0, (dut->overlap_o ? uint64_t(dut->data_o) : want.ram) & mask, want.want);
+      if (want.load < window.size()) window[want.load].done = true;
+    }
+    forwarded += done && dut->overlap_o;
+    cached += done && !dut->overlap_o;
+    if (want.overlap) {
+      part += (want.address.bytes & ~want.by.to.bytes) != 0;
+      other_page += want.covers && !same_page;
+      no_page += !want.by.page;
+      no_data += !want.by.has;
+    }
+  }
+  Check("report", 0, dut->rep_valid_o, want.report);
+  if (want.report) {
+    uint64_t told = left;
+    while (At(told).told) told++;
+    Check("report at", 0, dut->rep_at_o, uint64_t(At(told).rob));
+    Check("report done", 0, dut->rep_done_o, 1);
+    Check("report shut", 0, dut->rep_shut_o, 0);
+    Check("report fail", 0, dut->rep_fail_o, 0);
+  }
+  Check("put", 0, dut->put_valid_o, want.put);
+  if (want.put) {
+    const Store& s = At(left);
+    uint64_t v = 0;
+    for (int b = 0; b < 8; b++) if (s.to.bytes >> b & 1) v |= s.Byte(b) << 8 * b;
+    Check("put address", 0, dut->put_addr_o, Key(s.to));
+    Check("put bytes", 0, dut->put_bytes_o, s.to.bytes);
+    Check("put data", 0, dut->put_data_o & Spread(s.to.bytes), v);
+  }
+  Check("left", 0, dut->left_o, Place(left));
+}
+
+// Addresses that differ in one bit of the offset or of the page.
+static Address NewAddress(const Mix& mix) {
+  static const uint64_t page = rng() >> 20, word = rng() >> 55;
+  const uint64_t k = Rnd(uint64_t(mix.addresses)), p = Rnd(uint64_t(mix.pages));
+  const int size = 1 << Rnd(4);
+  const int at = int(Rnd(8)) & ~(size - 1);
+  Address a;
+  a.page = p ? page ^ uint64_t(1) << (p * 11 + cycle / 256) % 44 : page;
+  a.offset = int(k > 9 ? Rnd(512) : k ? word ^ uint64_t(1) << (k + cycle / 256) % 9 : word) << 3 | at;
+  a.bytes = ((1u << size) - 1) << at;
   return a;
 }
 
-static Outputs Step(Queue* q, const Inputs& in) {
-  Outputs out;
-  for (int p = 0; p < PORTS; p++) out.load[p] = Ask(*q, in.load[p]);
-  const size_t before = q->list.size();
-  for (int p = 0; p < PORTS; p++) {
-    if (in.sta[p].valid) {
-      Store& s = q->list[in.sta[p].n - q->first];
-      s.known = true;
-      s.addr = in.sta[p].addr;
-      s.mask = in.sta[p].mask;
+static void Rename(const Mix& mix) {
+  static int rob = 0;
+  for (int l = 0; l < kLanes && Percent(mix.busy) && window.size() < 24; l++) {
+    Insn x;
+    x.is_store = Percent(mix.stores);
+    x.n = Next();
+    if (x.is_store) {
+      if (Next() - left == PLACES) { full++; break; }
+      Store s;
+      s.rob = rob;
+      s.to = NewAddress(mix);
+      s.data = rng();
+      s.redo = Percent(3);
+      if (s.redo && Rnd(2)) s.to.bytes = 0xFEu << Rnd(7) & 255;  // misaligned
+      stores.push_back(s);
+    } else {
+      x.from = NewAddress(mix);
     }
-    if (in.std[p].valid) {
-      Store& s = q->list[in.std[p].n - q->first];
-      s.has = true;
-      s.data = in.std[p].data;
-    }
+    rob = (rob + 1) % 32;
+    window.push_back(x);
   }
-  if (in.flush) q->list.resize(in.flush_at - q->first);
-  else q->list.resize(before + size_t(in.add));
-  out.next = Place(q->first + q->list.size());
-  // The place that a pop frees counts one cycle later.
-  out.room = !in.flush && before + size_t(in.add) + LANES <= ENTRIES;
-  if (in.pop) {
-    q->list.pop_front();
-    q->first++;
-  }
-  return out;
 }
 
-struct Mix {
-  unsigned add, address, data, pop, flush, load;
-  int addresses;
-};
-
-// Addresses that differ in one bit, any of the 53.
-static uint64_t Address(const Mix& mix) {
-  static const uint64_t base = rng() >> (64 - kAddrW);
-  const uint64_t k = Rnd(uint64_t(mix.addresses));
-  return k == 0 ? base : base ^ uint64_t(1) << (k * 7 + cycle / 256) % kAddrW;
-}
-// 1, 2, 4 or 8 bytes, most of them aligned, cut at the end of the word.
-static uint32_t Mask() {
-  const int size = 1 << Rnd(4);
-  const int at = int(Rnd(8)) & (Percent(80) ? ~(size - 1) : ~0);
-  return ((1u << size) - 1) << at & 255;
-}
-
-static Inputs NextInputs(const Queue& q, const Mix& mix, bool room) {
+// What the neighbours say after they saw the outputs of this cycle. The circuit
+// sees it in the next one, and in this one what they said last.
+static Inputs NextInputs(const Mix& mix, const Inputs& last) {
   Inputs in;
-  if (room && Percent(mix.add)) in.add = int(Rnd(LANES + 1));
-  // Addresses and data come in any order, also for stores that a flush
-  // drops in the same cycle.
-  for (int p = 0; p < PORTS; p++)
-    for (int what = 0; what < 2; what++) {
-      auto& w = what ? in.std[p] : in.sta[p];
-      if (!Percent(what ? mix.data : mix.address)) continue;
-      std::vector<uint64_t> todo;
-      for (size_t i = 0; i < q.list.size(); i++) {
-        const uint64_t n = q.first + i;
-        if (what ? q.list[i].has : q.list[i].known) continue;
-        if (p && (what ? in.std[0] : in.sta[0]).valid && (what ? in.std[0] : in.sta[0]).n == n) continue;
-        todo.push_back(n);
+  in.ready = Percent(mix.ready);
+  all_final += Next() - left == PLACES && At(Next() - 1).final;
+
+  // Commit, in order, a store as soon as one cycle after its report.
+  while (in.commits < kLanes && size_t(in.commits) < window.size() && Percent(mix.commit)) {
+    const Insn& x = window[size_t(in.commits)];
+    if (!(x.is_store ? At(x.n).told : x.done)) break;
+    in.commits++;
+  }
+
+  // M2 of what was in M1.
+  if (last.search && !last.flush) {
+    in.leave = true;
+    in.leave_store = last.is_store;
+    in.leave_n = last.n;
+    in.answer = !last.is_store ? Answer(Rnd(3)) : At(last.n).redo ? kRedo : Percent(mix.page) ? kData : kLater;
+  }
+  // The data of the register that was read in the last cycle.
+  if (last.go && !last.flush) {
+    in.data = true;
+    in.data_n = last.go_n;
+  }
+  uint64_t n = left;
+  while (n < Next() && At(n).sent) n++;
+  if (n < Next() && Percent(mix.data)) {
+    in.go = true;
+    in.go_n = n;
+  }
+
+  // M1: a store until it has its page, a load behind stores that were there.
+  if (Percent(mix.pipe)) {
+    std::vector<size_t> may;
+    bool known = true;
+    for (size_t i = 0; i < window.size(); i++) {
+      const Insn& x = window[i];
+      const bool in_m2 = in.leave && in.leave_store && in.leave_n == x.n;
+      if (x.is_store) {
+        const Store& s = At(x.n);
+        if (!s.page && !in_m2 && !(s.redo && s.known)) may.push_back(i);
+        known = known && s.known;
+      } else if (!x.done && known && cycle >= x.asked + 2) {
+        may.push_back(i);
       }
-      if (todo.empty()) continue;
-      w.valid = true;
-      w.n = todo[Rnd(todo.size())];
-      w.addr = Address(mix);
-      w.mask = Mask();
-      w.data = rng();
     }
-  const size_t size = q.list.size();
-  in.pop = size && q.list[0].known && q.list[0].has && Percent(mix.pop);
-  if (Percent(mix.flush)) {
-    in.flush = true;
-    in.flush_at = q.first + in.pop + Rnd(size - in.pop + 1);
+    if (!may.empty()) {
+      const size_t i = may[mix.in_order || Rnd(2) ? 0 : Rnd(may.size())];
+      Insn& x = window[i];
+      x.asked = cycle;
+      in.search = true;
+      in.is_store = x.is_store;
+      in.n = x.n;
+      in.address = x.is_store ? At(x.n).to : x.from;
+      in.load = i;
+      // The cache read its RAM one cycle before M1, just before a write.
+      const uint64_t key = Key(in.address);
+      in.ram = wrote && key == old_key ? old_word : Word(key);
+    }
   }
-  for (Load& ld : in.load) {
-    ld.valid = Percent(mix.load);
-    ld.before = q.first + (Percent(50) ? size : Rnd(size + 1));
-    ld.addr = Address(mix);
-    ld.mask = Mask();
-  }
+
+  // The oldest one has to be done again: nothing else helps.
+  const bool stuck = !window.empty() && window[0].is_store && At(window[0].n).redo &&
+                     At(window[0].n).known;
+  redone += stuck;
+  in.flush = stuck || Percent(mix.flush);
   return in;
 }
 
-static void Drive(Vslop_ooo_sq_top* dut, const Inputs& in) {
-  dut->add_i = 1u << in.add;
-  dut->pop_i = in.pop;
-  dut->flush_i = in.flush;
-  dut->flush_at_i = in.flush ? Place(in.flush_at) : Rnd(2 * ENTRIES);
-  for (int p = 0; p < PORTS; p++) {
-    Put(dut->sta_valid_i, p, 1, in.sta[p].valid);
-    Put(dut->sta_at_i, p * kIndexW, kIndexW, in.sta[p].n % ENTRIES);
-    Put(dut->sta_addr_i, p * kAddrW, kAddrW, in.sta[p].addr);
-    Put(dut->sta_mask_i, p * 8, 8, in.sta[p].mask);
-    Put(dut->std_valid_i, p, 1, in.std[p].valid);
-    Put(dut->std_at_i, p * kIndexW, kIndexW, in.std[p].n % ENTRIES);
-    Put(dut->std_data_i, p * 64, 64, in.std[p].data);
-    Put(dut->ld_valid_i, p, 1, in.load[p].valid);
-    Put(dut->ld_at_i, p * (kIndexW + 1), kIndexW + 1, Place(in.load[p].before));
-    Put(dut->ld_addr_i, p * kAddrW, kAddrW, in.load[p].addr);
-    Put(dut->ld_mask_i, p * 8, 8, in.load[p].mask);
+static void Drive(const Inputs& in) {
+  dut->search_valid_i = in.search;
+  dut->search_is_store_i = in.search ? in.is_store : Rnd(2);
+  dut->search_store_i = in.search ? CData(Place(in.n)) : CData(Rnd(16));
+  dut->search_rob_i = in.search && in.is_store ? CData(At(in.n).rob | int(Rnd(2)) << 5) : CData(Rnd(64));
+  dut->search_offset_i = in.search ? SData(in.address.offset) : SData(Rnd(4096));
+  dut->search_bytes_i = in.search ? CData(in.address.bytes) : CData(Rnd(256));
+  dut->leave_valid_i = in.leave;
+  dut->leave_answer_i = in.leave ? CData(in.answer) : CData(Rnd(3));
+  dut->leave_page_i = in.leave && in.leave_store && in.answer == kData ? At(in.leave_n).to.page : rng() >> 20;
+  dut->go_valid_i = in.go;
+  dut->go_store_i = in.go ? CData(Place(in.go_n)) : CData(Rnd(16));
+  dut->data_i = in.data ? At(in.data_n).data : rng();
+  // Who retires, in any lanes. The other lane says anything but valid.
+  int lane = in.commits < kLanes ? int(Rnd(2)) : 0;
+  for (int l = 0; l < kLanes; l++) {
+    const int i = l - lane;
+    const bool valid = i >= 0 && i < in.commits;
+    Put(dut->com_valid_i, l, 1, valid);
+    Put(dut->com_is_store_i, l, 1, valid ? window[size_t(i)].is_store : Rnd(2));
   }
+  dut->flush_i = in.flush;
+  dut->put_ready_i = in.ready;
 }
 
 int main(int argc, char** argv) {
   VerilatedContext context;
   context.commandArgs(argc, argv);
-  auto* dut = new Vslop_ooo_sq_top{&context};
+  dut = new Vslop_ooo_sq_top{&context};
   const Mix mixes[] = {
-      {50, 80, 80, 60, 3, 100, 4},    // everything
-      {100, 95, 95, 95, 0, 100, 60},  // full speed
-      {100, 90, 90, 20, 2, 100, 2},   // full, almost all to one address
-      {80, 40, 90, 50, 2, 100, 3},    // addresses come late
-      {80, 95, 40, 50, 2, 100, 3},    // data comes late
-      {90, 90, 90, 40, 20, 100, 5},   // many flushes
+      {70, 50, 90, 80, 80, 80, 3, 60, 3, 2, false},      // everything
+      {100, 50, 100, 100, 100, 100, 0, 100, 60, 2, true},  // full speed
+      {100, 100, 100, 100, 100, 100, 0, 100, 60, 2, true},  // the same with stores alone
+      {100, 60, 100, 95, 95, 90, 1, 15, 2, 1, false},    // the cache is slow: full
+      {100, 50, 100, 30, 95, 90, 1, 60, 2, 1, false},    // pages come late
+      {100, 50, 100, 95, 30, 90, 1, 60, 2, 1, false},    // data come late
+      {100, 50, 100, 95, 95, 90, 1, 60, 1, 3, false},    // one offset, three pages
+      {100, 60, 100, 95, 95, 90, 40, 60, 2, 1, false},   // a flush all the time
   };
-  long forward = 0, cache = 0, wait = 0, joined = 0, flushes = 0, full = 0;
   for (const Mix& mix : mixes) {
     dut->rst_ni = 0;
-    Drive(dut, {});
+    Drive({});
     Clock(dut);
     Clock(dut);
     dut->rst_ni = 1;
-    Clock(dut);
-    Clock(dut);
-    Queue q;
-    Outputs want;
-    want.room = true;
-    for (int i = 0; i < 25000; i++) {
-      const Inputs in = NextInputs(q, mix, want.room);
-      Drive(dut, in);
-      Clock(dut);                     // now they are in the input registers
-      if (i > 0) {
-        Check("room", 0, dut->room_o, want.room);
-        Check("next", 0, dut->next_o, want.next);
-        for (int p = 0; p < PORTS; p++) {
-          const Answer& a = want.load[p];
-          Check("forward", p, Get(dut->ld_forward_o, p, 1), a.forward);
-          Check("cache", p, Get(dut->ld_cache_o, p, 1), a.cache);
-          Check("wait", p, Get(dut->ld_wait_o, p, 1), a.wait);
-          if (a.forward) Check("data", p, Get(dut->ld_data_o, p * 64, 64), a.data);
-          forward += a.forward;
-          cache += a.cache;
-          wait += a.wait;
-        }
-      }
-      // Loads that no single store covers.
-      for (const Load& ld : in.load) {
-        const Answer a = Ask(q, ld);
-        bool one = false;
-        for (size_t s = 0; s < ld.before - q.first; s++)
-          one = one || (q.list[s].addr == ld.addr && (q.list[s].mask & ld.mask) == ld.mask);
-        joined += a.forward && !one;
-      }
-      want = Step(&q, in);
-      flushes += in.flush;
-      full += !want.room && !in.flush;
+    stores.clear();
+    window.clear();
+    first = left = 0;
+    wrote = false;
+    Inputs in;
+    Outputs now;
+    for (int i = 0; i < 40000; i++) {
+      Compare(now);
+      if (!in.flush) Rename(mix);
+      const Outputs next = Step(now, in);
+      const Inputs then = NextInputs(mix, in);
+      Drive(then);
+      Clock(dut);
+      in = then;
+      now = next;
     }
   }
-  Happened("loads forwarded", forward);
-  Happened("of them from several stores", joined);
-  Happened("loads sent to the cache", cache);
-  Happened("loads that wait", wait);
+  Happened("loads that got the data of a store", forwarded);
+  Happened("of them, page or data came just in time", just_there);
+  Happened("loads that found a store which went to the cache one cycle before", just_written);
+  Happened("of them, too late for the RAM of the cache", old_ram);
+  Happened("loads from the cache", cached);
+  Happened("loads that wait: the store has only a part", part);
+  Happened("  the store is in another page", other_page);
+  Happened("  the store has no page yet", no_page);
+  Happened("  the store has no data yet", no_data);
+  Happened("stores whose data came before the address", data_first);
+  Happened("stores that asked for their page again", again);
+  Happened("times two stores were complete in the same cycle", two_ready);
+  Happened("times a complete store waited for the report of an older one", waited);
+  Happened("times two stores retired together", two_final);
+  Happened("writes in two cycles after each other", back_to_back);
+  Happened("times without a free place", full);
+  Happened("cycles with every place final", all_final);
   Happened("flushes", flushes);
-  Happened("cycles without room", full);
+  Happened("of them, with a store that retires", flush_commit);
+  Happened("of them, with a store on its way to the cache", flush_put);
+  Happened("of them, because a store has to be done again", redone);
+  Happened("words of the others in the cycle of a flush", late);
   return Finish(dut, "store queue");
 }
