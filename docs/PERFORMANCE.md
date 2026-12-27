@@ -157,6 +157,7 @@ memory, same binary throughout. Release notes quote this table.
 | Pipelined crypto unit (#207) | 5,219,307 | 3.83 | 0.996x | 2.75x |
 | Smaller carry-less multiply (#209) | 5,312,743 | 3.76 | 0.982x | 2.70x |
 | Branches guessed from the ones before them (#180) | 5,095,855 | 3.92 | 1.043x | 2.81x |
+| Indirect jumps guessed, return stack of 8 (#182) | 5,082,976 | 3.93 | 1.003x | 2.82x |
 
 #207 and #209 are losses, accepted for a smaller core. GCC 16 computes
 CoreMark's checksum with `clmul`. Since #207 the next instruction waits one
@@ -364,7 +365,7 @@ These counters are not exclusive. They count raw events or busy cycles:
 |---|---|
 | Totals | `cycles`, `instret` |
 | Retired by class | `ret_alu`, `ret_load` (incl. FP loads), `ret_store`, `ret_amo` (incl. LR/SC), `ret_branch`, `ret_jal`, `ret_jalr`, `ret_mul`, `ret_div`, `ret_fp` (FPU ops), `ret_vec`, `ret_vls`, `ret_vset`, `ret_csr`, `ret_fence` (FENCE, FENCE.I), `ret_system` (xRET, WFI, SFENCE); `ret_rvc` = compressed, any class |
-| Branches and redirects | `br_taken` (taken branches), `br_miss` (branches predicted the wrong way), `jal_redir`, `jalr_redir` (jumps that EX had to redirect: with the predictor, #57, mostly indirect jumps), `xret_flush`, `fencei_flush`, `sfence_flush`; `squash_id`, `squash_if` = valid wrong-path instructions squashed |
+| Branches and redirects | `br_taken` (taken branches), `br_miss` (branches predicted the wrong way), `jal_redir`, `jalr_redir` (jumps that EX had to redirect: returns and other indirect jumps that the core guessed wrong or not at all), `xret_flush`, `fencei_flush`, `sfence_flush`; `squash_id`, `squash_if` = valid wrong-path instructions squashed |
 | Traps | `trap_exc`, `trap_irq` |
 | Stall/busy cycles | `loaduse_cyc`, `muldiv_busy`, `fpu_busy` (scalar FP), `vec_busy`, `vec_ex_stall`, `vls_cyc`, `fetch_stall_cyc`, `itlb_cyc`, `dtlb_cyc`, `mem_stall_cyc` |
 | I$ (fetch port) | `ic_access` (requests accepted), `ic_miss`, `ic_unc` (uncached), `ic_miss_cyc` (cycles with a miss outstanding) |

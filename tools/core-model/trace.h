@@ -67,6 +67,9 @@ struct Trace {
 };
 
 Inst Decode(uint64_t pc, uint32_t insn);
+inline bool Jumps(const Inst& x) {  // the code goes on somewhere else, without a trap
+  return x.cls == kJal || x.cls == kJalr || (x.cls == kBranch && x.taken);
+}
 int64_t ImmOf(uint32_t insn);       // offset of a load or store
 int64_t BranchOffset(uint32_t insn);
 int DivCycles(uint32_t insn, uint64_t a, uint64_t b);

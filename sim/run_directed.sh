@@ -218,6 +218,10 @@ run hpm hpm_directed.bin
 # Branch history across traps, interrupts and restarts of fetch. The small
 # tables of the ASIC builds (slop_cache_pkg, BPRED_IW) cannot learn it.
 case $TAG in fakeram45|sky130|vendor) ;; *) run bpred bpred_directed.bin 3000000 ;; esac
+# Calls 8 and 12 deep with traps in between. The ASIC builds have the return
+# stack but no tables for other indirect jumps (JPRED_IW).
+run return_stack return_stack_directed.bin 3000000
+case $TAG in fakeram45|sky130|vendor) ;; *) run jpred jpred_directed.bin 3000000 ;; esac
 # Machine timer interrupt across a short csrsi/csrci MIE window (every
 # offset).
 for o in $(seq 300 380); do
