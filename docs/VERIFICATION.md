@@ -32,7 +32,7 @@ Its summary page lists the jobs with their times.
 |---|---|
 | `Linux boot` (default, fpga) | Linux 6.12 does not reach `SLOP_LINUX_BOOT_OK`, or the console shows an oops, a warning, or a driver or initcall that failed (`BAD` in `sim/run_linux_boot.sh` has the exact patterns; four initcalls for hardware the SoC does not have are expected to fail). The kernel comes from the release named in the workflow, the device tree from the branch |
 | `ACT` (one job per shard) | a test outside `waivers.txt` fails, a generated test did not run, or a listed suite has no test. Each shard runs on both cores |
-| `directed` | a directed test fails. Four jobs: caches on with random bus timing and caches off, each on the default core and on the FPGA version |
+| `directed` | a directed test fails. Five jobs: caches on with random bus timing and caches off, each on the default core and on the FPGA version; and `core-xinit`, where every register and input that nobody sets starts with a random value |
 
 `sw/act4-core/suites.txt` lists the ACT suites and their shards; to test
 one more extension, add it there. The generated ELFs are cached until

@@ -881,7 +881,7 @@ $(BUILD)/core_tb_xinit: $(ROOT)/tb/cpp/core_tb.cpp $(ROOT)/tb/cpp/mbus_model.h $
 
 core-xinit: $(BUILD)/core_tb_xinit $(addprefix $(BUILD)/,$(addsuffix .bin,$(TESTS)))
 	for s in 1 3; do \
-	  CORE_TB=./core_tb_xinit bash $(ROOT)/sim/run_directed.sh xinit$$s $(CORE_RAND_ARGS) \
+	  CORE_TB=./core_tb_xinit JOBS=$(CORE_JOBS) bash $(ROOT)/sim/run_directed_par.sh xinit$$s $(CORE_RAND_ARGS) \
 	    +verilator+rand+reset+2 +verilator+seed+$$s || exit 1; \
 	done
 

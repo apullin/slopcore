@@ -273,6 +273,7 @@ int main(int argc, char** argv) {
 
   dut->clk_i = 0;
   dut->rst_ni = 0;
+  dut->rst_soon_i = 0;
   dut->boot_pc_i = boot_pc;
   dut->cache_en_i = cache_en ? 1 : 0;
   dut->bus_req_ready_i = 0;
