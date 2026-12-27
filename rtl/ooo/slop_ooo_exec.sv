@@ -62,30 +62,28 @@ module slop_ooo_exec import slop_ooo_pkg::*; #(
   always_comb
     for (int l = 0; l < LANES; l++)
       for (int s = 0; s < 2; s++) begin
-        logic [63:0]   early;
-        logic          written;   // in this cycle
-        logic          imm;
+        logic [63:0]   early;     // everything but the ALUs of this cycle
+        logic          none, imm; // no register, or the immediate instead
+        logic          written;   // it is written in this cycle
         logic          now;       // it is the result of ALU number who
         logic [NW-1:0] who;
         imm = (s == 1) && use_imm_i[l];
-        early = '0;
-        written = 1'b0;
-        for (int w = 0; w < WRITES; w++)
-          if (same(waddr[w], src_i[l][s])) begin
-            early |= wdata[w];
-            written = 1'b1;
-          end
-        if (!written) early = from_regs[l][s];
-        if (src_i[l][s] == '0) early = '0;
-        if (imm) early = {{32{imm_i[l][31]}}, imm_i[l]};
+        none = imm || (src_i[l][s] == '0);
         now = 1'b0;
         who = '0;
         for (int k = 0; k < NEAR; k++)
-          if (same(dst_q[l/NEAR*NEAR+k], src_i[l][s]) && (src_i[l][s] != '0) && !imm) begin
+          if (same(dst_q[l/NEAR*NEAR+k], src_i[l][s]) && !none) begin
             now = 1'b1;
             who |= NW'(k);
           end
-        if (now) early = '0;
+        early = imm ? {{32{imm_i[l][31]}}, imm_i[l]} : '0;
+        written = 1'b0;
+        for (int w = 0; w < WRITES; w++)
+          if (same(waddr[w], src_i[l][s]) && !none) begin
+            early |= wdata[w];
+            written = 1'b1;
+          end
+        if (!(none || now || written)) early |= from_regs[l][s];
         // The last multiplexer: nothing after it but the register.
         opnd_d[l][s] = early | ({64{now}} & result[l/NEAR*NEAR + int'(who)]);
       end

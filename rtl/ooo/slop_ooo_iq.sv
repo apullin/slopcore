@@ -5,10 +5,11 @@
 //   ready  ->  pick the oldest LANES  ->  who waited for them?  ->  ready
 //
 // An operand does not wait for a register number but for a place in the
-// queue (from_q): "was my place picked?" is one multiplexer, and no number
-// has to be read and compared in the loop. Results from outside (loads,
-// multiplies, the other pair of lanes) come with their register number
-// and do take the compare, but they start at a register.
+// queue (waits_q), so the pick itself wakes it and no number has to be
+// read and compared in the loop. "Nothing left to wait for" is a wide AND
+// and uses a carry chain, the fastest one an FPGA has. Results from outside (loads, multiplies,
+// the other pair of lanes) come with their register number and do take
+// the compare, but they start at a register.
 //
 //   ins_*     a group from rename, lane 0 first in the program. Only
 //             when room_o is set
@@ -51,14 +52,13 @@ module slop_ooo_iq #(
     output logic [LANES-1:0][DATA_W-1:0]       pick_data_o
 );
   localparam int N = ENTRIES;
-  localparam int IW = $clog2(N);
+  localparam int LW = $clog2(LANES);
 
   logic [N-1:0]                 valid_q, branch_q;
   logic [N-1:0]                 ready_q, ready_br_q;  // others, branches
   logic [N-1:0][N-1:0]          older_q;   // [i][j]: j came before i
-  logic [N-1:0][1:0]            wait_q;    // operand s waits for an instruction
-  logic [N-1:0][1:0][IW-1:0]    from_q;    // in this entry
-  logic [N-1:0][1:0]            out_q;     // or for a result from outside
+  logic [N-1:0][1:0][N-1:0]     waits_q;   // [i][s][j]: operand s waits for entry j
+  logic [N-1:0][1:0]            out_q;     // it waits for a result from outside
   logic [N-1:0][1:0][TAG_W-1:0] src_q;
   logic [N-1:0][TAG_W-1:0]      dst_q;
   logic [N-1:0][BRANCHES-1:0]   mask_q;
@@ -73,9 +73,18 @@ module slop_ooo_iq #(
     for (int k = 0; k < WAKES; k++) woken |= same(r, w[k]);
   endfunction
 
-  function automatic logic [IW-1:0] number(input logic [N-1:0] one_hot);
-    number = '0;
-    for (int i = 0; i < N; i++) if (one_hot[i]) number |= IW'(i);
+  // Bit g: none of the entries 3g to 3g+2 is waited for, unless it is
+  // picked now. Six inputs, one LUT.
+  localparam int G = (N + 2) / 3;
+  function automatic logic [G-1:0] over(input logic [N-1:0] waits, input logic [N-1:0] picked);
+    over = '1;
+    for (int j = 0; j < N; j++) if (waits[j] && !picked[j]) over[j/3] = 1'b0;
+  endfunction
+  // All bits set, with a carry chain.
+  localparam int AW = 2 * G + 4;
+  function automatic logic all(input logic [AW-1:0] v);
+    logic [AW-1:0] unused;
+    {all, unused} = {1'b0, v} + (AW+1)'(1);
   endfunction
 
   // ---- Pick: lane k takes the one with k older ones that start ----
@@ -105,6 +114,7 @@ module slop_ooo_iq #(
   logic [LANES-1:0][N-1:0] place;    // one-hot, 0 if nothing comes in
   logic [LANES-1:0][N-1:0] earlier;  // those of the lanes before this one
   logic [N-1:0]            fresh;    // filled in this cycle
+  logic [N-1:0][LW-1:0]    lane_of;  // by this lane
   for (genvar l = 0; l < LANES; l++) begin : g_place
     for (genvar i = 0; i < N; i++) begin : g_entry
       logic [N-1:0] nearer;          // free places nearer to this lane's end
@@ -126,55 +136,56 @@ module slop_ooo_iq #(
       earlier[l] = fresh;
       fresh |= place[l];
     end
+    lane_of = '0;
+    for (int i = 0; i < N; i++)
+      for (int l = 0; l < LANES; l++) if (place[l][i]) lane_of[i] |= LW'(l);
   end
 
   // ---- What the new ones wait for ----
-  logic [LANES-1:0][1:0]         new_wait;   // for an entry that is not picked now
-  logic [LANES-1:0][1:0][IW-1:0] new_from;
-  logic [LANES-1:0][1:0]         new_out;    // for a result from outside
-  logic [LANES-1:0]              new_ready;
+  logic [LANES-1:0][1:0][N-1:0] match;       // the operand comes from entry j
+  logic [LANES-1:0][1:0][N-1:0] new_waits;   // the same less the ones picked now,
+                                             // or from an earlier lane
+  logic [LANES-1:0][1:0]        new_out;     // or from outside
+  logic [LANES-1:0]             new_ready;
   always_comb begin
     for (int l = 0; l < LANES; l++) begin
-      new_ready[l] = 1'b1;
+      logic [1:0] lane;
       for (int s = 0; s < 2; s++) begin
         logic [TAG_W-1:0] r;
-        logic [N-1:0]     match;
-        logic             lane;      // it comes from an earlier lane
         r = ins_src_i[l][s];
-        for (int j = 0; j < N; j++) match[j] = valid_q[j] && same(dst_q[j], r) && (r != '0);
-        lane = 1'b0;
-        new_from[l][s] = number(match);
-        new_wait[l][s] = |match && !grant[number(match)];
+        for (int j = 0; j < N; j++) match[l][s][j] = valid_q[j] && same(dst_q[j], r) && (r != '0);
+        new_waits[l][s] = match[l][s] & ~grant;
+        lane[s] = 1'b0;
         for (int m = 0; m < l; m++)
-          if (same(ins_dst_i[m], r) && ins_valid_i[m] && (r != '0)) begin
-            lane = 1'b1;
-            new_from[l][s] = number(place[m]);
+          if (same(ins_dst_i[m], r) && (r != '0)) begin
+            lane[s] |= ins_valid_i[m];
+            new_waits[l][s] |= place[m];
           end
         // The register may still be busy for its last owner, who was dropped.
-        new_out[l][s] = busy_q[r] && !woken(r, wake_dst_i) && !lane;
+        new_out[l][s] = busy_q[r] && !woken(r, wake_dst_i) && !lane[s];
         for (int a = 0; a < AWAY; a++) new_out[l][s] |= same(away_dst_i[a], r) && (r != '0);
-        new_wait[l][s] |= lane;
-        new_ready[l] &= !new_wait[l][s] && !new_out[l][s];
       end
+      new_ready[l] = all({~lane, ~new_out[l], over(match[l][0], grant), over(match[l][1], grant)});
     end
   end
 
   // ---- Next state ----
-  logic [N-1:0] killed, valid_d, ready_d, branch_d;
+  logic [N-1:0]      killed, valid_d, branch_d;
+  logic [1:0][N-1:0] stay, ready_d;    // [1]: branches, [0]: others
   always_comb begin
     for (int i = 0; i < N; i++) begin
-      killed[i] = |(flush_i & (mask_q[i] | {BRANCHES{fresh[i]}}));
-      valid_d[i] = ((valid_q[i] && !grant[i]) || fresh[i]) && !killed[i];
-      branch_d[i] = branch_q[i];
-      ready_d[i] = valid_q[i];
-      for (int s = 0; s < 2; s++)
-        ready_d[i] &= !(wait_q[i][s] && !grant[from_q[i][s]]) &&
-                      !(out_q[i][s] && !woken(src_q[i][s], wake_dst_i));
-      for (int l = 0; l < LANES; l++) begin
-        ready_d[i] |= place[l][i] && new_ready[l];
-        if (place[l][i]) branch_d[i] = ins_branch_i[l];
+      logic [1:0] here;
+      killed[i] = |(flush_i & mask_q[i]);
+      valid_d[i] = (valid_q[i] && !grant[i] && !killed[i]) || (fresh[i] && (flush_i == '0));
+      branch_d[i] = fresh[i] ? ins_branch_i[lane_of[i]] : branch_q[i];
+      for (int s = 0; s < 2; s++) here[s] = !out_q[i][s] || woken(src_q[i][s], wake_dst_i);
+      for (int b = 0; b < 2; b++) begin
+        // The new ones join behind the chains, in one LUT for each entry.
+        stay[b][i] = all({here, !grant[i], valid_q[i] && !killed[i] && (branch_q[i] == b[0]),
+                          over(waits_q[i][0], grant), over(waits_q[i][1], grant)});
+        ready_d[b][i] = stay[b][i] || (fresh[i] && (branch_d[i] == b[0]) && (flush_i == '0) &&
+                                       new_ready[lane_of[i]]);
       end
-      ready_d[i] &= !grant[i] && !killed[i];
     end
   end
 
@@ -210,8 +221,8 @@ module slop_ooo_iq #(
       room_o     <= 1'b0;
     end else begin
       valid_q    <= valid_d;
-      ready_q    <= ready_d & ~branch_d;
-      ready_br_q <= ready_d & branch_d;
+      ready_q    <= ready_d[0];
+      ready_br_q <= ready_d[1];
       room_o     <= |(start & enough);
       for (int r = 1; r < 2**TAG_W; r++) begin
         if (woken(TAG_W'(r), wake_dst_i)) busy_q[r] <= 1'b0;
@@ -227,23 +238,21 @@ module slop_ooo_iq #(
     branch_q <= branch_d;
     for (int i = 0; i < N; i++) begin
       for (int s = 0; s < 2; s++) begin
-        if (grant[from_q[i][s]]) wait_q[i][s] <= 1'b0;
+        waits_q[i][s] <= waits_q[i][s] & ~grant;
         if (woken(src_q[i][s], wake_dst_i)) out_q[i][s] <= 1'b0;
       end
       for (int j = 0; j < N; j++)
         if (fresh[j]) older_q[i][j] <= 1'b0;
       mask_q[i] <= mask_q[i] & ~resolve_i;
-      for (int l = 0; l < LANES; l++)
-        if (place[l][i]) begin
-          wait_q[i]  <= new_wait[l];
-          from_q[i]  <= new_from[l];
-          out_q[i]   <= new_out[l];
-          for (int j = 0; j < N; j++) older_q[i][j] <= (j != i) && (valid_q[j] || earlier[l][j]);
-          src_q[i]   <= ins_src_i[l];
-          dst_q[i]   <= ins_dst_i[l];
-          mask_q[i]  <= ins_mask_i[l] & ~resolve_i;
-          data_q[i]  <= ins_data_i[l];
-        end
+      if (fresh[i]) begin
+        waits_q[i] <= new_waits[lane_of[i]];
+        out_q[i]   <= new_out[lane_of[i]];
+        older_q[i] <= valid_q | earlier[lane_of[i]];
+        src_q[i]   <= ins_src_i[lane_of[i]];
+        dst_q[i]   <= ins_dst_i[lane_of[i]];
+        mask_q[i]  <= ins_mask_i[lane_of[i]] & ~resolve_i;
+        data_q[i]  <= ins_data_i[lane_of[i]];
+      end
     end
   end
 

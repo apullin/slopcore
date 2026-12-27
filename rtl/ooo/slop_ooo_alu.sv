@@ -18,8 +18,10 @@ module slop_ooo_alu import slop_ooo_pkg::*; (
   logic [63:0] x, sum;
   logic        less, unused;
   always_comb begin
-    x = {a_i[63:32] & {32{!c_i.uw}}, a_i[31:0]};
-    x = x << c_i.scale;
+    // First the shift, then what uw clears: that fits into the LUTs of the
+    // carry chain.
+    x = a_i << c_i.scale;
+    for (int i = 32; i < 64; i++) x[i] &= !c_i.uw || (i - 32 < int'(c_i.scale));
     // One carry chain for all: the lowest bit brings in the carry, and one
     // more bit on top (the sign) makes the comparison its last sum bit.
     {less, sum, unused} = {a_i[63] && !c_i.unsigned_, x, 1'b1} +

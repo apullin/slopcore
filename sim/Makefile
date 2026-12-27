@@ -394,11 +394,21 @@ ooo_$(1): $(BUILD)/ooo_$(1)_tb
 ooo-lint_$(1):
 	$(VERILATOR) --lint-only -Wall -Wno-DECLFILENAME --top-module slop_ooo_$(2)_top \
 	  $(addprefix -G,$(OOO_$(1))) $(addprefix $(OOO_RTL)/,$(OOO_FILES_$(2)))
+ooo-list_$(1):
+	@echo $(1) slop_ooo_$(2)_top $(OOO_$(1)) $(addprefix rtl/ooo/,$(OOO_FILES_$(2)))
+ooo-levels_$(1):
+	@printf '%-9s' $(1)
+	@cd $(ROOT) && scripts/ooo_levels.py slop_ooo_$(2)_top $(OOO_$(1)) \
+	  $(addprefix rtl/ooo/,$(OOO_FILES_$(2)))
 endef
 $(foreach s,$(OOO_SIZES),$(eval $(call OOO_RULE,$(s),$(firstword $(subst _, ,$(s))))))
 ooo: $(addprefix ooo_,$(OOO_SIZES))
 ooo-lint: $(addprefix ooo-lint_,$(OOO_SIZES))
-.PHONY: ooo ooo-lint
+# For fpga/scripts/ooo_clock.tcl: size, top module, parameters, files.
+ooo-list: $(addprefix ooo-list_,$(OOO_SIZES))
+# LUT levels and sizes with Yosys. Slow: see docs/OOO_CIRCUITS.md.
+ooo-levels: $(addprefix ooo-levels_,$(OOO_SIZES))
+.PHONY: ooo ooo-lint ooo-list ooo-levels
 all: ooo
 
 ## ---- RVC decompressor unit test --------------------------------------------
