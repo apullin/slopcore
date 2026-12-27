@@ -105,7 +105,7 @@ TESTS    := rv64i_directed rv64m_directed md_directed md_irq_directed md_kill_di
         core-mdcomb srammacro directed-bins \
         axibridge fpgatop-quick fpgatop-f2-quick fpgatop fpgatop-rvtests fpgatop-hello \
         fpgaocl-quick fpgaocl examples examples-bins crypto-header fpgatop-examples fpgatop-f2-examples \
-        crypto-lib crypto-lib-files crypto-lib-secrets
+        crypto-lib crypto-lib-files crypto-lib-secrets $(addprefix crypto-lib-trace-,0 1 2 3)
 all: alu muldiv muldiv_mc decoder regfile csr plic mmu fpu fpu-ds1 bext crypto_pipe rvc vec vec-xinit icache dcache core core-ds1 core-single core-mdcomb core-xinit srammacro axibridge fpgatop-quick fpgatop-f2-quick fpgatop-f2-examples fpgaocl-quick \
      examples crypto-header crypto-lib fpgatop-example-hello fpgatop-example-timer_irq coverage
 
@@ -534,9 +534,11 @@ crypto-header:
 
 # slop_crypto_lib.h: published and random cases, in three parts (cases.py
 # needs the Python package "cryptography"); and, without cases and with the
-# caches off, whether the time, the branches or the addresses depend on secrets.
+# caches off, whether the time, the branches or the addresses depend on
+# secrets: one simulation for each set of secrets, then a comparison.
 CRYPTO_LIB_CASES ?= 100
 CRYPTO_LIB_PARTS := 1 2 3
+CRYPTO_LIB_KEYS  := 0 1 2 3
 CRYPTO_LIB       := $(ROOT)/sw/sdk/tests/crypto_lib
 CRYPTO_LIB_OUT   := $(EXDIR)/crypto_lib
 CRYPTO_LIB_RUN    = $(BUILD)/soc_rtl_tb 100000000 --load 0x80000000=$(CRYPTO_LIB_OUT)/crypto_lib.bin \
@@ -547,9 +549,12 @@ crypto-lib-files: | $(EXDIR)
 	python3 $(CRYPTO_LIB)/cases.py $(CRYPTO_LIB_CASES) $(CRYPTO_LIB_PARTS:%=$(CRYPTO_LIB_OUT)/cases%.bin)
 $(addprefix crypto-lib-,$(CRYPTO_LIB_PARTS)): crypto-lib-%: crypto-lib-files $(BUILD)/soc_rtl_tb
 	$(CRYPTO_LIB_RUN) --load 0x84000000=$(CRYPTO_LIB_OUT)/cases$*.bin
-crypto-lib-secrets: crypto-lib-files $(BUILD)/soc_rtl_tb
-	$(CRYPTO_LIB_RUN) --no-cache +slop_trace=$(CRYPTO_LIB_OUT)/trace.txt
-	python3 $(CRYPTO_LIB)/trace.py $(CRYPTO_LIB_OUT)/trace.txt
+$(addprefix crypto-lib-trace-,$(CRYPTO_LIB_KEYS)): crypto-lib-trace-%: crypto-lib-files $(BUILD)/soc_rtl_tb
+	printf '\$*' > $(CRYPTO_LIB_OUT)/secrets$*.bin
+	$(CRYPTO_LIB_RUN) --no-cache --load 0x84000000=$(CRYPTO_LIB_OUT)/secrets$*.bin \
+	  +slop_trace=$(CRYPTO_LIB_OUT)/trace$*.txt
+crypto-lib-secrets: $(addprefix crypto-lib-trace-,$(CRYPTO_LIB_KEYS))
+	python3 $(CRYPTO_LIB)/trace.py $(CRYPTO_LIB_KEYS:%=$(CRYPTO_LIB_OUT)/trace%.txt)
 
 ## ---- FPGA SoC top + mbus->AXI4 bridge (issue #52) ---------------------
 FPGADIR    := $(ROOT)/rtl/fpga
