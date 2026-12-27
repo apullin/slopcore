@@ -53,8 +53,9 @@ are named. (m): measured with the core model or Yosys, (e): an
 
 That is about 5.9 CoreMark/MHz instead of 3.93 (e). Quicksort gets slower per cycle,
 because a wrong guess costs 9 cycles instead of 3. **The larger part must come from
-the clock.** The new parts have 7 to 8 LUT levels between two registers (m), as many
-as 300 MHz allows (#149); today's longest path has 31. **And real programs need the
+the clock.** Each new part alone has at most 8 LUT levels between two registers (m),
+as many as 300 MHz allows (#149). Joined, [one path has 9](#size-and-longest-paths), and
+today's divider has 10; today's longest path has 31. **And real programs need the
 [second-level cache](CORE.md#second-level-cache),** because at a fast clock they mostly
 wait for memory. It exists, but no F2 image has it yet (#160).
 
@@ -375,9 +376,9 @@ are 34,000 of them (m).
 
 | Longest path | Levels | Way out if it does not fit |
 |---|---|---|
-| Operand, ALU, bypass, operand | 8 | the 14 rarest operations in two cycles: -0.2%; all shifts in two: -1.5% |
+| Operand, ALU, bypass, operand | 8, also [behind the real queues](OOO_CIRCUITS.md#registers-alus-and-branches) | the 14 rarest operations in two cycles: -0.2%; all shifts in two: -1.5% |
 | M2: tags, way, store data, align, bypass | 7 | load in 4 cycles: -3.8%, CoreMark -8% |
-| M2: from the hit to all queues, steps 6 to 9 | about 7 (e); 3 of them in the memory queue | the early wakeup takes this path away |
+| M2: a load has its data, and all queues hear it, steps 6 to 9 | 9 from the answer of the store queue; from the hit in the D$ about 7 (e). 3 of them in the queues | the early wakeup takes this path away |
 | M1: small TLB, page number, allowed or not | 6 | the compare ends in M2, beside the hit |
 | Q: a new store takes its place in the ring of the store data | 6 | |
 | Search in the store queue | 6 | one more stage in front of it |

@@ -1,8 +1,8 @@
 // slop_ooo_exec alone: its inputs in plain pieces for the testbench, and
 // registers in front of them, so that a timing tool sees one cycle from
 // register to register (#187). In the core flush_i, uop_i, wake_i and
-// load_write_i do come from registers, the ..._go_i from LUT RAM (one level
-// more), and m2_data_i is the end of the longest path of the data cache.
+// load_write_i do come from registers, the ..._go_i from a queue (one or two
+// levels more), and m2_data_i is the end of the longest path of the data cache.
 `default_nettype none
 module slop_ooo_exec_top import slop_ooo_pkg::*; (
     input  wire                              clk_i,
