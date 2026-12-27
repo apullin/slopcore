@@ -73,7 +73,7 @@ jobs:
       - name: Validate shell and Python sources
         run: |
           bash -n scripts/*.sh
-          python3 -m py_compile scripts/*.py sw/core-tests/*.py
+          python3 -m py_compile scripts/*.py
 
       - name: Run unit and host tests
         shell: bash

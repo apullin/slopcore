@@ -781,22 +781,27 @@ $(BUILD)/%.bin: $(ROOT)/sw/core-tests/%.S $(ROOT)/sw/core-tests/link.ld | $(BUIL
 	$(RISCV_GCC) $(SWFLAGS) $< -o $(BUILD)/$*.elf
 	$(RISCV_OBJCOPY) -O binary $(BUILD)/$*.elf $@
 
-# Tests written by a script are generated here, not kept in git. The
-# output is the same on every run (fixed seeds).
+# Tests written by a program (sw/core-tests/gen_*.cpp) are generated here,
+# not kept in git. The output is the same on every run (fixed seeds).
 GEN_S := $(BUILD)/gen
-GEN_mem53r_race_directed            := gen_mem53r_race.py
-GEN_pipe53_page_hazard_directed     := gen_page_hazard.py
-GEN_pipe53_page_rand_1_directed     := gen_page_rand.py 1 250
-GEN_pipe53_page_rand_2_directed     := gen_page_rand.py 2 250
-GEN_pipe53_page_rand_user_1_directed := gen_page_rand.py 1 200 --user
-GEN_vm_walk_overlap_directed        := gen_walk_race.py root0
+GEN_mem53r_race_directed            := gen_mem53r_race
+GEN_pipe53_page_hazard_directed     := gen_page_hazard
+GEN_pipe53_page_rand_1_directed     := gen_page_rand 1 250
+GEN_pipe53_page_rand_2_directed     := gen_page_rand 2 250
+GEN_pipe53_page_rand_user_1_directed := gen_page_rand 1 200 --user
+GEN_vm_walk_overlap_directed        := gen_walk_race root0
 GEN_TESTS := mem53r_race_directed pipe53_page_hazard_directed \
              pipe53_page_rand_1_directed pipe53_page_rand_2_directed \
              pipe53_page_rand_user_1_directed \
              vm_walk_overlap_directed
-$(addprefix $(GEN_S)/,$(addsuffix .S,$(GEN_TESTS))): $(GEN_S)/%.S: $(wildcard $(ROOT)/sw/core-tests/gen_*.py)
+HOST_CXX ?= c++
+$(GEN_S)/gen_%: $(ROOT)/sw/core-tests/gen_%.cpp $(wildcard $(ROOT)/sw/core-tests/gen*.h)
 	@mkdir -p $(GEN_S)
-	python3 $(ROOT)/sw/core-tests/$(GEN_$*) > $@.tmp && mv $@.tmp $@
+	$(HOST_CXX) -std=c++17 -O1 -Wall -Wextra -Werror -o $@ $<
+# Each file is written again when its own generator changes.
+$(foreach t,$(GEN_TESTS),$(eval $(GEN_S)/$(t).S: $(GEN_S)/$(firstword $(GEN_$(t)))))
+$(addprefix $(GEN_S)/,$(addsuffix .S,$(GEN_TESTS))): $(GEN_S)/%.S:
+	$(GEN_S)/$(GEN_$*) > $@.tmp && mv $@.tmp $@
 $(addprefix $(BUILD)/,$(addsuffix .bin,$(GEN_TESTS))): $(BUILD)/%.bin: $(GEN_S)/%.S $(ROOT)/sw/core-tests/link.ld | $(BUILD)
 	$(RISCV_GCC) $(SWFLAGS) $< -o $(BUILD)/$*.elf
 	$(RISCV_OBJCOPY) -O binary $(BUILD)/$*.elf $@
