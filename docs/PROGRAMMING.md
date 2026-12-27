@@ -312,7 +312,8 @@ the real DDR timing and clock.
 | `make core-test` | includes `examples`, `crypto-lib`, `fpgatop-example-hello` / `-timer_irq` and `fpgatop-f2-examples`. Needs the Python package `cryptography` | adds ~30 s, the time of `crypto-lib` and the `hbm_touch` run to a ~34 min suite |
 | `make -C sim crypto-lib` | the crypto library ([section 9.1](#security)): 1,592 cases against published answers and OpenSSL, then the checks with different secrets. Needs the Python package `cryptography` | about 10 min of CPU time (estimated from its 60M cycles), in four parts that run side by side with `-j4` |
 
-CI runs `examples` and `crypto-lib` on every pull request.
+CI runs `examples` on every pull request, and `crypto-lib` on `main` and on
+pull requests that change the SDK or the crypto units.
 
 Logs are written to `build/examples/<name>.log`. Add a new example by
 creating `sw/examples/<name>/{<name>.c,Makefile}` and adding the name
@@ -649,7 +650,8 @@ What the library does:
   a function returns, if the library is compiled with `-O1` or higher. CPU
   registers are not cleared.
 
-How it is tested on every pull request (`make -C sim crypto-lib`, and on Linux
+How it is tested on `main` and on pull requests that change the SDK or the
+crypto units (`make -C sim crypto-lib`, and on Linux
 in QEMU):
 
 - published answers from NIST, the RFCs and the GCM specification, and random
