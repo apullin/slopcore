@@ -375,19 +375,21 @@ Pipeline behaviour:
 
 | | I$ | D$ |
 |---|---|---|
-| Default geometry | 64 sets x 2 ways x 64 B = 8 KiB | 64 sets x 4 ways x 64 B = 16 KiB |
-| sky130hd SoC config | 64 sets x 1 way x 64 B = 4 KiB | 64 sets x 1 way x 64 B = 4 KiB |
+| Default geometry (#176) | 64 sets x 8 ways x 64 B = 32 KiB | 64 sets x 8 ways x 64 B = 32 KiB |
+| nangate45 SoC config | 2 ways = 8 KiB | 4 ways = 16 KiB |
+| sky130hd SoC config | 1 way = 4 KiB | 1 way = 4 KiB |
 | Policy | read-only, blocking | write-back + write-allocate, blocking |
-| Replacement | first invalid way, else round-robin | same |
+| Replacement | first empty way, else one that was not used lately ([below](#which-line-has-to-go)) | same |
 | Arrays (per way) | data 512 x 64 b, tag 64 x 44 b | data 512 x 64 b (8 byte lanes), tag 64 x 44 b |
-| Flops | valid bits | valid + dirty bits, 1-line write-back buffer |
+| Flops | valid bits | valid bits, 1-line write-back buffer |
+| Small RAMs (LUTs on an FPGA, flops on an ASIC) | used bits | used and dirty bits |
 
 Parameters on `slop_cpu`: `IC_SETS`, `IC_WAYS`, `DC_SETS`,
 `DC_WAYS`, `LINE_BYTES` (power of two, 16..2048), and the
 cacheable windows below. `slop_soc_top` passes its own
 `IC_SETS/IC_WAYS/DC_SETS/DC_WAYS` (same defaults) through; the
-sky130hd flow and the sky130 simulation builds set
-`IC_WAYS=1 DC_WAYS=1` (`SLOP_SOC_PARAMS_SKY130` in
+ASIC flows and their simulation builds set smaller caches
+(`SLOP_SOC_PARAMS_SKY130` and `SLOP_SOC_PARAMS_NANGATE45` in
 `rtl/slop_soc_files.mk`; see `docs/SOC_AREA.md`). Arrays are
 `slop_sram_sp` instances: single-port, synchronous read, per-lane
 write mask, no read-during-write forwarding needed — i.e. an SRAM
@@ -408,10 +410,51 @@ Write-back was chosen over write-through because every store
 would otherwise be a bus transaction (and, with blocking
 caches, a pipeline stall of a full DDR round trip on F2); the
 costs are a dirty-victim buffer and a clean-all walk on
-FENCE.I: it visits every line (SETS x WAYS = 256 cycles at
-least for the default D$) and adds a line write-back burst per
+FENCE.I: it looks at all ways of a set at once (64 cycles if
+nothing is dirty) and adds a line write-back burst per
 dirty line; Linux issues FENCE.I when it maps new executable
 pages.
+
+### 32 KiB at the same clock
+
+A cache grows by ways, not by sets: 64 sets of 64 bytes are one 4 KiB page,
+so the arrays can be read before the address is translated. Eight ways mean
+eight tags to compare and eight words to choose from in the same cycle, and
+the longest path of the D$ already led through the compares to the store
+buffer. Four changes keep it short (#176):
+
+- **Nothing waits for the number of the way.** Each way's word passes only if
+  its own compare says so, and an OR joins them. Before, the compares were
+  first turned into a way number, which then steered a selector.
+- **The store buffer has a tag of its own** and is compared like one more way.
+  Before, the D$ had to know which way hit to know whether the buffered
+  store belongs to it.
+- **Valid, dirty and used bits are looked up with a register** (`da_q`), at the
+  same time as the tags are compared, not after the request's address is there.
+- **What a hit does not need no longer waits for it:** the registers of the
+  store buffer and of the victim load every time, and only a valid bit says
+  whether they count.
+
+### Which line has to go
+
+A miss takes the first empty way of the set. If there is none, it takes the
+first one whose *used* bit is 0. Every hit sets the bit of its line. A miss
+that finds all bits of the set at 1 clears them and takes way 0. So a line
+that was used since the last clearing stays.
+
+Before, one counter for all sets named the next way. That is good enough for
+2 or 4 ways and gives away part of 8. Misses per 1,000 instructions, mean of
+five recorded programs (Linux boot, gcc, Python, gzip, ssh; 250 million
+instructions each, traces of #284):
+
+| | I$ 8 KiB, 2 ways | I$ 32 KiB, 8 ways | D$ 16 KiB, 4 ways | D$ 32 KiB, 8 ways |
+|---|---:|---:|---:|---:|
+| one counter for all sets | 18.62 | 6.39 | 29.95 | 19.65 |
+| **used bits** | | **5.87** | | **17.83** |
+| true LRU | | 5.91 | | 17.69 |
+
+True LRU would take 28 bits for each set and a write to them for each hit.
+The used bits are 8.
 
 ### D$ look-ahead and store buffer
 
@@ -419,7 +462,7 @@ pages.
   (`DC_SETS * LINE_BYTES <= 4096`, true for every shipped geometry) and
   a one-cycle array read. Otherwise, and with `SRAM_OREG`, the D$ keeps
   the two-cycle path for every access and has no store buffer.
-- The D$ remembers the set and doubleword it read ahead (`e_da_q`) and
+- The D$ remembers the set and doubleword it read ahead (`da_q`) and
   compares them with the request, so it never relies on the core's
   pipeline to know whether the look-ahead was for this access.
 - The arrays have one port. A store hit therefore marks its line dirty
@@ -465,7 +508,7 @@ does not wait for that (#275).
 - **Bus errors** do not reach the D$: the AXI bridge records them and
   answers normally. The old line is written back whatever the refill brought.
 - A reset drops the buffer, like every dirty line.
-- **Size** (Yosys, no Vivado run yet): the D$ grows from 2,879 to 2,996 LUTs and
+- **Size** when it came (Yosys, 16 KiB): the D$ grew from 2,879 to 2,996 LUTs and
   from 1,571 to 1,623 registers, with `SLOP_FPGA_TIMING` from 2,858 to 3,011
   LUTs. The number of block RAMs stays the same.
 
