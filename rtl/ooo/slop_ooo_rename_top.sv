@@ -1,52 +1,52 @@
-// slop_ooo_rename alone, with registers in front of it, so that a timing
-// tool sees one cycle from register to register (#187).
+// slop_ooo_rename alone, with registers around it, so that a timing tool sees
+// one cycle from register to register (#187). In the core decode has the ones
+// behind take_o.
 `default_nettype none
-module slop_ooo_rename_top #(
-    parameter int LANES    = 2,
-    parameter int TAG_W    = 6,
-    parameter int BRANCHES = 8
-) (
-    input  wire                                clk_i,
-    input  wire                                rst_ni,
-    input  wire  [LANES-1:0]                   in_valid_i,
-    input  wire  [LANES-1:0]                   in_branch_i,
-    input  wire  [LANES-1:0][1:0][4:0]         in_src_i,
-    input  wire  [LANES-1:0][4:0]              in_dst_i,
-    output wire                                room_o,
-    output wire  [LANES-1:0]                   out_valid_o,
-    output wire  [LANES-1:0][1:0][TAG_W-1:0]   out_src_o,
-    output wire  [LANES-1:0][TAG_W-1:0]        out_dst_o,
-    output wire  [LANES-1:0][BRANCHES-1:0]     out_mask_o,
-    output wire  [LANES-1:0][BRANCHES-1:0]     out_branch_o,
-    input  wire  [BRANCHES-1:0]                resolve_i,
-    input  wire  [BRANCHES-1:0]                flush_i,
-    input  wire                                trap_i,
-    input  wire  [LANES-1:0]                   com_valid_i,
-    input  wire  [LANES-1:0][4:0]              com_dst_i,
-    input  wire  [LANES-1:0][TAG_W-1:0]        com_new_i
+module slop_ooo_rename_top import slop_ooo_pkg::*; (
+    input  wire                          clk_i,
+    input  wire                          rst_ni,
+    input  wire dec_t    [NUM_LANES-1:0] dec_i,
+    output logic         [NUM_LANES-1:0] take_o,
+    output wire uop_t    [NUM_LANES-1:0] uop_o,
+    output wire                          empty_o,
+    input  wire                          irq_i,
+    input  wire commit_t [NUM_LANES-1:0] commit_i,
+    input  wire flush_t                  flush_i,
+    input  wire resolve_t                resolve_i,
+    input  wire places_t                 places_i,
+    input  wire                          mem_gone_i,
+    input  wire                          slow_gone_i,
+    input  wire                          head_gone_i,
+    input  wire mem_left_t               left_i,
+    input  wire head_runs_t              over_i
 );
-  logic [LANES-1:0]            in_valid_q, in_branch_q, com_valid_q;
-  logic [LANES-1:0][1:0][4:0]  in_src_q;
-  logic [LANES-1:0][4:0]       in_dst_q, com_dst_q;
-  logic [BRANCHES-1:0]         resolve_q, flush_q;
-  logic                        trap_q;
-  logic [LANES-1:0][TAG_W-1:0] com_new_q;
+  dec_t [NUM_LANES-1:0]    dec_q;
+  commit_t [NUM_LANES-1:0] commit_q;
+  flush_t                  flush_q;
+  resolve_t                resolve_q;
+  places_t                 places_q;
+  mem_left_t               left_q;
+  head_runs_t              over_q;
+  logic                    irq_q, mem_gone_q, slow_gone_q, head_gone_q;
+  logic [NUM_LANES-1:0]    take;
   always_ff @(posedge clk_i) begin
-    in_valid_q  <= in_valid_i;
-    in_branch_q <= in_branch_i;
-    in_src_q    <= in_src_i;
-    in_dst_q    <= in_dst_i;
-    resolve_q   <= resolve_i;
+    dec_q       <= dec_i;
+    commit_q    <= commit_i;
     flush_q     <= flush_i;
-    trap_q      <= trap_i;
-    com_valid_q <= com_valid_i;
-    com_dst_q   <= com_dst_i;
-    com_new_q   <= com_new_i;
+    resolve_q   <= resolve_i;
+    places_q    <= places_i;
+    left_q      <= left_i;
+    over_q      <= over_i;
+    irq_q       <= irq_i;
+    mem_gone_q  <= mem_gone_i;
+    slow_gone_q <= slow_gone_i;
+    head_gone_q <= head_gone_i;
+    take_o      <= take;
   end
-  slop_ooo_rename #(.LANES(LANES), .TAG_W(TAG_W), .BRANCHES(BRANCHES)) u_rename (
-      .clk_i, .rst_ni, .in_valid_i(in_valid_q), .in_branch_i(in_branch_q), .in_src_i(in_src_q),
-      .in_dst_i(in_dst_q), .room_o, .out_valid_o, .out_src_o, .out_dst_o, .out_mask_o,
-      .out_branch_o, .resolve_i(resolve_q), .flush_i(flush_q), .trap_i(trap_q),
-      .com_valid_i(com_valid_q), .com_dst_i(com_dst_q), .com_new_i(com_new_q));
+  slop_ooo_rename u_rename (
+      .clk_i, .rst_ni, .dec_i(dec_q), .take_o(take), .uop_o, .empty_o, .irq_i(irq_q),
+      .commit_i(commit_q), .flush_i(flush_q), .resolve_i(resolve_q), .places_i(places_q),
+      .left_i(left_q), .mem_gone_i(mem_gone_q), .slow_gone_i(slow_gone_q),
+      .head_gone_i(head_gone_q), .over_i(over_q));
 endmodule
 `default_nettype wire
