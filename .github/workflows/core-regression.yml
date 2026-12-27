@@ -172,7 +172,7 @@ jobs:
         run: |
           set -o pipefail
           make -C sim ../build/sim/soc_rtl_tb
-          make -C sim -j4 --output-sync=target examples socrtl crypto-header \
+          make -C sim -j4 --output-sync=target examples socrtl socrtl-ram-range crypto-header \
             2>&1 | tee build-ci-sdk.log
           grep -E "EXAMPLE|SOC RTL TB PASS" build-ci-sdk.log >> "$GITHUB_STEP_SUMMARY"
 

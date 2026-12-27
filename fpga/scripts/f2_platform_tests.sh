@@ -6,7 +6,7 @@
 #   fpga/scripts/f2_platform_tests.sh AGFI PAYLOAD_DIR OUT_DIR
 #
 # PAYLOAD_DIR: fw/*.bin (make -C sim: cpu_soc_test fpga_smoke_test
-# f2_platform_test f2_memtest) +
+# f2_platform_test f2_memtest ram_range_test) +
 # fw/fpga_smoke_uart_in.txt, examples/*.bin (SDK examples), linux/
 # (fw_jump.bin, Image, *.dtb, s_hello.bin). Every step writes
 # OUT_DIR/<step>.host (slop_host stderr) and OUT_DIR/<step>.uart, and
@@ -67,6 +67,12 @@ step platform-reboot 0 --no-markers --bin "$FW/f2_platform_test.bin" --mailbox 0
 echo "pmem after reboot + power off: $(head -c 8 "$OUT/pmem-after.bin")" | tee -a "$R"
 # 5. Sparse test of all DDR4 + HBM from the core, latency, read rate.
 step memtest-core 0 --no-markers --bin "$FW/f2_memtest.bin" --mailbox 0 --timeout 600
+# Both ends of the RAM: accesses inside must leave no memory error; with
+# those outside (even mailbox) there is one.
+step ram-range 0 --exit "RAM RANGE PASS" --fail "RAM RANGE FAIL" --bin "$FW/ram_range_test.bin" \
+  --mailbox 0x1480000001 --timeout 30
+step ram-range-outside 0 --exit "RAM RANGE PASS" --fail "RAM RANGE FAIL" --bin "$FW/ram_range_test.bin" \
+  --mailbox 0x1480000000 --ignore-mem-err --timeout 30
 # 6. Existing firmware and SDK examples (no --ignore-mem-err).
 step smoke 0 --stdin --bin "$FW/fpga_smoke_test.bin" < "$FW/fpga_smoke_uart_in.txt"
 step s_hello 0 --load 0x80000000="$P/linux/fw_jump.bin" --load 0x80200000="$P/linux/s_hello.bin" \

@@ -462,10 +462,10 @@ devices are the contract in [`LINUX_PLATFORM.md`](LINUX_PLATFORM.md).
   A request outside the window gets a local response (read data zero,
   write dropped) and is recorded as an error.
 - `slop_soc_top` gained `RAM_CACHE_SIZE` (the core's cacheable window from
-  `0x8000_0000`, `slop_cpu` `C0_SIZE`, default 2 GiB as before);
-  `slop_fpga_top` passes the RAM window, so all 80 GiB are cached (the
-  previous default would have made everything above 2 GiB of DDR4 and all
-  of HBM uncached single-beat I/O).
+  `0x8000_0000`, `slop_cpu` `C0_SIZE`); `slop_fpga_top` passes `RAM_SIZE`,
+  so all 80 GiB are cached and nothing behind them. The device tree
+  (`slop-f2.dts`: 48 GiB of DDR4, 16 GiB pmem disk, 16 GiB of HBM) covers
+  exactly the same range.
 - HBM (`fpga/cl_slop/design/cl_slop_hbm.sv`): SmartConnect DDRB → AXI
   register slices in SLR2, SLR1, SLR0 → HDK `cl_axi_sc_1x1` (AXI4 512 b
   `clk_main_a0` → AXI3 256 b `clk_hbm_axi`) → AXI3 register slice → HDK
@@ -652,7 +652,9 @@ sudo fpga/host/slop_host --memtest all                      # full-range DDR4 + 
   window edges of both memories incl. DDR4 end / HBM start, 16-byte UART
   bursts drained at 3 %/cycle so the back-pressure path runs — every byte
   checked —, finisher power off / fail code 42 / reboot, out-of-window read
-  with the error capture checked); sochash on the 80 GiB window.
+  with the error capture checked); sochash on the 80 GiB window;
+  `ram_range_test.c` (first and last byte of the RAM and the bytes next to
+  them; `fpgatop-ram-range` runs it on 128 MiB).
   `axibridge` adds out-of-window requests and error clears at 64/128/512
   bits; `fpgaocl-quick` checks the v4 registers, drives the engine over OCL
   and drains the UART through `UART_TX_DATA3`.

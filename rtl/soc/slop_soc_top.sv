@@ -32,9 +32,11 @@
 // SLOP_SOC_PARAMS_SKY130 in rtl/slop_soc_files.mk).
 //
 // RAM_CACHE_SIZE: size of the cacheable RAM window from 0x8000_0000
-// (slop_cpu C0_SIZE; default 2 GiB as before). The F2 build sets it
-// to the whole 80 GiB DDR4 + HBM span (docs/LINUX_PLATFORM.md), so
-// memory above 4 GiB is cached like the rest of RAM.
+// (slop_cpu C0_SIZE). Set it to the RAM that exists: the core may read
+// a cacheable address that the program never asks for (#276).
+// slop_fpga_top passes its RAM_SIZE (80 GiB on the F2), sim/Makefile
+// the 128 MiB of soc_rtl_tb. The default, 2 GiB, is for the ASIC flows,
+// which have no RAM.
 //
 // Platform devices for Linux (issue #67, docs/LINUX_PLATFORM.md):
 // the test finisher reports power-off / reboot / fail writes on

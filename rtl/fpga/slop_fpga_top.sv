@@ -70,8 +70,10 @@
 // [DDR_BASE, +RAM_SIZE), no aliasing; other RAM-space addresses get a
 // local error response (slop_mbus_axi4). Simulation builds keep the
 // 128 MiB default; the F2 CL sets 80 GiB (DDR4 at AXI 0x0, HBM at AXI
-// 0x10_0000_0000, docs/LINUX_PLATFORM.md) and the same span is
-// cacheable. err_* report the bridge's error capture (#62).
+// 0x10_0000_0000, docs/LINUX_PLATFORM.md). Exactly this window is
+// cacheable (#276): the core may read a cacheable address before it
+// knows that the program wants it, and outside the window that would
+// count as an error. err_* report the bridge's error capture (#62).
 //
 // Memory engine (slop_axi_memeng): owns the AXI port while it runs.
 // eng_start_i is taken only while the SoC is held and the bridge is
@@ -204,9 +206,6 @@ module slop_fpga_top #(
     output logic                    m_axi_rready
 );
   localparam logic [63:0] RAM_BASE = 64'h0000_0000_8000_0000;
-  // Cacheable span: the RAM window, at least the 2 GiB default.
-  localparam logic [63:0] CACHE_SIZE =
-      (RAM_SIZE > 64'h8000_0000) ? RAM_SIZE : 64'h8000_0000;
 
   // Reset synchronizer for the FPGA-side logic (same structure as
   // slop_soc_top's: the released reset is never a flop data input).
@@ -331,7 +330,7 @@ module slop_fpga_top #(
   slop_soc_top #(
       .IC_SETS(IC_SETS), .IC_WAYS(IC_WAYS),
       .DC_SETS(DC_SETS), .DC_WAYS(DC_WAYS),
-      .RAM_CACHE_SIZE(CACHE_SIZE)
+      .RAM_CACHE_SIZE(RAM_SIZE)
   ) u_soc (
       .clk_i           (clk_i),
       .rst_ni          (soc_rst_n_q),

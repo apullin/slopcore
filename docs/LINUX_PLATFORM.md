@@ -43,6 +43,8 @@ brought up in QEMU and run unchanged on the FPGA.
   whatever an earlier run left there after that). HBM has no ECC.
 - Simulation builds (`soc_rtl_tb`, `fpga_top_tb`) keep a small RAM window
   (default 128 MiB) through a parameter; the map above is the F2 build.
+- Exactly this RAM is cacheable (`docs/CORE.md`, "Cacheability"): on the
+  F2 the 80 GiB above, in simulation 128 MiB.
 - Linux (Sv39) direct-maps up to 128 GiB of physical memory, so the 64 GiB
   of system RAM + pmem need no Sv48.
 
