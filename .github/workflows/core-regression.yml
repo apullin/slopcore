@@ -174,7 +174,7 @@ jobs:
           run=true
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             files=$(git diff --name-only HEAD^1)
-            grep -E '^(sw/sdk/|sw/examples/aes/|rtl/core/slop_(aes|bext|clmul|crypto)|rtl/fpga/slop_fpga_top|sim/Makefile|\.github/workflows/core-regression)' \
+            grep -E '^(sw/sdk/|sw/core-tests/gen_random|sw/examples/aes/|rtl/core/slop_(aes|bext|clmul|crypto)|rtl/fpga/slop_fpga_top|sim/Makefile|\.github/workflows/core-regression)' \
               <<< "$files" || run=false
           fi
           echo "run=$run" | tee -a "$GITHUB_OUTPUT"
@@ -184,8 +184,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y verilator ccache gcc-riscv64-unknown-elf \
-            gcc-14-riscv64-linux-gnu qemu-user build-essential python3 \
-            python3-cryptography
+            gcc-14-riscv64-linux-gnu qemu-user build-essential \
+            libssl-dev zlib1g-dev
+
+      - name: Replace python3 by a script that fails
+        if: steps.changed.outputs.run == 'true'
+        uses: ./.github/actions/no-python
 
       - name: Cache compiled C++
         if: steps.changed.outputs.run == 'true'
@@ -218,7 +222,7 @@ jobs:
           CPU=rv64
           eval "$(grep '^CPU+=,z[bk]' scripts/qemu_slop_boot.sh)"
           test=sw/sdk/tests/crypto_lib
-          python3 $test/cases.py 5000 build/cases.bin
+          build/examples/crypto_lib/cases 5000 build/cases.bin  # built by the step above
           cc="riscv64-linux-gnu-gcc-14 -Wall -Wextra -Wconversion -Wshadow -pedantic -Werror"
           cc+=" -march=rv64gc_zkn -Isw/sdk/include"
           for opt in -O0 -O1 -O2 -O3 -Os "-O2 -fsanitize=undefined -fsanitize-trap=undefined"; do

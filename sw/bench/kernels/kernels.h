@@ -7,7 +7,7 @@
  *          mining), measured;
  *   *_ref  the scalar reference (ref.c, scalar ISA, -O1), not measured.
  * main.c checks the reference against a host-computed KAT
- * (kernels_kat.h, kernels_model.py) and both measured outputs against
+ * (kernels_kat.h, kernels_model.cpp) and both measured outputs against
  * the reference, bit for bit.
  *
  * Sizes: every streaming array is 4 KiB, so each kernel's working set

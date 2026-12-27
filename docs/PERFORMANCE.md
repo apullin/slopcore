@@ -611,7 +611,7 @@ moved.
 | [`kernels`](../sw/bench/kernels/README.md) | 13 vector/FP kernels (int/fp add, axpy, dot, memcpy/memset, 32×32 gemm, FIR, int8/int16 MAC), each as portable C and as RVV intrinsics, checked bit for bit against a scalar reference and a host known answer. Regions `10k` (C), `10k+1` (RVV), `10k+2` (RVV e8). | work/cycle, RVV speedup over C (plus `kernels_report.py`) | `scalar`: C without V, `-O2`. `autovec`: the same C with V at `-O3` (GCC auto-vectorization). |
 | [`micro_pipe`, `micro_units`, `micro_dmem`, `micro_imem`, `micro_vec`](../sw/bench/micro_common/README.md) | Calibration microbenchmarks: one mechanism per region, assembly kernels running exactly `iterations` operations, results checked in C. Pipeline/branches/load-use/CSR; M unit and FPU latency and throughput; D$ working-set and stream sweeps; I$ footprint sweep; vector ops versus VL. | cycles per operation, net of the `empty` window region (plus `micro_table.py`) | `default`: C for the scalar `-march`; `micro_vec`'s assembly enables V itself |
 | [`programs`](../sw/bench/programs/README.md) | Five small programs that behave differently from CoreMark: quicksort, tree search, bytecode interpreter, compression, hash table. Results checked. | cycles per pass | `scalar`: data fits in the L1 caches. `large`: 10 to 20 times more. |
-| [`sha256chain`](../sw/bench/sha256chain/README.md) | SHA-256 hash chain (#10): plain C, Zknh, RVV ×16 multi-buffer. FIPS 180-4 known answers first; every result checked against Python `hashlib`. Functions 64-byte aligned. | cycles/hash, bytes/cycle, speedup over plain C | `sdk` |
+| [`sha256chain`](../sw/bench/sha256chain/README.md) | SHA-256 hash chain (#10): plain C, Zknh, RVV ×16 multi-buffer. FIPS 180-4 known answers first; every result checked against answers computed on the host. Functions 64-byte aligned. | cycles/hash, bytes/cycle, speedup over plain C | `sdk` |
 | [`sha256chain_bulk`](../sw/bench/sha256chain_bulk/README.md) | Hashing one 64 KiB buffer: SHA-256 plain C, Zknh, RVV ×16 (16 segments). Same checks. | bytes/cycle, speedup over plain C | `sdk` |
 | [`crypto_lib`](../sw/bench/crypto_lib/README.md) | The SDK's crypto library against plain C: SHA-2, HMAC, AES-CTR, AES-GCM and CRC-32 on 64 bytes, 1 KiB and 8 KiB. | bytes/cycle, speedup over plain C | `default` |
 
@@ -1083,7 +1083,7 @@ driver. That driver, not the engine, is what to improve next (§13.4).
   only).
 - **Checks.** Each implementation passes the FIPS 180-4/202 known
   answers before its region. After the region, every result, including
-  all 16 RVV lanes, is checked against Python `hashlib`.
+  all 16 RVV lanes, is checked against answers computed on the host.
 - **Build.** The SDK `-march` (with V) and `-falign-functions=64`.
   Without that alignment, the SHA-512 chain took 43% more cycles.
 - **Implementations.** [`sw/bench/sha256chain/README.md`](../sw/bench/sha256chain/README.md).

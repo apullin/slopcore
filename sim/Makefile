@@ -571,8 +571,8 @@ examples: $(addprefix example-,$(EXAMPLES))
 crypto-header:
 	bash $(ROOT)/sw/sdk/tests/crypto_header.sh $(RISCV_GCC)
 
-# slop_crypto_lib.h: published and random cases, in three parts (cases.py
-# needs the Python package "cryptography"); and, without cases and with the
+# slop_crypto_lib.h: published and random cases, in three parts (cases.cpp
+# needs OpenSSL's C library and zlib); and, without cases and with the
 # caches off, whether the time, the branches or the addresses depend on
 # secrets: one simulation for each set of secrets, then a comparison.
 CRYPTO_LIB_CASES ?= 100
@@ -580,12 +580,20 @@ CRYPTO_LIB_PARTS := 1 2 3
 CRYPTO_LIB_KEYS  := 0 1 2 3
 CRYPTO_LIB       := $(ROOT)/sw/sdk/tests/crypto_lib
 CRYPTO_LIB_OUT   := $(EXDIR)/crypto_lib
+# On a Mac without pkg-config, OpenSSL is Homebrew's.
+LIBCRYPTO         = $(shell pkg-config --cflags --libs libcrypto 2>/dev/null || \
+                      { dir=$$(brew --prefix openssl@3 2>/dev/null) && echo "-I$$dir/include -L$$dir/lib"; echo -lcrypto; })
 CRYPTO_LIB_RUN    = $(BUILD)/soc_rtl_tb 100000000 --load 0x80000000=$(CRYPTO_LIB_OUT)/crypto_lib.bin \
                     --exit-string "SLOP TEST PASS crypto_lib" --fail-string "SLOP TEST FAIL"
 crypto-lib: $(addprefix crypto-lib-,$(CRYPTO_LIB_PARTS) secrets)
-crypto-lib-files: | $(EXDIR)
+$(CRYPTO_LIB_OUT)/cases: LIBS = $(LIBCRYPTO) -lz
+$(CRYPTO_LIB_OUT)/cases: $(ROOT)/sw/core-tests/gen_random.h
+$(CRYPTO_LIB_OUT)/cases $(CRYPTO_LIB_OUT)/trace: $(CRYPTO_LIB_OUT)/%: $(CRYPTO_LIB)/%.cpp
+	@mkdir -p $(CRYPTO_LIB_OUT)
+	$(HOST_CXX) -std=c++17 -O1 -Wall -Wextra -Werror -o $@ $< $(LIBS)
+crypto-lib-files: $(CRYPTO_LIB_OUT)/cases $(CRYPTO_LIB_OUT)/trace
 	$(MAKE) -s -C $(CRYPTO_LIB) OUT=$(CRYPTO_LIB_OUT) RISCV_PREFIX=$(RISCV_PREFIX)
-	python3 $(CRYPTO_LIB)/cases.py $(CRYPTO_LIB_CASES) $(CRYPTO_LIB_PARTS:%=$(CRYPTO_LIB_OUT)/cases%.bin)
+	$(CRYPTO_LIB_OUT)/cases $(CRYPTO_LIB_CASES) $(CRYPTO_LIB_PARTS:%=$(CRYPTO_LIB_OUT)/cases%.bin)
 $(addprefix crypto-lib-,$(CRYPTO_LIB_PARTS)): crypto-lib-%: crypto-lib-files $(BUILD)/soc_rtl_tb
 	$(CRYPTO_LIB_RUN) --load 0x84000000=$(CRYPTO_LIB_OUT)/cases$*.bin
 $(addprefix crypto-lib-trace-,$(CRYPTO_LIB_KEYS)): crypto-lib-trace-%: crypto-lib-files $(BUILD)/soc_rtl_tb
@@ -593,7 +601,7 @@ $(addprefix crypto-lib-trace-,$(CRYPTO_LIB_KEYS)): crypto-lib-trace-%: crypto-li
 	$(CRYPTO_LIB_RUN) --no-cache --load 0x84000000=$(CRYPTO_LIB_OUT)/secrets$*.bin \
 	  +slop_trace=$(CRYPTO_LIB_OUT)/trace$*.txt
 crypto-lib-secrets: $(addprefix crypto-lib-trace-,$(CRYPTO_LIB_KEYS))
-	python3 $(CRYPTO_LIB)/trace.py $(CRYPTO_LIB_KEYS:%=$(CRYPTO_LIB_OUT)/trace%.txt)
+	$(CRYPTO_LIB_OUT)/trace $(CRYPTO_LIB_KEYS:%=$(CRYPTO_LIB_OUT)/trace%.txt)
 
 ## ---- FPGA SoC top + mbus->AXI4 bridge (issue #52) ---------------------
 FPGADIR    := $(ROOT)/rtl/fpga
