@@ -99,7 +99,12 @@ module slop_cpu import slop_cache_pkg::*; #(
   logic [11:0] dpre_addr;
 
   logic ev_imiss, ev_dmiss;
+  // +define+SLOP_OOO: the out-of-order core (docs/OOO_DESIGN.md), which has the same ports.
+`ifdef SLOP_OOO
+  slop_ooo_core #(
+`else
   slop_core #(
+`endif
       .C0_BASE(C0_BASE), .C0_SIZE(C0_SIZE),
       .C1_BASE(C1_BASE), .C1_SIZE(C1_SIZE)
   ) u_core (
@@ -254,7 +259,10 @@ module slop_cpu import slop_cache_pkg::*; #(
 `ifndef SYNTHESIS
   // Simulation-only performance event counters (issue #56,
   // docs/PERFORMANCE.md): passive, never read by synthesis.
+  // They know the pipeline of slop_core.
+`ifndef SLOP_OOO
 `include "slop_perf.svh"
+`endif
 `endif
 endmodule
 `default_nettype wire

@@ -1,0 +1,515 @@
+// The head of the out-of-order core (#188, #192; docs/OOO_DESIGN.md, "A window
+// and a head"): all that must not be undone runs here, one instruction at a
+// time and in program order. CSRs, xRET, WFI, SFENCE.VMA, FENCE.I, traps and
+// interrupts; atomics; loads and stores that the load pipe cannot do, or that
+// slower_t sends here. FP arithmetic and the vector unit are still missing.
+//
+//   Q      uop_i     go into the queue
+//   S      pause_o   the oldest one starts when it has its operands and when
+//                    nothing older can fail. A stop instruction waits until it
+//                    is the oldest one of all. What reads or writes memory, or
+//                    orders it, waits until all older loads have their data and
+//                    all older stores are in the cache
+//   G, X   go_o      reads its operands; the address
+//   EXEC             all but memory accesses is done here
+//   MEM    req_o     translation, PMP, and the data port, twice for an AMO
+//   BOOK   book_o    a result goes through the load pipe
+//   FAIL             a trap, or whatever makes all younger ones wrong, has been
+//                    reported, and waits for the flush
+//
+// What changes how fetch or a load finds its memory (privilege, satp, PMP,
+// mstatus, the TLB) changes in the cycle of the flush, in which fetch goes
+// somewhere else. So no instruction ever meets half of a change.
+`default_nettype none
+module slop_ooo_head
+  import slop_ooo_pkg::*;
+(
+    input  wire                                 clk_i,
+    input  wire                                 rst_ni,
+    /* verilator lint_off UNUSEDSIGNAL */       // not every field is for this block
+    input  wire flush_t                         flush_i,
+    // Q
+    input  wire uop_t            [NUM_LANES-1:0] uop_i,
+    input  wire slop_pkg::ctrl_t [NUM_LANES-1:0] ctrl_i,       // of today's decoder, for uop_i
+    input  wire wait_t           [NUM_LANES-1:0][2:0] wait_i,
+    // S
+    input  wire places_t                        places_i,
+    input  wire wake_t                          wake_i,
+    input  wire progress_t                      progress_i,
+    /* verilator lint_on UNUSEDSIGNAL */
+    input  wire mem_left_t                      left_i,
+    output pause_t                              pause_o,       // mem: also, one place is free in the next cycle
+    // G
+    output head_go_t                            go_o,
+    // X
+    input  wire          [2:0][63:0]            opnd_i,
+    // Results: the slot of a load, if the slow units do not want it
+    output book_t                               book_o,
+    input  wire                                 book_taken_i,  // by a slow unit
+    output wire               [63:0]            result_o,
+    // Reorder buffer and rename
+    output head_runs_t                          runs_o,
+    output head_runs_t                          over_o,        // its access is over
+    output report_t                             report_o,
+    output head_next_t                          next_o,
+    // CSR unit
+    output wire               [11:0]            csr_addr_o,
+    input  wire               [63:0]            csr_rdata_i,
+    input  wire               [63:0]            csr_rmw_rdata_i,
+    input  wire                                 csr_illegal_i,
+    output wire                                 csr_intent_o,  // it writes, if it does not trap
+    output wire                                 csr_we_o,
+    output logic              [63:0]            csr_wdata_o,
+    output wire                [2:0]            sys_op_o,      // of slop_csr
+    input  wire                                 sys_illegal_i,
+    output wire                                 ret_o,         // an xRET takes effect
+    input  wire               [63:0]            ret_pc_i,
+    input  wire                [1:0]            priv_i,
+    input  wire                                 irq_i,
+    input  wire               [63:0]            irq_cause_i,
+    // Traps
+    output wire                                 trap_o,        // it takes effect
+    output wire               [63:0]            trap_cause_o,
+    output wire               [63:0]            trap_pc_o,
+    output wire               [63:0]            trap_tval_o,
+    input  wire               [63:0]            trap_target_i,
+    input  wire                                 trap_halt_i,   // stop for ever at the first trap,
+    output wire                                 trap_halted_o, // which is here
+    // Translation and PMP
+    output wire                                 sfence_o,      // an SFENCE.VMA takes effect
+    output wire                                 context_o,     // a CSR that a page walk depends on changes
+    output wire                                 access_o,      // an access waits for its translation or is going on
+    output wire                                 access_soon_o, // or will, in the next cycle
+    output wire               [63:0]            va_o,
+    output wire                                 write_o,
+    output wire                                 wide_o,        // 8 bytes
+    input  wire                                 pa_ok_i,       // translated, and the PMP has its verdict
+    input  wire               [63:0]            pa_i,
+    input  wire                                 pa_fault_i,    // the translation failed:
+    input  wire                                 pa_fault_page_i, // with a page fault, not an access fault
+    input  wire                                 pa_allow_i,    // the PMP allows it
+    // Data port. The request stays until its answer
+    output wire                                 req_may_o,     // from registers
+    output wire                                 req_o,
+    output wire                [1:0]            req_op_o,      // of slop_cache_pkg
+    output logic               [7:0]            req_bytes_o,
+    output logic              [63:0]            req_data_o,
+    input  wire                                 rsp_i,
+    input  wire               [63:0]            rsp_data_i,
+    output wire                                 pre_o,         // the next request: to va_o,
+    output wire                                 pre_load_o,    // to read
+    // A store of the window goes to the cache: it may end a reservation
+    /* verilator lint_off UNUSEDSIGNAL */
+    input  wire store_put_t                     put_i,
+    /* verilator lint_on UNUSEDSIGNAL */
+    input  wire                                 put_ready_i,
+    // FENCE.I
+    output wire                                 clean_o,       // no fetches: the cache writes everything back
+    output wire                                 inval_o        // now it has
+);
+  import slop_cache_pkg::DOP_LOAD, slop_cache_pkg::DOP_STORE, slop_cache_pkg::DOP_CLEAN;
+  localparam int unsigned AT_W = $clog2(HEADQ);
+  typedef logic [AT_W-1:0] at_t;
+
+  // What the head knows about an instruction.
+  typedef struct packed {
+    logic            stop;            // U_STOP
+    logic [1:0]      what;            // stop_e
+    logic            orders;          // a FENCE that orders
+    logic            writes;
+    rob_t            rob;
+    store_t          store;
+    reg_t            dst;
+    reg_t [2:0]      src;
+    logic [63:0]     konst;
+    logic [63:0]     pc;
+    logic            half;
+    logic [31:0]     insn;
+    slop_pkg::ctrl_t c;               // all 0 if there is no such instruction
+  } item_t;
+
+  // ---- The queue: a ring ----
+  logic  [HEADQ-1:0]       valid_q;
+  item_t [HEADQ-1:0]       item_q;
+  wait_t [HEADQ-1:0][2:0]  need_q;
+  at_t                     put_q, take_q;
+  logic  [NUM_LANES-1:0]   enters;
+  at_t   [NUM_LANES:0]     put;
+  item_t [NUM_LANES-1:0]   in;
+  always_comb begin
+    at_t p;
+    p = put_q;
+    for (int l = 0; l < int'(NUM_LANES); l++) begin
+      enters[l] = uop_i[l].d.valid && (uop_i[l].d.unit inside {U_HEAD, U_STOP});
+      put[l] = p;
+      p += at_t'(enters[l]);
+      in[l] = '{stop: uop_i[l].d.unit == U_STOP, what: uop_i[l].d.op[1:0], orders: 1'b0,
+                writes: uop_i[l].d.writes, rob: uop_i[l].rob, store: uop_i[l].store,
+                dst: uop_i[l].dst, src: '0, konst: uop_i[l].d.konst, pc: uop_i[l].d.pc,
+                half: uop_i[l].d.half, insn: uop_i[l].d.insn,
+                c: ctrl_i[l].valid ? ctrl_i[l] : '0};
+      in[l].orders = !in[l].stop && (uop_i[l].d.insn[6:0] == 7'b0001111);
+      if (in[l].stop && (in[l].what != STOP_INSN)) in[l].c = '0;
+      for (int s = 0; s < 3; s++)
+        if (uop_i[l].src[s].used) in[l].src[s] = uop_i[l].src[s].from;
+    end
+    put[NUM_LANES] = p;
+  end
+
+  // What an operand still waits for. A bet does not count here.
+  /* verilator lint_off UNUSEDSIGNAL */
+  function automatic wait_t still(input wait_t n, input reg_t src, input places_t places,
+                                  input wake_t wake);
+    still.place = n.place & ~places.gone;
+    still.load = n.load && !(wake.sure && !(|({src.fp, src.tag} ^ {wake.sure_fp, wake.sure_tag})));
+  endfunction
+  /* verilator lint_on UNUSEDSIGNAL */
+
+  // ---- S ----
+  typedef enum logic [3:0] {IDLE, READ, OPND, EXEC, MEM, TRAP, BOOK, TOLD, FAIL} state_e;
+  state_e state_q;
+  item_t  first;
+  /* verilator lint_off UNUSEDSIGNAL */
+  item_t  run_q;
+  /* verilator lint_on UNUSEDSIGNAL */
+  logic   start, is_mem, alone, drained;
+  assign first = item_q[take_q];
+  assign is_mem = first.c.mem_read || first.c.mem_write || first.orders;
+  assign drained = left_i.store == first.store;
+  assign alone = progress_i.oldest == first.rob;
+  assign start = (state_q == IDLE) && valid_q[take_q] && (need_q[take_q] == '0) && !flush_i.valid &&
+                 (first.stop ? alone && drained
+                             : certain(progress_i.any_other, progress_i.other, first.rob) &&
+                               (!is_mem || (drained && !(left_i.load &&
+                                                         rob_before(left_i.load_rob, first.rob)))));
+  assign pause_o = '{alu: 1'b0, mem: start};
+
+  always_ff @(posedge clk_i or negedge rst_ni)
+    if (!rst_ni) begin
+      valid_q <= '0;
+      put_q   <= '0;
+      take_q  <= '0;
+    end else if (flush_i.valid) begin
+      valid_q <= '0;
+      put_q   <= '0;
+      take_q  <= '0;
+    end else begin
+      if (start) valid_q[take_q] <= 1'b0;
+      take_q <= take_q + at_t'(start);
+      for (int l = 0; l < int'(NUM_LANES); l++) if (enters[l]) valid_q[put[l]] <= 1'b1;
+      put_q <= put[NUM_LANES];
+    end
+  always_ff @(posedge clk_i) begin
+    for (int i = 0; i < int'(HEADQ); i++) begin
+      for (int s = 0; s < 3; s++)
+        need_q[i][s] <= still(need_q[i][s], item_q[i].src[s], places_i, wake_i);
+      for (int l = 0; l < int'(NUM_LANES); l++)
+        if (enters[l] && (put[l] == at_t'(i))) begin
+          item_q[i] <= in[l];
+          need_q[i] <= wait_i[l];
+        end
+    end
+    if (start) run_q <= first;
+  end
+
+  // ---- G, X ----
+  logic [63:0] va_q, a_q, b_q;        // the address, rs1, rs2
+  assign go_o = '{valid: state_q == READ, src: run_q.src};
+  always_ff @(posedge clk_i)
+    if (state_q == OPND) begin
+      va_q <= opnd_i[0] + run_q.konst;
+      a_q  <= opnd_i[0];
+      b_q  <= opnd_i[1];
+    end
+  /* verilator lint_off UNUSEDSIGNAL */
+  logic unused_c;
+  assign unused_c = ^opnd_i[2];       // for a fused multiply-add
+  /* verilator lint_on UNUSEDSIGNAL */
+
+  // ---- EXEC ----
+  slop_pkg::ctrl_t c;
+  logic            fence_i, system, missing;
+  logic            csr_writes, csr_steers;
+  assign c = run_q.c;
+  // FENCE.I decodes as nothing: today's core looks at the bits, too.
+  assign fence_i = run_q.stop && c.valid && (run_q.insn[6:0] == 7'b0001111);
+  assign system = c.mret || c.sret || c.wfi || c.sfence;
+  assign missing = c.fp_op || c.vec;  // still to come (#192)
+  assign csr_addr_o = run_q.konst[11:0];
+  assign csr_intent_o = (c.funct3[1:0] == 2'b01) || (run_q.insn[19:15] != 5'd0);
+  assign csr_writes = c.csr && csr_intent_o;
+  // satp, the PMP, mstatus and sstatus: younger instructions were fetched,
+  // decoded or translated under the old ones.
+  assign csr_steers = csr_writes && ((csr_addr_o[11:7] == 5'b00111) ||
+                                     (csr_addr_o inside {12'h180, 12'h300, 12'h100}));
+  assign sys_op_o = c.mret ? 3'd1 : c.sret ? 3'd2 : c.wfi ? 3'd3 : c.sfence ? 3'd4 : 3'd0;
+  always_comb begin
+    logic [63:0] src;
+    src = c.csr_imm ? {59'd0, run_q.insn[19:15]} : a_q;
+    unique case (c.funct3[1:0])
+      2'b01:   csr_wdata_o = src;                      // CSRRW(I)
+      2'b10:   csr_wdata_o = csr_rmw_rdata_i | src;    // CSRRS(I)
+      default: csr_wdata_o = csr_rmw_rdata_i & ~src;   // CSRRC(I)
+    endcase
+  end
+
+  // What traps before it reaches memory, in the order of today's core.
+  logic        exec_traps, misaligned;
+  logic [63:0] exec_cause, exec_tval;
+  always_comb begin
+    unique case (c.funct3[1:0])
+      2'b00:   misaligned = 1'b0;
+      2'b01:   misaligned = va_q[0];
+      2'b10:   misaligned = |va_q[1:0];
+      default: misaligned = |va_q[2:0];
+    endcase
+    misaligned &= c.mem_read || c.mem_write;
+    exec_traps = 1'b1;
+    exec_cause = slop_pkg::CAUSE_ILLEGAL_INSTR;
+    exec_tval = {32'd0, run_q.insn};
+    if (run_q.stop && (run_q.what == STOP_IRQ)) begin
+      exec_traps = irq_i;
+      exec_cause = irq_cause_i;
+      exec_tval = 64'd0;
+    end else if (run_q.stop && (run_q.what != STOP_INSN)) begin
+      exec_cause = (run_q.what == STOP_PAGE) ? 64'd12 : 64'd1;
+      exec_tval = run_q.konst;
+    end else if (c.ecall) begin
+      exec_cause = {60'd0, 2'b10, priv_i};
+      exec_tval = 64'd0;
+    end else if (c.ebreak) begin
+      exec_cause = slop_pkg::CAUSE_BREAKPOINT;
+      exec_tval = run_q.pc;
+    end else if (misaligned) begin
+      exec_cause = c.mem_write ? slop_pkg::CAUSE_STORE_MISALIGN : slop_pkg::CAUSE_LOAD_MISALIGN;
+      exec_tval = va_q;
+    end else begin
+      exec_traps = !c.valid || missing || (c.csr && csr_illegal_i) || (system && sys_illegal_i);
+    end
+  end
+
+  // ---- MEM ----
+  logic        refused, uses_port, port_done, writing, done, sc_ok, traps;
+  logic [63:0] store_data, load_word, loaded;
+  assign access_o = (state_q == MEM) && !fence_i;
+  assign access_soon_o = (state_q == EXEC) && (c.mem_read || c.mem_write);
+  assign va_o = va_q;
+  assign write_o = c.mem_write;
+  assign wide_o = c.funct3[1:0] == 2'b11;
+  // The PMP says no, or the address has more than 56 bits.
+  assign refused = pa_ok_i && (!pa_allow_i || (|pa_i[63:56]));
+  assign traps = access_o && (pa_fault_i || refused);
+  assign uses_port = access_o && pa_ok_i && !refused && !(c.sc && !sc_ok);
+  assign done = (state_q == MEM) &&
+                ((fence_i || uses_port) ? port_done
+                                        : pa_ok_i && !refused);  // an SC that fails writes nothing
+  slop_amo u_amo (
+      .clk_i, .rst_ni,
+      .ctrl_i     (c),
+      .pa_i       (pa_i),
+      .offset_i   (va_q[2:0]),
+      .rs2_i      (b_q),
+      .rsp_i      (rsp_i),
+      .rdata_i    (rsp_data_i),
+      .done_o     (port_done),
+      .write_o    (writing),
+      .wdata_o    (store_data),
+      .rdata_o    (load_word),
+      .complete_i (done && !fence_i),
+      .trap_i     (trap_o),
+      .store_i    (put_i.valid && put_ready_i),
+      .store_pa_i (put_i.addr),
+      .store_bytes_i (put_i.bytes),
+      .sc_ok_o    (sc_ok)
+  );
+  assign req_may_o = state_q == MEM;
+  assign req_o = uses_port || ((state_q == MEM) && fence_i);
+  assign req_op_o = fence_i ? DOP_CLEAN
+                  : (c.mem_write && (!c.amo || writing)) ? DOP_STORE : DOP_LOAD;
+  // The bytes of the aligned doubleword, also for a load: a device sees them.
+  always_comb begin
+    unique case (c.funct3[1:0])
+      2'b00: begin
+        req_bytes_o = 8'h01 << va_q[2:0];
+        req_data_o = {8{store_data[7:0]}};
+      end
+      2'b01: begin
+        req_bytes_o = 8'h03 << {va_q[2:1], 1'b0};
+        req_data_o = {4{store_data[15:0]}};
+      end
+      2'b10: begin
+        req_bytes_o = 8'h0F << {va_q[2], 2'b00};
+        req_data_o = {2{store_data[31:0]}};
+      end
+      default: begin
+        req_bytes_o = 8'hFF;
+        req_data_o = store_data;
+      end
+    endcase
+    if (fence_i) req_bytes_o = 8'h00;
+  end
+  // The cache reads its RAMs one cycle ahead; for an AMO, too, before it writes.
+  assign pre_o = access_soon_o || (access_o && c.amo && !writing);
+  assign pre_load_o = access_soon_o && c.mem_read && !c.sc;
+  assign clean_o = (state_q == MEM) && fence_i;
+  assign inval_o = clean_o && done;
+
+  always_comb begin
+    logic [63:0] word;
+    word = load_word >> {va_q[2:0], 3'b000};
+    unique case (c.funct3)
+      3'b000:  loaded = {{56{word[7]}}, word[7:0]};
+      3'b001:  loaded = {{48{word[15]}}, word[15:0]};
+      3'b010:  loaded = {{32{word[31]}}, word[31:0]};
+      3'b100:  loaded = {56'd0, word[7:0]};
+      3'b101:  loaded = {48'd0, word[15:0]};
+      3'b110:  loaded = {32'd0, word[31:0]};
+      default: loaded = word;
+    endcase
+    if (c.fp_rd && !c.fmt_d) loaded = {32'hFFFF_FFFF, word[31:0]};
+    if (c.sc) loaded = {63'd0, !sc_ok};
+  end
+
+  // ---- What becomes of it ----
+  typedef enum logic [2:0] {
+    NOTHING,                          // it only sends fetch to next_o
+    TAKE_TRAP, RETURN, FLUSH_TLB, WRITE_CSR
+  } effect_e;                         // in the cycle of the flush
+  effect_e     effect_q;
+  logic [2:0]  count_q;               // cycles since its result was booked
+  logic [63:0] result_q, cause_q, tval_q;
+  logic        exec_steers;
+  assign exec_steers = c.mret || c.sret || c.sfence || csr_steers;
+  assign result_o = result_q;
+  assign book_o = '{valid: state_q == BOOK, rob: run_q.rob, dst: run_q.dst};
+  assign runs_o = '{valid: state_q != IDLE, rob: run_q.rob};
+  assign trap_cause_o = cause_q;
+  assign trap_tval_o = tval_q;
+  assign trap_pc_o = run_q.pc;
+  assign trap_halted_o = (state_q == TRAP) && trap_halt_i && (progress_i.oldest == run_q.rob);
+
+  logic takes_effect;
+  assign takes_effect = (state_q == FAIL) && flush_i.valid;
+  assign trap_o = takes_effect && (effect_q == TAKE_TRAP);
+  assign ret_o = takes_effect && (effect_q == RETURN);
+  assign sfence_o = takes_effect && (effect_q == FLUSH_TLB);
+  assign context_o = takes_effect && (effect_q == WRITE_CSR);
+  // slop_csr does not write if it says csr_illegal_i.
+  assign csr_we_o = context_o || ((state_q == EXEC) && csr_writes && !csr_steers);
+
+  always_ff @(posedge clk_i or negedge rst_ni)
+    if (!rst_ni) begin
+      state_q  <= IDLE;
+      report_o <= '0;
+      over_o   <= '0;
+    end else begin
+      report_o <= '0;
+      report_o.at <= run_q.rob[ROB_W-1:0];
+      over_o <= '{valid: 1'b0, rob: run_q.rob};
+      unique case (state_q)
+        IDLE: if (start) state_q <= READ;
+        READ: state_q <= OPND;
+        OPND: state_q <= EXEC;
+        EXEC:
+          if (exec_traps)
+            state_q <= TRAP;
+          else if (run_q.stop && (run_q.what == STOP_IRQ)) begin
+            // The interrupt is gone. Go on, and put none before the next one.
+            state_q <= FAIL;
+            {report_o.valid, report_o.fail} <= '1;
+          end else if (c.mem_read || c.mem_write || fence_i)
+            state_q <= MEM;
+          else if (run_q.writes)
+            state_q <= BOOK;
+          else begin
+            state_q <= exec_steers ? FAIL : IDLE;
+            {report_o.valid, report_o.done} <= '1;
+            report_o.shut <= !exec_steers;
+            report_o.fail <= exec_steers;
+            over_o.valid <= 1'b1;
+          end
+        MEM:
+          if (traps)
+            state_q <= TRAP;
+          else if (done) begin
+            state_q <= run_q.writes ? BOOK : fence_i ? FAIL : IDLE;
+            report_o.valid <= 1'b1;
+            report_o.done <= !run_q.writes;
+            report_o.shut <= !fence_i;
+            report_o.fail <= fence_i;
+            over_o.valid <= 1'b1;
+          end
+        TRAP:                         // trap_target_i belongs to cause_q now
+          if (!trap_halt_i) begin
+            state_q <= FAIL;
+            {report_o.valid, report_o.fail} <= '1;
+          end
+        BOOK:                         // the load pipe says done. A CSR has not said shut yet
+          if (!book_taken_i) begin
+            state_q <= (c.csr && csr_steers) ? TOLD : IDLE;
+            if (c.csr && !csr_steers) {report_o.valid, report_o.shut} <= '1;
+          end
+        TOLD:                         // fail must not come before the done
+          if (count_q == 3'd3) begin
+            state_q <= FAIL;
+            {report_o.valid, report_o.fail} <= '1;
+          end
+        default:                      // FAIL
+          if (flush_i.valid) state_q <= IDLE;
+      endcase
+    end
+  always_ff @(posedge clk_i) begin
+    count_q <= (state_q == BOOK) ? '0 : count_q + 3'd1;
+    if (state_q == EXEC) begin
+      result_q <= csr_rdata_i;
+      cause_q  <= exec_cause;
+      tval_q   <= exec_tval;
+      effect_q <= exec_traps ? TAKE_TRAP : (c.mret || c.sret) ? RETURN : c.sfence ? FLUSH_TLB
+                : csr_steers ? WRITE_CSR : NOTHING;
+      next_o.to_head <= 1'b0;
+      next_o.pc <= (c.mret || c.sret) ? ret_pc_i : run_q.pc + (run_q.half ? 64'd2 : 64'd4);
+      if (run_q.stop && (run_q.what == STOP_IRQ)) next_o <= '{to_head: 1'b1, pc: run_q.pc};
+    end
+    if ((state_q == MEM) && done) result_q <= loaded;
+    if (traps) begin
+      cause_q  <= {60'd0, pa_fault_i && pa_fault_page_i, 1'b1, c.mem_write, 1'b1};  // 5, 7, 13, 15
+      tval_q   <= va_q;
+      effect_q <= TAKE_TRAP;
+    end
+    if (state_q == TRAP) next_o <= '{to_head: 1'b0, pc: trap_target_i};
+  end
+
+`ifndef SYNTHESIS
+  // What the head promises (docs/VERIFICATION.md) and what it relies on.
+  logic        chk_live_q;
+  logic [2:0]  chk_booked_q;          // cycles until the load pipe reads result_o
+  logic [63:0] chk_result_q;
+  initial chk_live_q = 1'b0;
+  always @(posedge clk_i or negedge rst_ni)
+    if (!rst_ni) begin
+      chk_live_q   <= 1'b1;
+      chk_booked_q <= '0;
+    end else if (chk_live_q) begin
+      for (int l = 0; l < int'(NUM_LANES); l++)
+        if (enters[l] && !flush_i.valid && valid_q[put[l]]) $error("slop_ooo_head: the queue is full");
+      if (flush_i.valid && !(state_q inside {IDLE, FAIL}))
+        $error("slop_ooo_head: a flush removes the instruction that runs here");
+      if ((state_q == EXEC) && missing && c.valid)
+        $error("slop_ooo_head: no unit yet for %h at %h", run_q.insn, run_q.pc);
+      if (((state_q inside {EXEC, MEM}) && run_q.stop || csr_we_o || ret_o || sfence_o || trap_o) &&
+          (progress_i.oldest != run_q.rob))
+        $error("slop_ooo_head: a CSR or the TLB changes, but older instructions are left");
+      if (req_o && !certain(progress_i.any_other, progress_i.other, run_q.rob))
+        $error("slop_ooo_head: an access of an instruction that can still be removed");
+      if (req_o && (left_i.store != run_q.store))
+        $error("slop_ooo_head: an access before the older stores");
+      if (rsp_i && !req_o) $error("slop_ooo_head: an answer that nobody waits for");
+      if (access_o && put_i.valid) $error("slop_ooo_head: a store of the window goes to the cache during an access");
+      chk_booked_q <= (book_o.valid && !book_taken_i) ? 3'd4 : chk_booked_q - 3'(chk_booked_q != '0);
+      if (book_o.valid) chk_result_q <= result_o;
+      if ((chk_booked_q != '0) && (result_o != chk_result_q))
+        $error("slop_ooo_head: a result changes before the load pipe has it");
+    end
+`endif
+endmodule
+`default_nettype wire
