@@ -1,11 +1,90 @@
 // Directed privileged-architecture tests (issue #18 stage 3a):
 // CSR semantics, precise trap entry/return, delegation, S/U
 // privilege drops, PMP, and a timer interrupt (the harness asserts
-// irq_m_timer_i once via --irq-timer-after). Runs in handled mode
+// irq_m_timer_i once via --irq-timer-after); from 15 on the status
+// register bugs of issue #228. Runs in handled mode
 // (trap_halt_i=0): handlers record cause/epc/tval and skip the
 // trapping instruction; the main flow asserts in line.
 // Convention as before: t0 = test number, exit store 0 = pass.
-    .option norvc
+    .option arch, +v
+    .option norvc                  // norvc last: gas 13 .option arch resets it
+
+.equ FS,    (3 << 13)
+.equ VS,    (3 << 9)
+.equ CLEAN, (2 << 13) | (2 << 9)
+
+// Run \insn with FS = VS = Clean, then FS, VS and SD must read \want.
+.macro FROM_CLEAN want, insn:vararg
+    csrc mstatus, s2               // s2 = the FS, VS and SD bits
+    csrs mstatus, s3               // s3 = CLEAN
+    \insn
+    csrr a0, mstatus
+    and a0, a0, s2
+    bne a0, \want, fail
+.endm
+// \csr belongs to the state with the field \fld (FS or VS): each write
+// makes that state Dirty and leaves the other one alone, reads change
+// nothing, and while the state is Off all of them trap without effect.
+.macro STATE_CSR n, csr, fld
+    li t0, \n
+    li s4, CLEAN | \fld
+    or s4, s4, s6                  // SD
+    li a3, 1
+    li a4, 0
+    FROM_CLEAN s4, csrrw a1, \csr, a3
+    FROM_CLEAN s4, csrrs a1, \csr, a3
+    FROM_CLEAN s4, csrrc a1, \csr, a3
+    FROM_CLEAN s4, csrrwi a1, \csr, 1
+    FROM_CLEAN s4, csrrsi a1, \csr, 1
+    FROM_CLEAN s4, csrrci a1, \csr, 1
+    FROM_CLEAN s4, csrrw x0, \csr, x0
+    FROM_CLEAN s4, csrrwi x0, \csr, 0
+    FROM_CLEAN s4, csrrs a1, \csr, a4  // no bit set, yet a write
+    FROM_CLEAN s4, csrrc a1, \csr, a4
+    FROM_CLEAN s3, csrrs a1, \csr, x0
+    FROM_CLEAN s3, csrrc a1, \csr, x0
+    FROM_CLEAN s3, csrrsi a1, \csr, 0
+    FROM_CLEAN s3, csrrci a1, \csr, 0
+    csrw \csr, a3
+    csrc mstatus, s2
+    li s4, CLEAN & ~(\fld)
+    csrs mstatus, s4
+    sd x0, 0(s5)                   // s5 = &handled_count
+    csrrw a1, \csr, x0
+    csrrs a1, \csr, a3
+    csrrc a1, \csr, a3
+    csrrwi a1, \csr, 0
+    csrrsi a1, \csr, 1
+    csrrci a1, \csr, 1
+    csrrs a1, \csr, x0
+    ld a1, 0(s5)
+    li a2, 7
+    bne a1, a2, fail
+    csrr a0, mstatus
+    and a0, a0, s2
+    bne a0, s4, fail
+    csrs mstatus, s3
+    csrr a1, \csr
+    bne a1, a3, fail
+    csrw \csr, x0
+.endm
+// Only the bits \mask of \csr can be set, and they can be cleared.
+.macro WARL n, csr, mask
+    li t0, \n
+    li a2, \mask
+    csrw \csr, x0
+    csrs \csr, s7                  // s7 = all ones
+    csrr a0, \csr
+    bne a0, a2, fail
+    csrc \csr, s7
+    csrr a0, \csr
+    bnez a0, fail
+    csrw \csr, s7
+    csrr a0, \csr
+    bne a0, a2, fail
+    csrw \csr, x0
+.endm
+
     .text
     .globl _start
 _start:
@@ -370,6 +449,55 @@ resume_m5:
     li a2, 0x500e                  // S code completed after the IRQ
     bne a1, a2, fail
 
+    // 15, 16: sret from M to S and to U clears MPRV (MPP = M, so that
+    // M's own loads and stores stay M's).
+    li t0, 15
+    li s2, (1 << 8)                // SPP = S, then U
+2:  la a0, resume_m6
+    la a1, resume_addr
+    sd a0, 0(a1)
+    la a0, s_illegal
+    csrw sepc, a0
+    li a0, (1 << 17) | (3 << 11)   // MPRV, MPP
+    or a0, a0, s2
+    csrw mstatus, a0
+    sret
+resume_m6:
+    csrr a0, mstatus
+    li a1, (1 << 17)
+    and a0, a0, a1
+    bnez a0, fail
+    la a0, saved_epc
+    ld a1, 0(a0)
+    la a2, s_illegal
+    bne a1, a2, fail
+    addi t0, t0, 1
+    mv a0, s2
+    li s2, 0
+    bnez a0, 2b
+
+    // 17-19: reserved bits read 0
+    li s7, -1
+    WARL 17, senvcfg, 1                     // FIOM
+    WARL 18, menvcfg, 0x2000000000000001    // ADUE, FIOM
+    li s3, CLEAN
+    csrs mstatus, s3
+    WARL 19, vstart, 511                    // VLEN = 512
+
+    // 20-26: FS and VS become Dirty by CSR instructions
+    li s6, 1
+    slli s6, s6, 63
+    li s2, FS | VS
+    or s2, s2, s6
+    la s5, handled_count
+    STATE_CSR 20, fflags, FS
+    STATE_CSR 21, frm, FS
+    STATE_CSR 22, fcsr, FS
+    STATE_CSR 23, vstart, VS
+    STATE_CSR 24, vxsat, VS
+    STATE_CSR 25, vxrm, VS
+    STATE_CSR 26, vcsr, VS
+
 pass:
     li t1, 0x10000000
     sd x0, 0(t1)
@@ -484,6 +612,10 @@ s_pmp_code:
 s_fetch_code:
     la a0, nox_fn
     jalr x0, 0(a0)                 // fetch in X-deny page: cause 1
+1:  j 1b
+
+s_illegal:
+    .word 0x00000000               // not delegated -> M
 1:  j 1b
 
 s_irq_code:

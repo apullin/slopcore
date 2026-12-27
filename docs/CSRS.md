@@ -149,7 +149,7 @@ selectors, and the debug trigger registers (`tselect`, `tdata1` to
 <a id="fflags"></a>
 ### `fflags` (0x001)
 
-Accrued FP exception flags. Access: U. Traps while `mstatus.FS` is Off. Same storage as [`fcsr`](#fcsr).
+Accrued FP exception flags. Access: U. Traps while `mstatus.FS` is Off; a write sets it to Dirty. Same storage as [`fcsr`](#fcsr).
 
 Specification: F: Floating-Point Control and Status Register.
 
@@ -164,7 +164,7 @@ Specification: F: Floating-Point Control and Status Register.
 <a id="frm"></a>
 ### `frm` (0x002)
 
-FP rounding mode. Access: U. Traps while `mstatus.FS` is Off. Same storage as [`fcsr`](#fcsr), shifted right by 5.
+FP rounding mode. Access: U. Traps while `mstatus.FS` is Off; a write sets it to Dirty. Same storage as [`fcsr`](#fcsr), shifted right by 5.
 
 Specification: F: Floating-Point Control and Status Register.
 
@@ -175,7 +175,7 @@ Specification: F: Floating-Point Control and Status Register.
 <a id="fcsr"></a>
 ### `fcsr` (0x003)
 
-FP control and status. Access: U. Traps while `mstatus.FS` is Off.
+FP control and status. Access: U. Traps while `mstatus.FS` is Off; a write sets it to Dirty.
 
 Specification: F: Floating-Point Control and Status Register.
 
@@ -187,18 +187,18 @@ Specification: F: Floating-Point Control and Status Register.
 <a id="vstart"></a>
 ### `vstart` (0x008)
 
-First element to execute. Cleared by every vector instruction that completes. Access: U. Traps while `mstatus.VS` is Off.
+First element to execute. Cleared by every vector instruction that completes. Access: U. Traps while `mstatus.VS` is Off; a write sets it to Dirty.
 
 Specification: V: Vector Start Index CSR vstart.
 
 | Bits | Field | Access | Reset | |
 |---|---|---|---|---|
-| 63:0 | VALUE | rw | 0 |  |
+| 8:0 | INDEX | rw | 0 | Element number. |
 
 <a id="vxsat"></a>
 ### `vxsat` (0x009)
 
-Fixed-point saturation flag. Access: U. Traps while `mstatus.VS` is Off. Same storage as [`vcsr`](#vcsr).
+Fixed-point saturation flag. Access: U. Traps while `mstatus.VS` is Off; a write sets it to Dirty. Same storage as [`vcsr`](#vcsr).
 
 Specification: V: Vector Fixed-Point Saturation Flag vxsat.
 
@@ -209,7 +209,7 @@ Specification: V: Vector Fixed-Point Saturation Flag vxsat.
 <a id="vxrm"></a>
 ### `vxrm` (0x00A)
 
-Fixed-point rounding mode. Access: U. Traps while `mstatus.VS` is Off. Same storage as [`vcsr`](#vcsr), shifted right by 1.
+Fixed-point rounding mode. Access: U. Traps while `mstatus.VS` is Off; a write sets it to Dirty. Same storage as [`vcsr`](#vcsr), shifted right by 1.
 
 Specification: V: Vector Fixed-Point Rounding Mode Register vxrm.
 
@@ -220,7 +220,7 @@ Specification: V: Vector Fixed-Point Rounding Mode Register vxrm.
 <a id="vcsr"></a>
 ### `vcsr` (0x00F)
 
-Vector control and status. Access: U. Traps while `mstatus.VS` is Off.
+Vector control and status. Access: U. Traps while `mstatus.VS` is Off; a write sets it to Dirty.
 
 Specification: V: Vector Control and Status Register vcsr.
 
@@ -290,13 +290,13 @@ Specification: Supervisor: Counter-Enable (scounteren) Register.
 <a id="senvcfg"></a>
 ### `senvcfg` (0x10A)
 
-Supervisor environment configuration. Storage only: nothing in the core depends on it. Access: S.
+Supervisor environment configuration. Access: S.
 
 Specification: Supervisor: Supervisor Environment Configuration (senvcfg) Register.
 
 | Bits | Field | Access | Reset | |
 |---|---|---|---|---|
-| 63:0 | VALUE | rw | 0 |  |
+| 0 | FIOM | rw | 0 | A fence of I/O orders memory too. Storage only: loads and stores already happen in order. |
 
 <a id="sscratch"></a>
 ### `sscratch` (0x140)
@@ -486,13 +486,14 @@ Specification: Machine: Machine Counter-Enable (mcounteren) Register.
 <a id="menvcfg"></a>
 ### `menvcfg` (0x30A)
 
-Machine environment configuration. Storage only: nothing in the core depends on it, and a 1 that reads back does not mean the feature exists. Access: M.
+Machine environment configuration. Access: M.
 
 Specification: Machine: Machine Environment Configuration (menvcfg) Register.
 
 | Bits | Field | Access | Reset | |
 |---|---|---|---|---|
-| 63:0 | VALUE | rw | 0 |  |
+| 61 | ADUE | rw | 0 | Hardware sets the A and D bits of page tables. Storage only: the core always sets them. |
+| 0 | FIOM | rw | 0 | A fence of I/O orders memory too. Storage only: loads and stores already happen in order. |
 
 <a id="mcountinhibit"></a>
 ### `mcountinhibit` (0x320)

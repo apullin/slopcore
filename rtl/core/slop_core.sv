@@ -1838,8 +1838,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
       : vls_maskls ? ((csr_vl + 64'd7) >> 3) : csr_vl;
   // Whole-register transfers iterate bytes; vstart counts
   // elements of the encoded EEW, so it is scaled to bytes.
-  assign vls_start_eff = !vls_whole ? csr_vstart :
-      (csr_vstart >= 64'd512) ? 64'd512 : (csr_vstart << vls_idx_eew);
+  assign vls_start_eff = !vls_whole ? csr_vstart : (csr_vstart << vls_idx_eew);
   assign vls_vm_eff = (vls_whole || vls_maskls) ? 1'b1 : exmem_vm_q;
   assign vls_vl10 = (vls_vl_eff > 64'd512) ? 10'd512 : vls_vl_eff[9:0];
   assign vls_start10 = (vls_start_eff > 64'd512) ? 10'd512
@@ -2292,6 +2291,9 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
   a_vl_max: assert property (@(posedge clk_i) disable iff (!chk_live_q)
       (!vls_ff_trim || (vls_cur <= 64'd512)) && (csr_vset_vl <= 64'd512))
     else $error("core: vl above VLMAX");
+  a_vstart_max: assert property (@(posedge clk_i) disable iff (!chk_live_q)
+      vls_fault |-> !vls_i[9])
+    else $error("core: vstart does not fit in 9 bits");
   a_vmul: assert property (@(posedge clk_i) disable iff (!chk_live_q)
       vmul_req |-> !mem_stall && !exmem_valid_q && !memwb_mulh_q)
     else $error("core: vector multiply while older instructions use the multiplier");
@@ -2704,8 +2706,8 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
       // the faulting element index.
       .vstart_we_i   (vec_commit ||
                       (vls_is && !trap_fire && (vls_done || vls_fault))),
-      .vstart_wdata_i(!vls_fault ? 64'd0 :
-                      vls_whole ? (vls_cur >> vls_idx_eew) : vls_cur),
+      .vstart_wdata_i(!vls_fault ? 9'd0 :
+                      vls_whole ? (vls_i[8:0] >> vls_idx_eew) : vls_i[8:0]),
       .vl_we_i       (vls_ff_trim && !trap_fire),
       .vl_wdata_i    (vls_cur[9:0]),
       .vxrm_o        (csr_vxrm),

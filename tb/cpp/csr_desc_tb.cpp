@@ -9,6 +9,8 @@
 //               that nothing else changes
 //   4 views     registers that share storage agree in both directions,
 //               under random delegation
+//   5 dirty     a write marks the FP or vector state it belongs to as
+//               Dirty, and nothing else does
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
@@ -35,7 +37,7 @@ std::map<std::string, int> g_seen;  // register: differences in this section
 const char* const kResult[] = {"allowed", "illegal instruction"};
 enum Mode { kM, kS, kU, kNumModes };
 const char* const kMode[] = {"M", "S", "U"};
-constexpr int kMstatus = 0x300, kMcountinhibit = 0x320;
+constexpr int kSstatus = 0x100, kMstatus = 0x300, kMcountinhibit = 0x320;
 
 // Prints the first two differences of each register in each section.
 #define ERR(reg, ...)                              \
@@ -261,7 +263,7 @@ void CheckWrites() {
 }
 // SD summarises FS and VS.
 void CheckSd() {
-  for (int addr : {0x300, 0x100}) {
+  for (int addr : {kMstatus, kSstatus}) {
     for (uint64_t x = 0; x < 16; x++) {
       Reset();
       Wr(addr, ((x & 3) << 9) | ((x >> 2) << 13));
@@ -301,6 +303,31 @@ void CheckViews() {
     }
   }
 }
+
+// ---- 5 ----
+void CheckDirty() {
+  for (const CsrReg& r : kCsrs) {
+    if (r.addr == kMstatus || r.addr == kSstatus) continue;  // they hold FS and VS
+    for (uint64_t x = 0; x < 16; x++) {
+      const uint64_t fs = x >> 2, vs = x & 3;
+      Prepare();
+      Wr(r.addr, RandomLegal(r));
+      const uint64_t old = Rd(r.addr);
+      Wr(kMstatus, fs << 13 | vs << 9);
+      Wr(r.addr, RandomLegal(r));
+      const bool off = (r.needs == 'F' && fs == 0) || (r.needs == 'V' && vs == 0);
+      const bool set = !off && (r.addr >> 10) != 3;
+      const uint64_t want_fs = set && r.needs == 'F' ? 3 : fs, want_vs = set && r.needs == 'V' ? 3 : vs;
+      const uint64_t s = Rd(kMstatus);
+      g_checks++;
+      if (((s >> 13) & 3) != want_fs || ((s >> 9) & 3) != want_vs)
+        ERR(r.name, "%s: a write turns FS, VS from %d, %d into %d, %d, described: %d, %d", r.name,
+            static_cast<int>(fs), static_cast<int>(vs), static_cast<int>((s >> 13) & 3),
+            static_cast<int>((s >> 9) & 3), static_cast<int>(want_fs), static_cast<int>(want_vs));
+      if (off && Rd(r.addr) != old) ERR(r.name, "%s: a write that traps changes it", r.name);
+    }
+  }
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -310,7 +337,7 @@ int main(int argc, char** argv) {
   Reset();
   const struct { const char* name; void (*run)(); } parts[] = {
       {"reset values", CheckReset}, {"access", CheckAccess}, {"writes", CheckWrites},
-      {"SD", CheckSd},              {"views", CheckViews}};
+      {"SD", CheckSd},              {"views", CheckViews},  {"dirty", CheckDirty}};
   for (const auto& p : parts) {
     const int before = g_errors;
     g_seen.clear();

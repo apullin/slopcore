@@ -549,7 +549,7 @@ string markdown(const vector<Reg>& regs, const string& intro) {
     if (needs == "TVM")
       o += " Traps in S-mode while `mstatus.TVM` is 1.";
     else if (!needs.empty())
-      o += " Traps while `mstatus." + needs + "` is Off.";
+      o += " Traps while `mstatus." + needs + "` is Off" + (r.read_only() ? "." : "; a write sets it to Dirty.");
     if (r.props.count("counter_bit"))
       o += " Below M-mode it needs bit " + (r.count == 1 ? num(r.val("counter_bit")) : "i") +
            " of `mcounteren`, in U-mode of `scounteren` too.";

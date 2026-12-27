@@ -194,6 +194,9 @@
 #define SLOP_FCSR_FFLAGS SLOP_UL_(0x1f)
 #define SLOP_FCSR_FRM SLOP_UL_(0xe0)
 
+/* vstart: First element to execute */
+#define SLOP_VSTART_INDEX SLOP_UL_(0x1ff)
+
 /* vxsat: Fixed-point saturation flag */
 #define SLOP_VXSAT_SAT SLOP_UL_(0x1)
 
@@ -247,6 +250,9 @@
 #define SLOP_SCOUNTEREN_TM SLOP_UL_(0x2)
 #define SLOP_SCOUNTEREN_IR SLOP_UL_(0x4)
 #define SLOP_SCOUNTEREN_HPM SLOP_UL_(0x7f8)
+
+/* senvcfg: Supervisor environment configuration */
+#define SLOP_SENVCFG_FIOM SLOP_UL_(0x1)
 
 /* sepc: Supervisor exception PC */
 #define SLOP_SEPC_PC SLOP_UL_(0xfffffffffffffffe)
@@ -337,6 +343,10 @@
 #define SLOP_MCOUNTEREN_TM SLOP_UL_(0x2)
 #define SLOP_MCOUNTEREN_IR SLOP_UL_(0x4)
 #define SLOP_MCOUNTEREN_HPM SLOP_UL_(0x7f8)
+
+/* menvcfg: Machine environment configuration */
+#define SLOP_MENVCFG_FIOM SLOP_UL_(0x1)
+#define SLOP_MENVCFG_ADUE SLOP_UL_(0x2000000000000000)
 
 /* mcountinhibit: Stop counters */
 #define SLOP_MCOUNTINHIBIT_CY SLOP_UL_(0x1)
