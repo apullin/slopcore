@@ -3,6 +3,7 @@
 #ifndef SLOP_CORE_MODEL_MODEL_H_
 #define SLOP_CORE_MODEL_MODEL_H_
 
+#include <algorithm>
 #include <cstdint>
 #include <vector>
 
@@ -21,6 +22,13 @@ struct MemoryConfig {
   int l2lat = 12;              // cycles to the first word from the L2
 };
 
+// What happens to a dirty line that has to make room for a new one.
+enum Victim {
+  kVictimBeats,   // its 8 beats follow the new line on the bus
+  kVictimBehind,  // a memory write of its own follows the new line
+  kVictimFirst,   // it is written before the new line is asked for
+};
+
 struct InOrderConfig {
   PredictorConfig pred;
   MemoryConfig mem;
@@ -30,6 +38,7 @@ struct InOrderConfig {
   int front = 0;      // extra stages between fetch and ID
   int load = 2;       // cycles from a load to an instruction that uses it
   int mul = 2, mulh = 3;
+  int victim = kVictimBehind;
 };
 
 // The queues hold an instruction from rename until it starts, the load
@@ -53,6 +62,7 @@ struct OooConfig {
   int alu = 1, load = 3, mul = 4;        // cycles until a user may start
   int recover = 3;      // cycles from a wrong branch's start to the next fetch
   int misses = 2;       // requests to memory at once
+  int victim = kVictimBeats;
   // Yes or no:
   int pairbranch = 1;   // two branches may be renamed in one cycle
   int wholegroup = 0;   // rename waits until the second one has a place too
@@ -61,6 +71,35 @@ struct OooConfig {
   int halves = 0;       // ALUs in two halves, one cycle between them
   int early = 0;        // moves and small additions done while renaming
   int plantbug = 0;     // for the self-check: some wrong guesses cost nothing
+  // The rules of docs/OOO_DESIGN.md. 0: the simpler core of the tables in
+  // docs/CORE_MODEL.md.
+  int lag = 0;          // cycles from a result to the earliest retirement
+  int flush = 0;        // no snapshots: rename goes on this many cycles after a
+                        // wrong branch has retired; snaps then limits the
+                        // branches in the window
+  int split = 0;        // a queue of iqint/2 for each ALU: one instruction enters
+                        // and one starts per cycle, branches only in the first
+  int hold = 0;         // cycles an instruction keeps its place in it after the start
+  int turn = 0;         // cycles until rename can fill a free place again, in the
+                        // window and in all queues. A load or store then keeps its
+                        // place in the memory queue until the cache has answered
+  int slow = 0;         // slow units start through the second ALU's slot. Their
+                        // results take the same slot (1) or the load's (2)
+  int head = 0;         // vector, atomic, FP and device instructions start when
+                        // nothing older can fail any more, one after the other,
+                        // and younger ones go on. Their results come `head`
+                        // cycles later than alone. 0: alone
+  int fp = 0;           // with head: 0 all FP there, 1 not its loads and stores,
+                        // 2 a queue for the FPU, 3 and an FPU with a new
+                        // instruction in every cycle
+  int utlb = 0;         // entries of a small TLB in front of the TLB, direct-mapped
+  int clmul = 0;        // carry-less multiply: cycles until a user may start, and
+  int clmulbusy = 1;    // until the next one may; 0: like an addition
+  int blocking = 0;     // the data cache answers nothing while a line comes
+  int sure = 0;         // until nothing older can fail any more, a load or store
+                        // does not ask for a missing page (1) or a missing line (2)
+  int learn = 0;        // branches that retire per cycle: the predictor learns one
+                        // at a time. 0: no limit
 };
 
 struct Result {
@@ -83,6 +122,23 @@ constexpr int kLineShift = 6;
 constexpr int kBeats = 8;  // 64-bit bus beats of a line
 
 int FpCycles(const Inst& x);  // cycles in EX, docs/CORE.md
+
+// Cycles the RTL spent on vector instruction i. An instruction stays in WB
+// while the next one keeps MEM busy, so the time of a vector load or store is
+// found at the instruction before it. Behind a vector operation, which has a
+// time of its own, both stay with that one. A vset takes one cycle.
+inline uint64_t VectorCycles(const std::vector<Inst>& in, size_t i) {
+  const auto memory = [](const Inst& x) { return (x.insn & 127) != 0x57; };
+  const auto works = [&](const Inst& x) {
+    return x.cls == kVector && !memory(x) && (x.insn >> 12 & 7) != 7;
+  };
+  const auto delta = [&](size_t k) { return std::max<uint64_t>(1, in[k].rtl - in[k - 1].rtl); };
+  if (i < 2) return 1;
+  if (!memory(in[i])) return works(in[i]) ? delta(i) : 1;
+  // Two that retired together: the first one has the time.
+  const size_t k = i > 2 && in[i - 1].rtl == in[i - 2].rtl ? i - 2 : i - 1;
+  return works(in[k]) ? 1 : delta(k);
+}
 
 struct Events {
   uint64_t imiss, dmiss, walks;

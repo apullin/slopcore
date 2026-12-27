@@ -19,22 +19,23 @@ Kind KindOf(const Trace& t, const Region& g) {
 }
 
 // One column of the table: a region, or many regions of a trace with more
-// than eight (the C kernels). Vector code is out of scope. Floating point
-// has its own column and is not part of the mean.
+// than eight (the C kernels). Floating-point and vector code have their own
+// columns and are not part of the mean.
 struct Column {
   std::string name;
   size_t trace;
   std::vector<size_t> regions;
 };
 
-std::vector<Column> Columns(const std::vector<Trace>& traces, bool fp) {
+std::vector<Column> Columns(const std::vector<Trace>& traces, Kind kind) {
   std::vector<Column> columns;
   for (size_t k = 0; k < traces.size(); k++) {
     const Trace& t = traces[k];
-    Column all = {t.name + (fp ? ".fp" : ""), k, {}};
+    const char* const endings[] = {"", ".fp", ".vec"};
+    Column all = {t.name + endings[kind], k, {}};
     for (size_t g = 0; g < t.regions.size(); g++) {
-      if (KindOf(t, t.regions[g]) != (fp ? kFloat : kInteger)) continue;
-      if (fp || t.regions.size() > 8) all.regions.push_back(g);
+      if (KindOf(t, t.regions[g]) != kind) continue;
+      if (kind != kInteger || t.regions.size() > 8) all.regions.push_back(g);
       else columns.push_back({t.regions[g].name, k, {g}});
     }
     if (!all.regions.empty()) columns.push_back(all);
@@ -56,14 +57,13 @@ Sum Total(const Column& c, const Result& r) {
   return s;
 }
 
-// Compares the in-order model with the cycles of the RTL in the trace.
+// Compares the model with the cycles of the RTL in the trace.
 int CompareRtl(const std::vector<Trace>& traces, const Config& c) {
   std::printf("%-14s %-18s %12s %12s %12s %8s\n", "trace", "region", "instructions",
               "RTL cycles", "model", "diff");
   for (const Trace& t : traces) {
     const Result r = Run(t, c);
     for (size_t g = 0; g < t.regions.size(); g++) {
-      if (KindOf(t, t.regions[g]) == kWithVector) continue;
       std::printf("%-14s %-18s %12" PRIu64 " %12" PRIu64 " %12" PRIu64 " %+7.2f%%\n",
                   t.name.c_str(), t.regions[g].name.c_str(), r.insts[g], r.rtl[g], r.cycles[g],
                   100.0 * double(r.cycles[g]) / double(r.rtl[g]) - 100);
@@ -76,9 +76,10 @@ int CompareRtl(const std::vector<Trace>& traces, const Config& c) {
 // mean speed (geometric) against the first configuration.
 int Table(const std::vector<Trace>& traces, const std::vector<Config>& configs, bool csv,
           bool gain) {
-  std::vector<Column> columns = Columns(traces, false);
+  std::vector<Column> columns = Columns(traces, kInteger);
   const size_t in_mean = columns.size();
-  for (const Column& c : Columns(traces, true)) columns.push_back(c);
+  for (Kind kind : {kFloat, kWithVector})
+    for (const Column& c : Columns(traces, kind)) columns.push_back(c);
   std::printf(csv ? "configuration" : "%-30s", "configuration");
   for (const Column& c : columns) std::printf(csv ? ",%s" : " %10.10s", c.name.c_str());
   std::printf(csv ? ",mean,wrong,imiss,dmiss\n" : " %8s %6s %6s %6s\n", "mean", "wrong",
@@ -117,7 +118,7 @@ int Table(const std::vector<Trace>& traces, const std::vector<Config>& configs, 
 int Usage() {
   std::printf(
       "core-model run [csv] [gain] CONFIG [+ CONFIG]... : TRACE...  instructions per cycle\n"
-      "core-model rtl [key=value]... : TRACE...                    in-order model against RTL\n"
+      "core-model rtl [CONFIG] : TRACE...                          model (today) against RTL\n"
       "core-model check : TRACE...                                  self-check\n"
       "core-model cut REGION SKIP COUNT : TRACE > OUT               a part of a region\n"
       "core-model pack [names=A,B..] [skip=N] [count=N] < +slop_trace text > TRACE\n\n"
