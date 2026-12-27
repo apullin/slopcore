@@ -88,7 +88,7 @@ instance). Packages:
 sudo apt install gcc-riscv64-linux-gnu g++-riscv64-linux-gnu libc6-dev-riscv64-cross \
   bc bison flex libssl-dev libelf-dev cpio make kmod device-tree-compiler \
   mmdebstrap debian-archive-keyring qemu-user-static binfmt-support \
-  qemu-system-misc e2fsprogs zstd python3-pexpect
+  qemu-system-misc e2fsprogs zstd
 ```
 
 Then, from the repository root:
@@ -142,10 +142,20 @@ kernel and disk image as the F2. Deviations, all from QEMU:
   optional NIC.
 - QEMU is fast: its timings say nothing about the FPGA (§7).
 
-`python3 scripts/qemu_slop_check.py [--fresh]` is the automated
-acceptance run: boot, log in on the console, compile and run the
-examples, check NUMA placement and RVV, sudo, a file surviving a
-reboot, and power-off.
+The automated acceptance run boots, logs in on the console, compiles and
+runs the examples, checks NUMA placement and RVV, sudo, a file surviving a
+reboot, and power-off:
+
+```sh
+make -C tools/linux-check
+build/linux-check/qemu_slop_check [--fresh]
+```
+
+It ends with exit status 1 and the names of the failed checks when
+something is wrong, also when Linux does not boot or a command hangs:
+every step has a time limit (15 minutes for the boot, times `--scale`).
+`make -C tools/linux-check test` tests the program itself with recorded
+consoles, good and broken ones, and needs no QEMU.
 
 ## 4. Boot Debian on your F2
 
@@ -325,13 +335,13 @@ with `D` set to the directory of the downloads and the unpacked image
 above:
 
 ```sh
-sudo apt-get install -y python3-pexpect
 D=$PWD          # the directory you downloaded and unpacked into above
 cd ~/slopcore
+make -C tools/linux-check
 H="sudo fpga/host/slop_host --linux --fw $D/fw_jump.bin --image $D/Image --dtb $D/slop-f2.dtb --console --on-reboot exit"
-python3 scripts/qemu_slop_check.py --label F2 --scale 40 --no-reboot --stamp 1 --log f2-check.log \
+build/linux-check/qemu_slop_check --label F2 --scale 40 --no-reboot --stamp 1 --log f2-check.log \
   --cmd "$H --load 0xC80000000=$D/slop-debian-13-riscv64.ext4 --save 0xC80000000=$D/saved.ext4:8G"
-python3 scripts/qemu_slop_check.py --label F2 --scale 40 --persist-check 1 --log f2-persist.log \
+build/linux-check/qemu_slop_check --label F2 --scale 40 --persist-check 1 --log f2-persist.log \
   --cmd "$H --load 0xC80000000=$D/saved.ext4"
 ```
 
@@ -636,8 +646,8 @@ state.
 | `python3 -c 'print(...)'` | < 1 s | 1.0 s | 9.9 s | 6.8 s |
 | `poweroff` → host saved the 8 GiB disk | — | — | ≈ 1 min | 57 s |
 
-QEMU's own speed says nothing about the FPGA. `scripts/qemu_slop_check.py
---icount` runs QEMU so that guest time advances 16 ns per instruction —
+QEMU's own speed says nothing about the FPGA. `qemu_slop_check --icount`
+(§3) runs QEMU so that guest time advances 16 ns per instruction —
 a 62.5 MHz hart executing one instruction per cycle, a lower bound. The
 F2 hart (in order, blocking L1 caches, one memory request in flight)
 is estimated to average about 5 cycles per instruction on this
@@ -687,6 +697,6 @@ shows where the time goes.
 | `sw/linux/debian/examples/` | `~/examples` in the image |
 | `sw/linux/init.c`, `boot_stub.S` | initramfs `/init` (`SLOP_LINUX_BOOT_OK`) and the simulator boot stub |
 | `scripts/build_opensbi.sh`, `build_dtbs.sh`, `build_linux_kernel.sh`, `build_debian_rootfs.sh` | builds |
-| `scripts/qemu_slop_boot.sh`, `qemu_slop_check.py` | QEMU boot and acceptance run |
+| `scripts/qemu_slop_boot.sh`, `tools/linux-check/` | QEMU boot and acceptance run |
 | `fpga/scripts/slop-linux` | download, unpack, boot and save on an F2 (§4.1) |
 | `fpga/scripts/f2_playground_setup.sh` | one-time F2 instance setup (SDK, `slop_host`, AFI, `slop-run`, `slop-linux`) |

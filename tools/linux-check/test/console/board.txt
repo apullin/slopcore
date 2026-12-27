@@ -1,0 +1,74 @@
+[slop_host] slot 0: AFI agfi-0c8aa56fde1a48495, shell 0x10212415
+[slop_host] Slopcore CL version 0x00040001, build clock recipe 62.500 MHz, RAM window 81920 MiB at 0x80000000 (DDR4 64 GiB + HBM 16 GiB)
+[slop_host] HBM AXI clock: AWS_CLK_GEN recipe H0
+[slop_host] DDR4 ready, HBM ready (STATUS 0x00000ac1)
+[slop_host] loaded slop-disk-saved.ext4: 8589934592 bytes at 0xc80000000 (PCIS 0xc00000000) in 2.422 s = 3.55 GB/s, head/tail verified in 0.000 s
+[slop_host] loaded fw_jump.bin: 277840 bytes at 0x80000000 (PCIS 0x0) in 0.000 s = 3.66 GB/s, head/tail verified in 0.000 s
+[slop_host] loaded Image: 15470592 bytes at 0x80200000 (PCIS 0x200000) in 0.004 s = 3.55 GB/s, head/tail verified in 0.000 s
+[slop_host] loaded slop-f2.dtb: 6976 bytes at 0x83000000 (PCIS 0x3000000) in 0.000 s = 6.23 GB/s, head/tail verified in 0.000 s
+[slop_host] console: Ctrl-] detaches
+[slop_host] SoC released: boot PC 0x1000, caches on, timeout 0 s
+
+OpenSBI v1.9
+Platform Name               : Slopcore RV64 SoC on AWS F2 (VU47P)
+Boot HART ID                : 0
+[    0.000000] Linux version 6.12.114-slop (slop@slop-build) (riscv64-linux-gnu-gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, GNU ld (GNU Binutils for Ubuntu) 2.42) #1 SMP Thu Oct 22 07:20:18 UTC 2026
+[    0.000000] Kernel command line: console=ttyS0,115200 earlycon=sbi root=/dev/pmem0 rootfstype=ext4 ro rootwait no4lvl
+[    8.131168] EXT4-fs (pmem0): mounted filesystem c85885cf-db40-4762-a107-7c9f48b5cbff ro with ordered data mode. Quota mode: disabled.
+[    8.216118] Run /sbin/init as init process
+Welcome to Debian GNU/Linux 13 (trixie)!
+ EXT4-fs (pmem0): re-mounted c85885cf-db40-4762-a107-7c9f48b5cbff r/w.
+[  111.704329] systemd[1]: Starting systemd-random-seed.service - Load/Save OS Random Seed...
+         Starting systemd-random-seed.service - Load/Save OS Random Seed...
+[  129.754511] systemd[1]: Finished systemd-random-seed.service - Load/Save OS Random Seed.
+[  OK  ] Finished systemd-random-seed.service - Load/Save OS Random Seed.
+[  OK  ] Reached target sysinit.target - System Initialization.
+[  OK  ] Reached target basic.target - Basic System.
+         Starting slop-boot-ok.service - S…t-complete marker on the console...
+SLOP_LINUX_BOOT_OK Debian GNU/Linux 13 (trixie) up, login prompt next (kernel uptime 203.95 s)
+M  OK  ] Finished slop-boot-ok.service - S…oot-complete marker on the console.
+  OK  ] Started serial-getty@ttyS0.service - Serial Getty on ttyS0.
+[  OK  ] Reached target getty.target - Login Prompts.
+[  OK  ] Started systemd-logind.service - User Login Management.
+[  OK  ] Reached target multi-user.target - Multi-User System.
+
+Slopcore RV64 SoC - Debian GNU/Linux 13 slop ttyS0
+Log in as slop (password slop, sudo) or root (password slop).
+
+slop login: {{line root}}
+Password: {{secret slop}}
+Linux slop 6.12.114-slop #1 SMP Thu Oct 22 07:20:18 UTC 2026 riscv64
+
+  Slopcore RV64 SoC on AWS F2 (VU47P)
+  CPU     1 hart, rv64imafdch_zicntr_zicond_zicsr_zifencei_zca_zcb_zcd_zba_zbb_zbc_zbkb_zbkc_zbkx_zbs_zknd_zkne_zknh_zve32f_zve32x_zve64d_zve64f_zve64x, sv39, timebase 62.5 MHz
+  Memory  node 0 (DDR4) 47.2 GiB  node 1 (HBM)  15.7 GiB 
+          default allocations use node 0; HBM: numactl --membind=1 <cmd>
+  Disk    /dev/pmem0 16.0 GiB (root, ext4); poweroff before saving it back
+
+Debian GNU/Linux on the Slopcore RV64 SoC. Guide: docs/LINUX.md in the
+Slopcore repository. Examples: ~/examples (make && make run).
+The programs included with Debian are free software; see
+/usr/share/doc/*/copyright. Debian comes with ABSOLUTELY NO WARRANTY.
+{{size 50;160}}root@slop:~# {{line export PS1='SLOPPS> '; stty cols 160 rows 50}}
+SLOPPS> {{line cat /home/slop/persist.txt}}
+slop-persist-1792687043
+SLOPPS> {{line systemd-analyze; journalctl --list-boots --no-pager | tail -3}}
+Startup finished in 10.647s (kernel) + 3min 20.738s (userspace) = 3min 31.386s 
+multi-user.target reached after 3min 20.694s in userspace.
+IDX BOOT ID                          FIRST ENTRY                 LAST ENTRY
+ -1 47c70532c4c54fe9a8a26db36ff90b4c Thu 2026-10-22 16:42:04 UTC Thu 2026-10-22 17:08:36 UTC
+  0 0b65c188ac9b4108b56bf6d2bcd40ff5 Thu 2026-10-22 17:13:37 UTC Thu 2026-10-22 17:15:20 UTC
+SLOPPS> {{line poweroff}}
+         Stopping session-c1.scope - Session c1 of User root...
+         Stopping systemd-random-seed.service - Load/Save OS Random Seed...
+[  OK  ] Stopped systemd-random-seed.service - Load/Save OS Random Seed.
+[  OK  ] Reached target shutdown.target - System Shutdown.
+[  OK  ] Reached target final.target - Late Shutdown Services.
+[  282.312415] EXT4-fs (pmem0): re-mounted c85885cf-db40-4762-a107-7c9f48b5cbff ro.
+[  283.067283] systemd-shutdown[1]: Powering off.
+[  283.071514] reboot: Power down
+
+[slop_host] result: PASS (finisher: power off) after 412.100 s, 25756227374 core cycles
+[slop_host] measured core clock: 62.500 MHz (cycle counter / wall time; build recipe 62.500 MHz)
+[slop_host] traps: 289176, last cause 0x0000000000000009 pc 0xffffffff8000a50c, STATUS 0x00000ad0
+[slop_host] saved 0xc80000000+0x200000000 (PCIS 0xc00000000) to slop-disk-saved2.ext4: PCIS read 10.957 s = 0.78 GB/s, file write 6.286 s
