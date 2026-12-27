@@ -622,12 +622,14 @@ Bytes per cycle for whole calls, plain C and the library. More is better; at
 | HMAC-SHA-256 | 0.007 | 0.008 | 0.032 | 0.044 | 0.042 | 0.059 | 1.4x |
 | AES-128-CTR | 0.027 | 0.177 | 0.031 | 0.346 | 0.031 | 0.344 | 11.2x |
 | AES-256-CTR | 0.020 | 0.152 | 0.022 | 0.276 | 0.022 | 0.275 | 12.5x |
-| AES-128-GCM | 0.010 | 0.086 | 0.014 | 0.233 | 0.014 | 0.246 | 17.3x |
-| AES-256-GCM | 0.009 | 0.079 | 0.012 | 0.197 | 0.012 | 0.207 | 17.3x |
-| CRC-32 | 0.170 | 0.727 | 0.217 | 1.491 | 0.218 | 1.582 | 7.3x |
+| AES-128-GCM | 0.010 | 0.071 | 0.014 | 0.158 | 0.014 | 0.165 | 11.6x |
+| AES-256-GCM | 0.009 | 0.066 | 0.012 | 0.141 | 0.012 | 0.146 | 12.2x |
+| CRC-32 | 0.174 | 0.435 | 0.218 | 0.599 | 0.218 | 0.613 | 2.8x |
 
 Measured with `make -C sim perf BENCHES=crypto_lib MEM=soc` on the simulated
-core of commit `21be497` (caches on, memory latency of 1 cycle, GCC 16.2, `-O2`).
+core of commit `21be497` (caches on, memory latency of 1 cycle, GCC 16.2, `-O2`),
+GCM and CRC-32 again with the smaller carry-less multiply (#209), which made
+AES-GCM about a third slower and CRC-32 2.6 times.
 [`sw/bench/crypto_lib`](../sw/bench/crypto_lib/README.md) says what the plain
 C is. AES gains the most because C needs table lookups for it. The core has no
 instructions for whole SHA-2 rounds, only for four functions inside them.
@@ -745,10 +747,12 @@ curves, use `unsigned __int128` products: the compiler turns them into `mul`
 and `mulhu`.
 
 The CPU can start one of these instructions every cycle. An instruction
-that uses the result waits 1 cycle for it, or 2 for AES. Interleaving two or
-more AES blocks fills that wait: 2 KB of AES-128-CTR took 8,383 cycles one
-block at a time and 6,087 cycles two at a time. GCC does not know about the
-wait and undoes the interleaving, so compile such code with
+that uses the result waits 1 cycle for it, or 2 for AES. A carry-less
+multiply is slower: everything behind it waits 4 cycles, and an instruction
+that uses the result 5. Interleaving two or more AES blocks fills their
+wait: 2 KB of AES-128-CTR took 8,383 cycles one block at a time and 6,087
+cycles two at a time. GCC does not know about the wait and undoes the
+interleaving, so compile such code with
 `-fno-schedule-insns -fno-schedule-insns2`.
 
 Measured with `make -C sim socrtl` (`sw/soc-tests/cpu_soc_test.c`, GCC 16.2,
@@ -1019,7 +1023,7 @@ which PASS was printed, including startup and UART output.
 | [`timer_irq`](../sw/examples/timer_irq/timer_irq.c) | CLINT timer: pending but not taken while masked, exactly 10 periodic interrupts while sleeping in `wfi`, none after `slop_timer_off()`, one `msip` software interrupt | latency up to 87 cycles, 10 ticks in 18,062 cycles (9 × 2000 period) | 50k |
 | [`block_timer`](../sw/examples/block_timer/block_timer.c) | `slop_time.h`: named, repeated and nested blocks; an empty block takes 0 cycles, n dependent additions take n; an interrupt inside a block is reported; writes to `mtime` and `mcycle` do not disturb the timer | exact to the cycle | 71k |
 | [`sha256`](../sw/examples/sha256/sha256.c) | SHA-256 with the crypto library, in one call and in pieces, and in textbook C: FIPS vectors, 55 and 200 bytes vs hashlib, cycle counts | 1 KiB: C 41,694 / library 18,435 cycles | 156k |
-| [`aes`](../sw/examples/aes/aes.c) | the crypto library's AES-256-GCM and AES-128-CTR against published answers; a changed message is refused | 1 KiB with AES-128: CTR 2,948 cycles, GCM 4,386 | 49k |
+| [`aes`](../sw/examples/aes/aes.c) | the crypto library's AES-256-GCM and AES-128-CTR against published answers; a changed message is refused | 1 KiB with AES-128: CTR 2,948 cycles, GCM 6,473 | 54k |
 | [`crypto_instr`](../sw/examples/crypto_instr/crypto_instr.c) | every function of `slop_crypto.h`: AES-128 and AES-256 both ways (FIPS 197), SHA-256 and SHA-512 (FIPS 180-4), carry-less products and an S-box from the literature, and all 21 functions against plain C on 2,064 pairs of values | — | 3.88M |
 | [`vector_dot`](../sw/examples/vector_dot/vector_dot.c) | RVV intrinsics: VLEN = 512, int32 dot product == scalar for lengths 0..100 and 1000, vector byte copy at unaligned offsets with guard bytes intact | see [section 11](#11-vector-code) | 256k |
 | [`hbm_touch`](../sw/examples/hbm_touch/hbm_touch.c) | **F2 memory map only** ([section 8.1](#81-the-f2-memory-map-64-gib-ddr4-and-16-gib-hbm)): a bump allocator over HBM, 256 KiB written and read back at the start and end of HBM and in DDR4 at +32 GiB, no aliasing | `fpga_top_tb_f2`: ~190 cycles per line written, 180 read (simulated AXI timing, not F2 latency) | 5.37M (`fpga_top_tb_f2`, GCC 16.1; 6.15M with Ubuntu's GCC 13.2) |
