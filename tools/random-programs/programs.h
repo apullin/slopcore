@@ -29,10 +29,12 @@ using Run = std::vector<Step>;
 // `ended` whether it was reached. timer: leave out what the timer adds.
 Run ReadCore(const std::string& path, bool timer, bool* ended);   // +slop_trace
 Run ReadSpike(const std::string& path, bool* ended);  // -l --log-commits
-// The first difference in words, empty if there is none.
-std::string Compare(const Run& want, const Run& got);
+// The first difference in words, empty if there is none. Spike logs CSRs that
+// change on the side too, so with it only those that both log must agree.
+std::string Compare(const Run& want, const Run& got, bool spike);
 
 // How often the situations came up that are hard for an out-of-order core.
+// Empty if the core model cannot read the trace.
 using Counts = std::map<std::string, uint64_t>;
 extern const char kLongest[];  // this one is a maximum, not a sum
 Counts Measure(const std::string& elf, const std::string& trace, const std::string& packed);

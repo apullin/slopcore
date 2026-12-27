@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install the tools for `make -C sim formal` (docs/VERIFICATION.md,
-# "Formal proofs") into deps/oss-cad-suite: Yosys, ABC, Bitwuzla and Yices
-# of a pinned OSS CAD Suite. Does nothing if they are there already.
+# "Formal proofs") into deps/oss-cad-suite: Yosys, ABC and Bitwuzla of a
+# pinned OSS CAD Suite. Does nothing if they are there already.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 DEST=deps/oss-cad-suite
@@ -26,11 +26,11 @@ curl -fsSL --retry 5 -o "$tmp/suite.tgz" \
 echo "$sha  $tmp/suite.tgz" | shasum -a 256 -c
 mkdir "$tmp/suite"
 tar -xzf "$tmp/suite.tgz" -C "$tmp/suite" --strip-components 1
-# Only these four: the rest is large, and much of it needs Python.
+# Only these three: the rest is large, and much of it needs Python.
 rm -rf "$DEST"
 mkdir -p "$DEST"/{bin,libexec,lib,share}
 # Some are a script in bin that starts the program in libexec.
-for file in {bin,libexec}/{yosys,yosys-abc,bitwuzla,yices-smt2} libexec/realpath; do
+for file in {bin,libexec}/{yosys,yosys-abc,bitwuzla} libexec/realpath; do
   if [ -e "$tmp/suite/$file" ]; then cp "$tmp/suite/$file" "$DEST/$file"; fi
 done
 find "$tmp/suite/lib" -maxdepth 1 ! -type d -exec cp -P {} "$DEST/lib/" \;
@@ -39,5 +39,4 @@ cp -R "$tmp/suite/share/yosys" "$DEST/share/"
 cp -R "$tmp/suite/license" "$DEST/"
 "$DEST/bin/yosys" --version
 "$DEST/bin/bitwuzla" --version
-"$DEST/bin/yices-smt2" --version
 echo "$RELEASE" > "$DEST/slop-release"
