@@ -12,6 +12,7 @@ alone (#187, [OOO_CIRCUITS.md](OOO_CIRCUITS.md)).
 - [The sizes](#the-sizes)
 - [Other choices](#other-choices)
 - [Branch predictors](#branch-predictors)
+- [Real programs](#real-programs)
 - [How far to trust it](#how-far-to-trust-it)
 - [What is modelled](#what-is-modelled)
 
@@ -163,8 +164,8 @@ in the planned cores, which also guess indirect jumps:
 **Direction (#180).** Only tagged tables with several history lengths help;
 counters picked with global history do not. On today's core they bring 4.5%
 on CoreMark but only 1.2% on average. Out of order 512 to 1,024 entries per
-table are enough for these programs. Their code is small, so large programs
-may want more.
+table are enough for these programs. Their code is small; large programs
+want more, see [Real programs](#real-programs).
 
 The model reads all four tables in the cycle of the guess, which block RAM
 cannot do. Today's core has the predictor `ahead:2048` instead
@@ -224,6 +225,254 @@ average. The planned cores need 128 or more.
 **For today's core**, 64 targets, `tage:512`, path history and 8 returns
 together bring 4.6% on average and 6.4% on CoreMark.
 
+## Real programs
+
+The programs above are small, and most of them fit into the caches. For the
+caches, the TLB and the predictors (#173) the model replays real programs and the
+kernel under them. Slopcore Debian boots, compiles a C file with gcc, runs a
+Python script (words of a 4 MB text, sorting, JSON), packs and unpacks 4 MB with
+gzip, and logs in over SSH on the same machine. The RTL simulator is too slow for
+that. QEMU is not, and a plugin
+([`qemu_trace.cpp`](../tools/core-model/qemu_trace.cpp)) writes down every
+instruction and the address of every load and store.
+
+```sh
+tools/core-model/record_qemu.sh check    # is the recorder right?
+tools/core-model/record_qemu.sh          # 45 traces, 1.6 GB, 5 minutes
+tools/core-model/sizes_real.sh misses    # misses of all sizes, 6 minutes
+tools/core-model/sizes_real.sh speed     # speed of all sizes, 4 hours on 4 processors
+tools/core-model/sizes_real.sh           # prints the tables; with 2468 those of the other windows
+```
+
+This needs Linux and QEMU 10 or newer; a container with Debian 13 is enough, and
+the script names the packages. QEMU's processor has the extensions of ours and no
+others. Its clock counts instructions, so a second recording on another machine
+gives the same 45 files, bit for bit.
+
+Every program has 9 windows, spread evenly over its run. In each of them the first
+3.3 million instructions fill the tables and the next 10 million count. Windows 1,
+3, 5, 7 and 9 give the results. The other four check that the choice does not
+matter: they move the numbers of the speed table by at most 1.5 percentage points,
+and by 2 to 4 for the two smaller instruction caches, no second-level cache and the
+64 counters. What a part brings alone moves more: +47% become +54% for the L1 caches of
+`today`, and +78% become +74% for its second-level cache.
+
+| Program | Instructions | In the kernel | `today`, per cycle | `design`, per cycle |
+|---|---:|---:|---:|---:|
+| Boot, from the reset on | 4,057 M | 59% | 0.22 | 0.30 |
+| gcc | 1,493 M | 4% | 0.23 | 0.27 |
+| Python | 638 M | 6% | 0.21 | 0.25 |
+| gzip | 876 M | 3% | 0.32 | 0.37 |
+| SSH login | 945 M | 16% | 0.39 | 0.46 |
+| CoreMark, to compare | | 0% | 1.06 | 1.58 |
+
+Real programs run at a quarter of CoreMark's speed, and most of the time goes into
+waiting for memory. The chosen sizes are in
+[PERFORMANCE.md](PERFORMANCE.md#sizes-for-real-programs).
+
+### Misses of real programs
+
+Per 1,000 instructions. "Others" is the mean of the other four windows, "long" that
+of one window of 300 million instructions per program (`COUNT=300000000 WINDOWS=1`).
+**Bold** is the chosen size.
+
+| | Boot | gcc | Python | gzip | SSH | Mean | Others | Long |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Instruction cache, 8 KiB, 2 ways (today) | 9.87 | 31.3 | 37.0 | 1.39 | 13.5 | 18.6 | 17.9 | 19.1 |
+| 16 KiB, 8 ways | 6.57 | 20.7 | 16.4 | 0.83 | 8.02 | 10.5 | 10.3 | 11.2 |
+| **32 KiB, 8 ways** | 4.49 | 14.2 | 6.91 | 0.39 | 5.94 | 6.39 | 5.51 | 6.27 |
+| 64 KiB, 8 ways | 2.91 | 8.84 | 2.42 | 0.14 | 4.21 | 3.70 | 2.74 | 3.25 |
+| Data cache, 8 KiB, 8 ways | 53.3 | 38.8 | 44.8 | 48.8 | 25.4 | 42.2 | 37.5 | 42.0 |
+| 16 KiB, 4 ways (today) | 41.9 | 24.9 | 29.2 | 38.8 | 15.1 | 30.0 | 25.9 | 28.4 |
+| **32 KiB, 8 ways** | 34.6 | 13.8 | 14.2 | 27.1 | 8.49 | 19.6 | 15.3 | 17.0 |
+| 64 KiB, 8 ways | 30.1 | 8.46 | 8.62 | 14.3 | 5.99 | 13.5 | 9.42 | 10.3 |
+| TLB, 32 entries (today) | 11.6 | 20.7 | 35.0 | 7.98 | 11.5 | 17.4 | 18.3 | 19.5 |
+| 64 | 3.83 | 10.7 | 17.4 | 0.12 | 4.74 | 7.35 | 6.83 | 7.99 |
+| 128 | 1.39 | 5.22 | 6.25 | 0.03 | 1.18 | 2.81 | 2.74 | 3.26 |
+| 32, then 256 | 1.12 | 3.20 | 3.23 | 0.02 | 0.96 | 1.71 | 1.49 | 1.86 |
+| 32, then 1,024 | 0.97 | 1.04 | 1.45 | 0.02 | 0.76 | 0.85 | 0.59 | 0.84 |
+| **... and SFENCE.VMA drops only what it names** | 0.42 | 0.35 | 0.11 | 0.01 | 0.11 | 0.20 | 0.10 | 0.16 |
+| 32, then 4,096, the same | 0.37 | 0.10 | 0.04 | 0.01 | 0.06 | 0.11 | 0.06 | 0.05 |
+| Target buffer, 16 entries (today) | 59.3 | 91.7 | 91.4 | 40.2 | 56.1 | 67.8 | 69.5 | 68.6 |
+| 256, 4 ways | 13.1 | 40.4 | 49.8 | 2.30 | 19.7 | 25.1 | 25.2 | 26.1 |
+| 1,024, 4 ways | 8.40 | 23.4 | 17.0 | 0.94 | 10.9 | 12.1 | 11.7 | 13.2 |
+| 4,096, 4 ways | 5.79 | 11.8 | 7.39 | 0.57 | 8.10 | 6.73 | 5.43 | 6.96 |
+| **4,096, 4 ways, never emptied** | 3.25 | 10.3 | 2.83 | 0.17 | 4.77 | 4.26 | 3.42 | 4.02 |
+| 16,384, 4 ways, never emptied | 1.36 | 3.80 | 0.55 | 0.07 | 1.56 | 1.47 | 1.27 | 1.44 |
+| Direction, 64 counters | 15.1 | 36.0 | 37.4 | 15.5 | 22.2 | 25.2 | 25.6 | 26.9 |
+| `ahead:2048` (today) | 5.72 | 18.3 | 7.16 | 9.64 | 7.71 | 9.71 | 8.68 | 10.1 |
+| `ahead:16384` | 4.19 | 11.8 | 4.77 | 9.20 | 5.06 | 7.00 | 6.50 | 7.46 |
+| **`ahead:2048+4096`** | 3.62 | 9.51 | 4.30 | 9.05 | 4.61 | 6.22 | 5.79 | |
+| `tage:1024` | 3.75 | 10.0 | 4.12 | 8.49 | 4.89 | 6.25 | 5.78 | 6.61 |
+| `tage:4096` | 2.67 | 6.18 | 3.02 | 8.25 | 2.97 | 4.62 | 4.39 | 5.09 |
+| Return stack, 4 entries | 0.48 | 1.02 | 0.73 | 0.11 | 0.65 | 0.60 | 0.59 | 0.62 |
+| **8 (today)** | 0.19 | 0.24 | 0.13 | 0.06 | 0.23 | 0.17 | 0.15 | 0.18 |
+| 16 | 0.04 | 0.04 | 0.03 | 0.02 | 0.07 | 0.04 | 0.04 | 0.04 |
+| Other indirect jumps, last target | 0.49 | 1.50 | 3.29 | 0.02 | 1.04 | 1.27 | 1.50 | 1.68 |
+| **3 tables of 512 (today)** | 0.43 | 1.73 | 1.69 | 0.02 | 0.67 | 0.91 | 0.79 | 0.90 |
+| 3 tables of 2,048 | 0.24 | 0.97 | 0.88 | 0.01 | 0.39 | 0.50 | 0.44 | 0.53 |
+
+A large second-level cache is still nearly empty after 3.3 million instructions, so
+for it only the long windows count. Behind L1 caches of 32 KiB:
+
+| Second-level cache, long windows | Boot | gcc | Python | gzip | SSH | Mean |
+|---|---:|---:|---:|---:|---:|---:|
+| 256 KiB, 8 ways | 6.59 | 6.95 | 4.27 | 1.29 | 8.97 | 5.61 |
+| 512 KiB | 4.95 | 3.53 | 3.23 | 0.62 | 6.43 | 3.75 |
+| **1 MiB** | 3.59 | 1.88 | 2.50 | 0.37 | 4.82 | 2.63 |
+| 2 MiB | 2.10 | 1.05 | 1.93 | 0.24 | 3.96 | 1.86 |
+| 4 MiB | 1.31 | 0.45 | 1.35 | 0.20 | 2.93 | 1.25 |
+| 8 MiB | 1.08 | 0.23 | 0.51 | 0.20 | 1.47 | 0.70 |
+
+What stands out:
+
+- **Direction.** The tables of today's predictor are not too small; the 64 counters
+  behind them are. They guess every branch that the tables do not know, and large
+  programs have many of those. With 4,096 counters (`ahead:2048+4096`) the predictor
+  is better than with tables of 65,536 entries, and as good as `tage:1024`. The model
+  reads the counters in the cycle of the guess. In hardware so many have to be
+  looked up early, like the tables, by the start of the block.
+- **Target buffer.** Today's holds code, so `fence.i`, SFENCE.VMA and writes to
+  `satp` have to empty it. With 4,096 entries that causes a third of the misses. A
+  second level that holds only addresses, like `slop_jpred`, may keep them.
+- **TLB.** The RTL drops everything at every SFENCE.VMA. Behind a large second level
+  that causes three quarters of the page walks that are left.
+- **gzip** goes through 32 KiB of text again and again. That is why it wants a data
+  cache of 64 KiB.
+
+### Speed of real programs
+
+Every line changes one size of the core with all chosen sizes. The numbers are the
+geometric mean of the five programs, then the program that changes most with 4 lanes.
+
+| | `today` | `design` | `ooo2` | `ooo4` | Most, `ooo4` |
+|---|---:|---:|---:|---:|---|
+| **Instructions per cycle, all chosen sizes** | 0.64 | 0.73 | 0.91 | 1.18 | |
+| Instruction cache 8 KiB | -9.2% | -9.2% | -12.4% | -12.3% | Python -29% |
+| 16 KiB | -3.9% | -3.7% | -5.1% | -5.3% | Python -13% |
+| 64 KiB | +2.9% | +2.6% | +3.7% | +3.9% | gcc +9% |
+| Data cache 8 KiB | -13.3% | -11.8% | -10.4% | -12.9% | gzip -21% |
+| 16 KiB | -6.1% | -5.5% | -4.9% | -6.0% | gzip -13% |
+| 64 KiB | +6.3% | +5.8% | +5.3% | +6.6% | gzip +21% |
+| No second-level cache | -31.9% | -28.6% | -26.0% | -28.7% | gzip -39% |
+| 256 KiB (e) | -7.8% | -8.2% | -8.8% | -10.6% | gcc -19% |
+| 512 KiB (e) | -3.0% | -3.2% | -3.5% | -4.2% | gcc -7% |
+| 2 MiB, 1 cycle slower (e) | +0.1% | +0.5% | +0.9% | +1.2% | SSH +3% |
+| 4 MiB, 1 cycle slower (e) | +1.9% | +2.4% | +3.0% | +3.8% | SSH +8% |
+| 8 MiB, 2 cycles slower (e) | +1.6% | +2.5% | +3.3% | +4.4% | SSH +14% |
+| 1 MiB, first word after 12 cycles instead of 7 | -8.2% | -7.5% | -6.8% | -7.7% | gcc -10% |
+| TLB of 32 entries, no second level | -7.1% | -5.0% | -5.5% | -6.9% | Python -14% |
+| 64, no second level | -2.8% | -2.7% | -2.8% | -3.6% | Python -9% |
+| 256, no second level | +1.1% | 0.0% | +0.1% | -0.1% | gcc -1% |
+| 32, then 1,024 | -3.3% | -1.2% | -1.3% | -1.3% | Python -2% |
+| 64, then 256 | -1.1% | -1.1% | -1.0% | -1.4% | Python -3% |
+| 64, then 4,096 | +0.2% | +0.2% | +0.2% | +0.3% | gcc +1% |
+| 128, then 1,024 | +1.6% | +0.6% | +0.7% | +0.7% | Python +2% |
+| SFENCE.VMA empties all of it | -0.7% | -0.7% | -0.7% | -1.0% | Python -2% |
+| Target buffer of 16 | -2.6% | -2.2% | -4.6% | -7.7% | Python -13% |
+| 256 | -1.1% | -0.8% | -1.6% | -3.5% | Python -6% |
+| 1,024 | -0.4% | -0.4% | -0.6% | -1.5% | gcc -3% |
+| 16,384 | +0.2% | +0.2% | +0.3% | +0.8% | gcc +2% |
+| Direction `counters:64` | -4.0% | -15.0% | -15.7% | -20.2% | Python -34% |
+| `ahead:2048` | -1.2% | -3.3% | -3.6% | -4.9% | gcc -11% |
+| `ahead:8192` | -0.6% | -1.4% | -1.5% | -2.1% | gcc -6% |
+| `ahead:2048+1024` | -0.5% | -1.0% | -1.2% | -1.6% | gcc -4% |
+| `ahead:8192+4096` | +0.2% | +0.7% | +0.8% | +1.1% | gcc +2% |
+| `tage:4096` | +0.5% | +1.8% | +1.9% | +2.8% | gcc +5% |
+| Never wrong | +1.7% | +9.0% | +10.0% | +15.9% | gcc +27% |
+| Return stack of 4 | -0.1% | -0.4% | -0.4% | -0.5% | gcc -1% |
+| 16 | 0.0% | +0.1% | +0.1% | +0.2% | |
+| Indirect jumps not guessed | -0.9% | -7.6% | -8.1% | -10.6% | Python -20% |
+| the last target | +0.4% | -0.6% | -1.2% | -1.7% | Python -6% |
+
+(e): estimates. The short windows give the cycles that a miss costs, the long ones how
+many misses there are. A hit in the second level takes 7 cycles to the first word up
+to 1 MiB, 8 up to 4 MiB and 9 with 8 MiB, like in the RTL. `ooo2` and `ooo4` guess
+indirect jumps with larger tables (`indirect=2`) than `today` and `design`.
+
+One part alone, added to the core as it is:
+
+| | `today` | `design` | `ooo2` | `ooo4` |
+|---|---:|---:|---:|---:|
+| Second-level cache of 1 MiB | +78% | +72% | +64% | +71% |
+| L1 caches of 32 KiB | +47% | +48% | +48% | +53% |
+| TLB | +12% | +11% | +10% | +11% |
+| Target buffer | +3.1% | +0.6% | +1.0% | +5.4% |
+| Direction | +1.1% | +1.4% | | |
+| **All chosen sizes** | **2.4x** | **2.3x** | **2.2x** | **2.4x** |
+| All chosen sizes, memory after 120 cycles (250 MHz) | 4.3x | 4.0x | 3.7x | 4.1x |
+
+`ooo2` and `ooo4` have `tage:1024`, which is as good as `ahead:2048+4096`. With memory
+after 120 cycles a second-level cache of 4 MiB instead of 1 brings 5 to 8%.
+
+**Where the small programs were wrong:**
+
+| | Small programs, `ooo2` | Real programs, `ooo2` |
+|---|---|---|
+| Second-level cache | 256 KiB: +8% | 1 MiB: +64% |
+| Instruction cache | 16 KiB: +0.9%, and only Linux gains | 32 KiB instead of 8: +14%, Python +42% |
+| TLB | only Linux has page tables, and gains 0.1% | +10% |
+| Direction, `ahead:2048` against `tage:1024` | -0.8% | -3.7% |
+| Targets | 128 are enough | 4,096: +1.6% over 256, `ooo4` +3.6% |
+| Jump predictor in `today` | `interp` +20% | Python +2.0%, and the last target alone is better by 0.4% |
+
+The return stack is the one part where both agree: 8 entries.
+
+### What QEMU does not show
+
+- **Cycles.** A trace from QEMU has none from the RTL, so `core-model rtl` refuses
+  it. Only the rules of the model are checked, on the small programs. For the
+  second-level cache that was done here, with `large` on the F2 build with
+  `L2_KIB=1024`. Instructions per cycle:
+
+  | | RTL without | Model without | RTL with | Model with |
+  |---|---:|---:|---:|---:|
+  | quicksort | 0.632 | 0.645 | 0.803 | 0.774 |
+  | tree search | 0.256 | 0.256 | 0.467 | 0.465 |
+  | interpreter | 1.014 | 1.014 | 1.012 | 1.014 |
+  | compression | 1.109 | 1.118 | 1.252 | 1.255 |
+  | hash table | 0.220 | 0.232 | 0.436 | 0.432 |
+
+  The cache was not adjusted to fit. (RTL 30b6430, which still wrote changed lines
+  back first; `MEM=axi CONFIG=fpga`, `--axi-lat 38:38`; model
+  `today lat=40 victim=2 [l2=1024 l2lat=7]`.)
+- **Wrong paths.** What the core fetches and loads after a wrong guess is not in the
+  trace. In the planned cores such loads throw lines out, or bring some in early.
+- **Interrupts at real times.** QEMU's clock gives every instruction 16 ns, so the
+  timer comes every 625,000 instructions. At 62.5 MHz today's core has only done about
+  165,000 by then (estimate), so on the F2 the kernel runs more often in between.
+- **Devices.** Disk and network answer at once, their data does not use the memory
+  bus, and the time of waiting for them is missing.
+- **The copy routine.** QEMU does misaligned loads and stores, our core traps. Linux
+  measures at the start that they are fast, and glibc then copies memory with them:
+  0.6 per 1,000 instructions, in gzip 1.8. They count as ordinary accesses here.
+
+### Is the recorder right?
+
+`record_qemu.sh check` runs CoreMark and `programs` in QEMU too and compares the trace
+with the one from the RTL and with the RTL's own counters:
+
+| | CoreMark: RTL counters | RTL trace | QEMU trace | `programs`: RTL counters | RTL trace | QEMU trace |
+|---|---:|---:|---:|---:|---:|---:|
+| Instructions | 6,238,130 | 6,238,132 | 6,238,132 | 3,091,975 | 3,091,977 | 3,091,977 |
+| Branches | 1,157,028 | 1,157,028 | 1,157,028 | 610,475 | 610,475 | 610,475 |
+| Taken branches | 662,352 | 662,352 | 662,352 | 260,731 | 260,731 | 260,731 |
+| Loads | 1,087,314 | 1,087,314 | 1,087,314 | 819,018 | 819,018 | 819,018 |
+| Stores | 288,430 | 288,432 | 288,432 | 157,209 | 157,212 | 157,212 |
+| Instruction cache misses | 40 | 42 | 42 | 22 | 20 | 20 |
+| Data cache misses | 10 | 10 | 10 | 841 | 841 | 841 |
+
+All 150 events that `misses` counts are the same in both traces, if the tables start
+empty with the measured regions. Before them the traces differ, because the programs
+wait for another UART. The RTL's counters are off by up to 3 events at the edges of the
+regions.
+
+These programs take no traps. For the real ones the check is that the code always goes
+on where the instruction before it says: in all 450 million measured instructions it
+does. Four planted mistakes were all found: load addresses 8 too high, one instruction
+in a million lost, compressed branches taken for additions (`check`), and code addresses
+from the time when QEMU translated the block (4 million wrong places).
+
 ## How far to trust it
 
 **Today's core: to the cycle, almost.** A trace holds the cycle in which the
@@ -277,14 +526,12 @@ compare with yet. What speaks for it:
 
 It is too optimistic in some points: wrong paths use no queue places and
 bring nothing into the caches, there are no bank or write-port conflicts, and
-loads never have to be repeated. The L2 was never compared with hardware
-either. Differences below about 0.5% mean nothing.
+loads never have to be repeated. Differences below about 0.5% mean nothing.
 
-The sizes were chosen on the same programs that the tables show, and all of
-them are small. gcc, Python, SSH and a Debian boot are being recorded (#172).
-They have more code and more data, so they should ask for more predictor and
-more cache first. The first numbers from them are in
-[OOO_DESIGN.md](OOO_DESIGN.md#in-short).
+The lanes, the window and the queues were chosen on the same small programs that
+the tables show. The caches, the TLB and the predictors were chosen on
+[real programs](#real-programs), where the model knows no wrong paths, no real
+interrupt times and no devices.
 
 ### The self-check
 
@@ -314,7 +561,10 @@ than half a minute, on seven tiny traces in `tools/core-model/tests`:
 
 **Both:** L1 caches with the RTL's sizes and its way of replacing lines, one
 memory bus, dirty lines written back, a TLB and page walks through the data
-cache, return stack, predictors.
+cache, return stack, predictors. An L2 can be added (`l2=1024`, `l2lat`: cycles to
+the first word), and a second level of the TLB (`tlb2=1024`, 4 ways, a hit there
+costs 4 cycles). SFENCE.VMA empties the TLB like in the RTL, or drops only what it
+names (`fence=1`).
 
 **In order** (`inorder.cpp`): a copy of the timing rules in
 [`CORE.md`](CORE.md) and `rtl/core`: fetch buffer and target buffer, the rules
@@ -325,7 +575,7 @@ operations, code fetched on a wrong path.
 ready instructions, rename, fetch one block. A load waits until the addresses
 of all older stores are known and takes its value from a waiting store. After
 a wrong guess fetch restarts 3 cycles after the branch started, and new
-instructions need 5 cycles to rename. An L2 can be added (`l2=256`).
+instructions need 5 cycles to rename.
 
 **The design** has these rules on top. Each is an option (`model.h`):
 
