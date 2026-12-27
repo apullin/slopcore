@@ -26,11 +26,15 @@
 .equ DEV,    0x20000000   // device of core_tb: +0 counts reads, +8 the writes to +16
 .equ VA,     0x280000     // part 8: page 0x80 of the 2 MiB behind the first ones
 
-    // one round: \v is the value of the first line, the next ones get \step more
-    .macro round v, step
+    // one round: \v is the value of the first line, the next ones get \step more.
+    // The lines are PTEs in part 8: SFENCE.VMA before the load, not behind it.
+    .macro round v, step, ptes=0
     mv a0, \v
     li a1, \step
     jal ra, fill
+    .if \ptes
+    sfence.vma
+    .endif
     andi a2, s8, 3
     slli a2, a2, 12
     add a2, a2, s7
@@ -128,14 +132,14 @@ _start:
     bnez a3, 41b
     .endr
     round s9, 1
+    mv a4, s7
     .irp line, s3, s4, s5, s6
 42: lr.d a2, (\line)
-    ld a3, 0(s7)                 // these four may replace the line
-    add a4, s7, s1
-    ld a3, 0(a4)
     addi a2, a2, 200
+    ld a3, 0(a4)                 // may replace the line
     sc.d a3, a2, (\line)
     bnez a3, 42b
+    add a4, a4, s1
     .endr
     ld a2, 0(s3)
     ld a3, 0(s4)
@@ -265,8 +269,7 @@ s_main:
     slli s10, s11, 10
     li a2, (PAGES >> 2) | 0x07   // V R W, A and D clear
     add s10, s10, a2
-    round s10, 1024
-    sfence.vma
+    round s10, 1024, 1
     li a6, VA
     .irp line, s3, s4, s5, s6
     ld a2, 0(a6)                 // the walk reads the PTE and sets A
@@ -281,8 +284,7 @@ s_main:
     li a3, -4096
     add s10, s10, a3
     addi s11, s11, -4
-    round s10, 1024
-    sfence.vma
+    round s10, 1024, 1
     li a6, VA
     .irp line, s3, s4, s5, s6
     sd s11, 0(a6)                // the walk sets A and D
