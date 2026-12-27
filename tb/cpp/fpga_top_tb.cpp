@@ -12,7 +12,7 @@
 // 80 GiB) = SoC PA 0x8000_0000 .. 0x14_7FFF_FFFF.
 //
 // Usage: fpga_top_tb [max_cycles] --load 0xADDR=FILE [--load ...]
-//          [--boot 0xADDR] [--no-cache] [--no-l2] [--exit-string TEXT]
+//          [--pages FILE] [--boot 0xADDR] [--no-cache] [--no-l2] [--exit-string TEXT]
 //          [--fail-string TEXT]
 //          [--tohost 0xADDR] [--uart-log FILE] [--uart-in FILE]
 //          [--uart-pop PCT] [--rerun N] [--reset-mid N ...]
@@ -22,6 +22,8 @@
 //          [--save 0xADDR=FILE:SIZE]
 //          [--axi-lat A:B] [--axi-gap N] [--axi-ready PCT]
 //          [--axi-seed S]
+//   --pages FILE: memory saved by tools/core-model/qemu_trace.cpp, any number
+//     of 8-byte SoC addresses with the 4 KiB there. Written before the images.
 //   --no-l2: switch the second-level cache off (it is on by default in a
 //     build that has one, -GL2_KIB=...; its counters are printed).
 //   --tohost: riscv-tests HTIF exit -- the first nonzero write to
@@ -127,6 +129,7 @@ int main(int argc, char** argv) {
   std::vector<std::pair<uint64_t, uint64_t>> pokes;
   uint64_t save_addr = 0, save_size = 0;
   std::string save_path;
+  const char* pages_path = nullptr;
   const char* uart_log_path = nullptr;
   const char* uart_in_path = nullptr;
   std::string exit_string, fail_string;
@@ -156,6 +159,8 @@ int main(int argc, char** argv) {
         return 2;
       }
       loads.push_back({std::strtoull(argv[i], nullptr, 0), eq + 1});
+    } else if (std::strcmp(argv[i], "--pages") == 0 && need(i)) {
+      pages_path = argv[++i];
     } else if (std::strcmp(argv[i], "--poke") == 0 && need(i)) {
       char* eq = std::strchr(argv[++i], '=');
       if (eq == nullptr) return 2;
@@ -251,6 +256,23 @@ int main(int argc, char** argv) {
   // 0x10_7FFF_FFFF) are not reloaded (a reboot after a finisher 0x7777).
   auto load_all = [&](bool clear) {
     if (clear) ram_clear();
+    if (clear && pages_path) {
+      FILE* f = std::fopen(pages_path, "rb");
+      uint64_t a;
+      uint8_t page[4096];
+      size_t n = 0;
+      while (f && std::fread(&a, 8, 1, f) == 1 && std::fread(page, 4096, 1, f) == 1 &&
+             a - kRamBase <= kRamSize - 4096) {
+        ram_write(a - kRamBase, page, 4096);
+        n++;
+      }
+      if (!f || !std::feof(f) || n == 0) {
+        std::fprintf(stderr, "cannot load %s, page %zu\n", pages_path, n);
+        std::exit(2);
+      }
+      std::fclose(f);
+      std::fprintf(stderr, "loaded %zu pages from %s\n", n, pages_path);
+    }
     for (size_t k = 0; k < loads.size(); ++k) {
       if (!clear && loads[k].first >= 0xC80000000ULL && loads[k].first < 0x1080000000ULL) continue;
       ram_write(loads[k].first - kRamBase, images[k].data(), images[k].size());
