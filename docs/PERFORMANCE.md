@@ -205,21 +205,23 @@ make -C sim perf BENCHES=coremark VARIANTS=scalar ITER=1000 MAX_CYCLES=150000000
 | `VARIANTS` | every variant | build variants to run, by name; a selected bench with none of them is skipped |
 | `MAX_CYCLES` | bench.json | overrides every bench's `max_cycles` simulation limit (long runs) |
 | `CLOCK_MHZ` | none | clocks for the report's projected-throughput table (§8), e.g. `"62.5 100"` |
-| `PERF_OUT` | `build/perf/run` | output directory |
+| `PERF_OUT` | `build/perf/run` | output directory (a relative path starts at the root of the repository) |
 | `PERF_SOC_ARGS`, `PERF_AXI_ARGS` | §4 | memory model arguments |
 | `VJOBS` | 0 (all cores) | Verilator build threads (shared with the rest of `sim/`) |
 
 `make` builds the testbenches it needs, then
-[`scripts/perf_run.py`](../scripts/perf_run.py) builds and runs every
+[`tools/benchmarks`](../tools/benchmarks/run.cpp) builds and runs every
 benchmark and writes `results.json`, `results.csv` and `report.md` to
 `PERF_OUT`. The target fails if any run fails validation.
 
 To compare a design change against the baseline of §11, run it the
-same way and diff it run by run (§8):
+same way and diff it run by run (§8). The raw results of the baseline are
+in the history of git only:
 
 ```sh
 make -C sim perf CONFIG=default MEM="soc axi" PERF_OUT=build/perf/new
-scripts/perf_report.py --diff docs/evidence/perf-baseline-56-2026-10-22/default build/perf/new
+git show 599df35^:docs/evidence/perf-baseline-56-2026-10-22/default/results.json > build/perf/baseline.json
+build/sim/benchmarks diff build/perf/baseline.json build/perf/new
 ```
 
 The baseline itself was produced by
@@ -499,12 +501,10 @@ Region fields, all optional apart from `label`:
 | `work_per_iteration`, `work_unit` | work per iteration in a unit of the bench's choosing (`elem`, `mac`, `byte`, ...); the report adds work/cycle |
 | `baseline` | id of another region of the same image; the report adds this region's speedup over it (same configuration and memory model) |
 
-`perf_run.py` checks these fields and fails with the bench.json path on
+The harness checks these fields and fails with the bench.json path on
 the first error. Any other key, such as `region_ops` in the `micro_*`
 benches or `kernels` in `kernels`, is carried into `results.json`
-(`meta.benches.<name>`) unchanged, for a bench's own report script. A
-bench Makefile may run `python3`, which the harness needs anyway, for
-example to generate known answers.
+(`meta.benches.<name>`) unchanged, for the tables of that bench (§8).
 
 To run one benchmark: `make -C sim perf BENCHES=<name>`, with `CONFIG`,
 `MEM` and the other variables as needed. To debug it outside the
@@ -573,9 +573,16 @@ sources.
 ## 8. Reports and diffs
 
 ```sh
-scripts/perf_report.py build/perf/run --csv out.csv --md out.md   # tables from one result set
-scripts/perf_report.py --diff build/perf/base build/perf/new      # A vs B, run by run
+build/sim/benchmarks report build/perf/run csv=out.csv md=out.md   # tables from one result set
+build/sim/benchmarks diff build/perf/base build/perf/new           # A vs B, run by run
+build/sim/benchmarks micro build/perf/run                          # micro_*: per operation
+build/sim/benchmarks kernels build/perf/run                        # kernels: C against RVV
 ```
+
+`make -C sim perf` builds the program, and so does
+`make -C sim ../build/sim/benchmarks`. Each command takes a `results.json`
+or the directory with it, also from before the program was in C++. Without
+`md=` the report goes to the terminal.
 
 `report.md` has these parts:
 
@@ -608,8 +615,8 @@ moved.
 |---|---|---|---|
 | [`dhrystone`](../sw/bench/dhrystone/README.md) | Dhrystone 2.1, netlib C source. Ground rules: separate compilation and `-fno-inline`; `-O2`, otherwise the SDK flags. | DMIPS/MHz | `scalar`: `-march=rv64gc_zba_zbb_zbc_zbs_zcb_zicond_zbkb_zbkx_zkne_zknd_zknh`, the headline. `sdk`: SDK default `-march` with V, where GCC turns the 56-byte struct assignment into a `vle8`/`vse8` loop. |
 | [`coremark`](../sw/bench/coremark/README.md) | EEMBC CoreMark 1.0, unmodified upstream source at a pinned commit, fetched and sha256/md5-checked into the git-ignored `third_party/coremark` (network on first build). Timed region = CoreMark's `iterate()`; `portable_fini` checks every CRC against references. `-O2`. | CoreMark/MHz | `scalar` (the headline, same `-march` as Dhrystone's), `sdk` (with V), `validation` (seeds `0x3415`, EEMBC run rule 2). |
-| [`kernels`](../sw/bench/kernels/README.md) | 13 vector/FP kernels (int/fp add, axpy, dot, memcpy/memset, 32×32 gemm, FIR, int8/int16 MAC), each as portable C and as RVV intrinsics, checked bit for bit against a scalar reference and a host known answer. Regions `10k` (C), `10k+1` (RVV), `10k+2` (RVV e8). | work/cycle, RVV speedup over C (plus `kernels_report.py`) | `scalar`: C without V, `-O2`. `autovec`: the same C with V at `-O3` (GCC auto-vectorization). |
-| [`micro_pipe`, `micro_units`, `micro_dmem`, `micro_imem`, `micro_vec`](../sw/bench/micro_common/README.md) | Calibration microbenchmarks: one mechanism per region, assembly kernels running exactly `iterations` operations, results checked in C. Pipeline/branches/load-use/CSR; M unit and FPU latency and throughput; D$ working-set and stream sweeps; I$ footprint sweep; vector ops versus VL. | cycles per operation, net of the `empty` window region (plus `micro_table.py`) | `default`: C for the scalar `-march`; `micro_vec`'s assembly enables V itself |
+| [`kernels`](../sw/bench/kernels/README.md) | 13 vector/FP kernels (int/fp add, axpy, dot, memcpy/memset, 32×32 gemm, FIR, int8/int16 MAC), each as portable C and as RVV intrinsics, checked bit for bit against a scalar reference and a host known answer. Regions `10k` (C), `10k+1` (RVV), `10k+2` (RVV e8). | work/cycle, RVV speedup over C (plus `benchmarks kernels`) | `scalar`: C without V, `-O2`. `autovec`: the same C with V at `-O3` (GCC auto-vectorization). |
+| [`micro_pipe`, `micro_units`, `micro_dmem`, `micro_imem`, `micro_vec`](../sw/bench/micro_common/README.md) | Calibration microbenchmarks: one mechanism per region, assembly kernels running exactly `iterations` operations, results checked in C. Pipeline/branches/load-use/CSR; M unit and FPU latency and throughput; D$ working-set and stream sweeps; I$ footprint sweep; vector ops versus VL. | cycles per operation, net of the `empty` window region (plus `benchmarks micro`) | `default`: C for the scalar `-march`; `micro_vec`'s assembly enables V itself |
 | [`programs`](../sw/bench/programs/README.md) | Five small programs that behave differently from CoreMark: quicksort, tree search, bytecode interpreter, compression, hash table. Results checked. | cycles per pass | `scalar`: data fits in the L1 caches. `large`: 10 to 20 times more. |
 | [`sha256chain`](../sw/bench/sha256chain/README.md) | SHA-256 hash chain (#10): plain C, Zknh, RVV ×16 multi-buffer. FIPS 180-4 known answers first; every result checked against answers computed on the host. Functions 64-byte aligned. | cycles/hash, bytes/cycle, speedup over plain C | `sdk` |
 | [`sha256chain_bulk`](../sw/bench/sha256chain_bulk/README.md) | Hashing one 64 KiB buffer: SHA-256 plain C, Zknh, RVV ×16 (16 segments). Same checks. | bytes/cycle, speedup over plain C | `sdk` |
@@ -669,7 +676,7 @@ The last full run used 5 min 35 s of instance time.
 ## 11. Baseline: main `eeaa332`
 
 This is the reference that #53 and every later change is compared
-against (§1, `perf_report.py --diff`).
+against (§1, `benchmarks diff`).
 
 ### 11.1 What was measured
 
@@ -1315,7 +1322,7 @@ CoreMark/MHz projection of about 2.02, replaced by about 1.96.
 - **#4–7** are independent of #53. Each sits on a known critical
   family (VRF→D$, MEM-stage VLS), so check timing with the #53 flow.
 - **Every change above alters cycle counts.** Compare each one against
-  this baseline with `perf_report.py --diff`. Rerun the F2 comparison
+  this baseline with `benchmarks diff`. Rerun the F2 comparison
   (§10) on the AFI that contains it.
 
 ## 15. Evidence
