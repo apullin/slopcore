@@ -16,8 +16,9 @@
 //   - a group fills the next places, as many as progress_o.oldest left free in
 //     the cycle before
 //   - a report is about an instruction that came in before this cycle. Each
-//     instruction is done once and shut or failed once, not done after it
-//     failed, and shut or failed only if it can fail
+//     instruction is done once, and not after it failed. It fails only while
+//     it can, once, and is not shut with that or later. Else shut comes at any
+//     time and as often as it likes, also for what never could fail
 //   - what runs at the head came in before this cycle, too
 `default_nettype none
 module fv_ooo_rob
@@ -96,7 +97,8 @@ module fv_ooo_rob
         i = at_t'(report_i[k].at);
         report[k].valid = report_i[k].valid && (int'(report_i[k].at) < int'(PLACES)) && there[i] &&
                           !is_failed[i] && !(report_i[k].done && done[i]) &&
-                          !((report_i[k].shut || report_i[k].fail) && (!open[i] || failed[i])) &&
+                          !(report_i[k].fail && !open[i]) &&
+                          !((report_i[k].shut || report_i[k].fail) && failed[i]) &&
                           !(report_i[k].shut && report_i[k].fail);
         if (report[k].valid) begin
           done[i] |= report_i[k].done;
@@ -229,6 +231,9 @@ module fv_ooo_rob
     c_again:  cover (flush.valid && (left == 0) && flush.steer);
     c_both:   cover (!flush.valid && report[2].valid && report[4].valid &&
                      (report[2].at == report[4].at) && report[4].fail);
+    c_never:  cover (!flush.valid && report[0].valid && report[1].valid &&
+                     report[0].done && report[1].done && report[0].shut && report[1].shut &&
+                     !is_open[at_t'(report[0].at)] && !is_open[at_t'(report[1].at)]);
     c_behind: cover (progress.any_open && progress.any_other && (progress.open != progress.other) &&
                      is_open[at_t'(progress.open)]);
   end

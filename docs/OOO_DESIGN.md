@@ -354,7 +354,7 @@ LUTs as Yosys counts them for the F2's FPGA. "Study" circuits only measure size.
 | Two ALUs, branches, bypass, registers (study) | 4,762 + 1,440 | 755 | 8 |
 | ALU queues, with constants; with the early wakeup | 2,207 + 184; 2,605 + 184 | 1,226; 1,552 | 5; 6 |
 | Load pipe, small TLB, store search (study) | 1,020 + 120 | 963 | 7 |
-| Reorder buffer | 1,350 + 96 | 211 | 6 |
+| Reorder buffer | 1,401 + 96 | 211 | 6 |
 | Rename for x and f (study) | 834 + 280 | 164 | 6 |
 | Memory queue, order of the store data (study) | 830 + 304 | 377 | 7 |
 | Slow and head queue, commit, head, rest of load pipe and front end (e) | about 2,900 | | |

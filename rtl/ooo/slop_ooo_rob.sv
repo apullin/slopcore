@@ -16,8 +16,9 @@
 //   uop_i       a group in program order, in the next places, a cycle after
 //               its rename
 //   report_i    lanes, load pipe, store queue, head. Each instruction is done
-//               once and shut or failed once, in any order, but not done after
-//               it failed
+//               once, and each that can fail is shut or failed once, in any
+//               order, but not done after it failed. For the others shut says
+//               nothing: it may come with their result or not
 //   progress_o  in every cycle what held in the cycle before
 //
 // After a flush the next instruction gets the place that progress_o.oldest
@@ -250,6 +251,7 @@ module slop_ooo_rob
   rob_t        chk_next_q;        // the place behind the last one that was filled
   rob_t        chk_told_q;        // progress_o.oldest when the group in uop_i was renamed
   head_runs_t  chk_ran_q;         // head_runs_i when progress_o was found out
+  logic [PLACES-1:0] chk_could_q; // it could fail when it came in
   int unsigned chk_quiet_q;       // cycles without a commit
   logic        chk_live_q;
   // How many places there are from a to b, which was filled later.
@@ -268,6 +270,7 @@ module slop_ooo_rob
       chk_next_q  <= '0;
       chk_told_q  <= '0;
       chk_ran_q   <= '0;
+      chk_could_q <= '0;
       chk_quiet_q <= 0;
     end else if (chk_live_q) begin
       automatic rob_t              first = chk_first_q, next = chk_next_q;
@@ -312,7 +315,7 @@ module slop_ooo_rob
             automatic at_t i = at_t'(report_i[k].at);
             if ((chk_count(chk_first_q, chk_place(i)) >= chk_count(chk_first_q, chk_next_q)) ||
                 failed_q[i] || (report_i[k].done && done[i]) ||
-                ((report_i[k].shut || report_i[k].fail) && shut[i]) ||
+                (((report_i[k].shut && chk_could_q[i]) || report_i[k].fail) && shut[i]) ||
                 (report_i[k].shut && report_i[k].fail))
               $error("slop_ooo_rob: a report about nothing, or a second one");
             done[i] |= report_i[k].done;
@@ -323,6 +326,7 @@ module slop_ooo_rob
           if (uop_i[l].d.valid) begin
             if ((uop_i[l].rob != next) || (chk_count(chk_told_q, next) >= PLACES))
               $error("slop_ooo_rob: an instruction in a wrong place, or in one that is not free");
+            chk_could_q[at_t'(next)] <= in_open[l];
             next = after(next);
           end
       end

@@ -33,7 +33,7 @@ LUT levels / LUTs, from `make -C sim ooo-levels`:
 | Rename | 64 / 80 / 96 registers, 8 / 12 / 12 snapshots | 7 / 2,196 | 7 / 4,357 | 7 / 4,858 | |
 | Load against stores | 8 / 12 / 16 stores, 1 / 2 / 2 loads per cycle | 7 / 1,334 | 7 / 5,731 | 8 / 8,201 | |
 | Register read and ALUs | 64 / 80 / 96 registers | 8 / 7,090 | 8 / 17,672 | **9** / 26,203 | 8 / 24,847 |
-| Reorder buffer | 32 places | 6 / 1,446 | | | |
+| Reorder buffer | 32 places | 6 / 1,497 | | | |
 
 LUTs used as RAM are included. The one queue for all lanes is gone; commit e0c63a6
 has it. It handed through 16 bits per instruction, the new queues also the constants
@@ -174,8 +174,9 @@ What keeps it small:
 - That a retired instruction was done is cleared one cycle later, from
   registers. Nobody looks at it in between.
 
-With 48 places it has 6 levels and 2,089 LUTs, with 64 places 8 levels and
-2,611 (`WINDOW` in `slop_ooo_pkg.sv`).
+With 48 places it has 8 levels and 2,069 LUTs, with 64 places 7 levels and
+2,649 (`WINDOW` in `slop_ooo_pkg.sv`). These levels are not exact: before one
+small change they were 6 and 8.
 
 ## Run it
 

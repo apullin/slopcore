@@ -197,6 +197,8 @@ const vector<Proof> kProofs = {
        "at_t'(head_runs_i.rob) == at_t'(i)"},
       {"what failed no longer counts as open", "open_d[i] &= !report_i[k].shut;",
        "open_d[i] &= !(report_i[k].shut || report_i[k].fail);"},
+      {"one that never could fail can as soon as somebody says that it cannot",
+       "open_d[i] &= !report_i[k].shut;", "open_d[i] ^= report_i[k].shut;"},
       {"a place is free in the cycle in which its instruction retires",
        "progress_d.oldest = head_q;", "progress_d.oldest = go[0] ? at[1] : head_q;"}}},
 };

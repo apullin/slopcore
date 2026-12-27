@@ -70,11 +70,10 @@ module slop_ooo_rob_top
     for (int k = 0; k < int'(NUM_LANES) + 3; k++) begin
       report[k] = '{valid: rep_valid_i[k], at: rep_at_i[k], done: rep_done_i[k],
                     shut: rep_shut_i[k], fail: rep_fail_i[k]};
-      // Only lane 0, the load pipe and the head say more than that it is done.
-      if ((k != 0) && (k != int'(NUM_LANES)) && (k != int'(NUM_LANES) + 2)) begin
-        report[k].shut = 1'b0;
-        report[k].fail = 1'b0;
-      end
+      // Only lane 0, the load pipe and the head say that something failed, and
+      // the store queue says only done.
+      if ((k != 0) && (k != int'(NUM_LANES)) && (k != int'(NUM_LANES) + 2)) report[k].fail = 1'b0;
+      if (k == int'(NUM_LANES) + 1) report[k].shut = 1'b0;
     end
   end
   always_ff @(posedge clk_i) begin
