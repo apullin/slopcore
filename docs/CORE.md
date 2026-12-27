@@ -641,9 +641,11 @@ bits, so straight-line 32-bit code can run at one instruction per cycle
 (two per three cycles on sky130). A load or store that hits the D$ does
 not hold the pipeline (two or three cycles in MEM on sky130); a load
 still costs one bubble if the next instruction uses its result. Misses
-add the bus latency plus an 8-beat burst (and a write-back burst for
-dirty victims). Obvious next steps: critical-word-first refills and
-more than one outstanding miss. Recorded cycle counts are in `docs/evidence/`.
+add the bus latency plus an 8-beat burst. A dirty victim is written back
+after that, which delays only what needs the bus next, and FENCE.I (see
+[D$ write-back buffer](#d-write-back-buffer)). Obvious next steps:
+critical-word-first refills and more than one outstanding miss. Recorded
+cycle counts are in `docs/evidence/`.
 
 ### Test harness
 

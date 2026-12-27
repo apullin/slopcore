@@ -1068,8 +1068,8 @@ what removing that bubble would save. The front-end model and the
     `axi`: `stk_dc_miss` 55.6%.
 - **The core is latency-bound, not bandwidth-bound.** Bus occupancy is
   at most 32.5% (bulk accelerator on `axi`), with one line in flight.
-- **Write-backs.** They are serialized ahead of the refill. Compared
-  with a clean refill they add 15.8 cycles per line on `soc` and 44.9
+- **Write-backs.** Until #275 they ran ahead of the refill. Compared
+  with a clean refill they added 15.8 cycles per line on `soc` and 44.9
   on `axi` (`stream_st` against `stream_ld`). On F2 they cost about 10
   cycles less than on `axi`.
 - **F2 DDR4.** A dependent miss is 40.6 cycles at 62.5 MHz. About
