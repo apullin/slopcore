@@ -60,8 +60,8 @@ struct Proof {
                            // faster unless there is a large memory
   vector<Bug> bugs;
   vector<string> large = {};  // more configs, for many minutes: only with LARGE=1
-  bool apart = false;         // in the step one question for each promise and
-                              // fact, if one for all of them takes too long
+  bool apart = false;         // in the step one question for each fact and promise,
+                              // if one for all of them takes too long
 };
 
 const vector<Proof> kProofs = {
@@ -126,15 +126,32 @@ const vector<Proof> kProofs = {
      {"-G IW=5", "-G IW=11"},
      12,
      false,
-     {{"a branch that a trap removes keeps its number", "ex_keep = trap_i ? mem_q : ex_q",
-       "ex_keep = ex_q"},
+     {{"a branch that a trap removes keeps its number", "keep = trap_i ? mem_q : ex_q", "keep = ex_q"},
       {"a guess before the lookup is done", "have1 = !wait_q[1] && guess1[1]", "have1 = guess1[1]"},
-      {"the history keeps directions of the wrong path", "h0_q <= old_q[H0-2:0]",
+      {"the history keeps directions of the wrong path", "h0_q <= back.h0",
        "h0_q <= h0[H0-2:0]"},
       {"training changes the entry of the next branch", "train_no_q <= mem_q;",
-       "train_no_q <= ex_q;"},
-      {"the direction that leaves the 64-bit history is a wrong one", "old_q[H1 - (k % 5)]",
-       "old_q[H1 - 1 - (k % 5)]", true}}},
+       "train_no_q <= keep;"},
+      {"the direction that leaves the 64-bit history is a wrong one", "old_q[H1 - (k % (BRANCHES + 1))]",
+       "old_q[H1 - 1 - (k % (BRANCHES + 1))]", true}}},
+    {"bpred_16",
+     {"rtl/core/slop_bpred.sv"},
+     {},
+     {"-G IW=5"},
+     12,
+     false,
+     {{"a wrong guess goes back to the branch behind it", "keep = trap_i ? mem_q : wrong.no",
+       "keep = trap_i ? mem_q : wrong.no + num_t'(1)"},
+      {"behind a JALR the history gets a direction", "found = !trap_i && wrong.branch", "found = !trap_i"},
+      {"a branch trains with the wrong guess", "old_taken = oldest.taken ^ commit_wrong_i", "old_taken = oldest.taken"},
+      {"after a wrong guess the history of the next block counts", "back = hist_ram[block_q - num_t'(1)]",
+       "back = hist_ram[block_q]"},
+      {"behind a JALR the last direction is that of the wrong path", "wrong.branch ? taken_i : wrong.dir",
+       "wrong.branch ? taken_i : dirs_q[0]"},
+      {"the counter of another address learns", "old_pc = oldest.pc", "old_pc = no_pc_i"},
+      {"every JALR counts as a branch", "retire = commit_i && oldest.branch", "retire = commit_i"}},
+     {"-G IW=11"},
+     true},
     {"ooo_alu",
      {"rtl/core/slop_pkg.sv", "rtl/core/slop_bext_pkg.sv", "rtl/core/slop_alu.sv",
       "rtl/core/slop_bext.sv", "rtl/ooo/slop_ooo_pkg.sv", "rtl/ooo/slop_ooo_alu.sv"},
@@ -426,7 +443,7 @@ void model(const Step& s, bool gates) {
                   "scc -select; simplemap; select -clear\nmemory_nordff\nasync2sync\nopt_clean\n"
                   "formalff -setundef -clk2ff -ff2anyinit -hierarchy\n";
   if (s.kind == "cover") script += "chformal -assert -remove\n";
-  if (gates) script += "chformal -assert -remove c:h_*\nchformal -cover -remove\n";
+  if (gates) script += "chformal -assert -remove c:h_* c:*.h_*\nchformal -cover -remove\n";
   script += "opt_clean\nsetundef -undriven -anyseq\nopt -fast\nformalff -assume\n";
   const string free = "setundef -undriven -anyseq\n";
   if (gates)
@@ -533,12 +550,18 @@ Answer prove(const Step& s) {
   for (auto [q, state, name] : {std::tuple{&base, "s", "base"}, std::tuple{&step, "t", "step"}}) {
     string left;
     if (s.proof->apart && q == &step) {
-      vector<string> answers;
-      for (size_t i = 0; i < q->asserts.size(); i++) {
-        Smt one = *q;
-        one.ask("(not " + q->is("a " + to_string(i), state) + ")");
-        const vector<string> got = bitwuzla(s, one, name);
-        answers.push_back(got.empty() ? "" : got[0]);
+      // The facts first. What is proven for state t is known for the rest.
+      vector<string> answers(q->asserts.size());
+      for (bool fact : {true, false}) {
+        for (size_t i = 0; i < q->asserts.size(); i++) {
+          if ((q->asserts[i][0] == 'h') != fact) continue;
+          const string holds = q->is("a " + to_string(i), state);
+          Smt one = *q;
+          one.ask("(not " + holds + ")");
+          const vector<string> got = bitwuzla(s, one, name);
+          if (!got.empty()) answers[i] = got[0];
+          if (answers[i] == "unsat") q->add(holds);
+        }
       }
       left = unproven(q->asserts, answers);
     } else {
