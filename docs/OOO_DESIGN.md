@@ -230,7 +230,7 @@ stores. In M2 it gets one of three answers, always after the same time:
 | hit, and no older store overlaps | the data |
 | the youngest older store that overlaps has all bytes, its data and the same page | the data of the store |
 | any other overlap, a D$ miss, D$ busy, page not in the small TLB | *later*: it keeps its place in the memory queue and tries again |
-| misaligned, not allowed, a device, a page that the PMP allows only in part | *redo*: the head does it |
+| misaligned, not allowed, a device, a page that the PMP allows only in part, an address that Sv39 does not have | *redo*: the head does it |
 
 - **Who waits tries again,** the oldest first, as soon as anything happens that may
   help: a line, a page or a store is done, store data came, the D$ is free, or the
@@ -353,10 +353,10 @@ LUTs as Yosys counts them for the F2's FPGA. "Study" circuits only measure size.
 |---|---:|---:|---:|
 | Two ALUs, branches, bypass, registers (study) | 4,762 + 1,440 | 755 | 8 |
 | ALU queues, with constants; with the early wakeup | 2,207 + 184; 2,605 + 184 | 1,226; 1,552 | 5; 6 |
-| Load pipe, small TLB, store search (study) | 1,020 + 120 | 963 | 7 |
+| Memory queue, order of the store data, load pipe, small TLB | 1,742 + 176 | 1,133 | 7 |
+| Search in the store queue (study) | 364 | | 7 |
 | Reorder buffer | 1,401 + 96 | 211 | 6 |
 | Rename for x and f (study) | 834 + 280 | 164 | 6 |
-| Memory queue, order of the store data (study) | 830 + 304 | 377 | 7 |
 | Slow and head queue, commit, head, rest of load pipe and front end (e) | about 2,900 | | |
 | Parts of today's pipeline that go away (e) | about -5,500 | | |
 
@@ -367,7 +367,8 @@ RAM not counted. Vector unit, FPU, CSRs and MMU stay and are 34,000 of them (m).
 |---|---|---|
 | Operand, ALU, bypass, operand | 8 | the 14 rarest operations in two cycles: -0.2%; all shifts in two: -1.5% |
 | M2: tags, way, store data, align, bypass | 7 | load in 4 cycles: -3.8%, CoreMark -8% |
-| M2: from the hit to all queues, steps 6 to 9 | about 7 (e) | the early wakeup takes this path away |
+| M2: from the hit to all queues, steps 6 to 9 | about 7 (e); 3 of them in the memory queue | the early wakeup takes this path away |
+| M1: small TLB, page number, allowed or not | 7 | the compare ends in M2, beside the hit |
 | Search in the store queue | 7 | one more stage in front of it |
 | Reorder buffer: who may leave | 6 | |
 | Pick, clear, ready | 5; 6 with the early wakeup | |
