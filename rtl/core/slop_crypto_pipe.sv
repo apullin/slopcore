@@ -9,7 +9,7 @@
 //        (slop_clmul) after four more cycles, with busy_o high     (en_i)
 //   WB   hi_o = AES (slop_aes)
 //
-// A new instruction can enter in every other cycle, and none takes
+// Apart from that a new instruction can enter every cycle. None takes
 // longer for some operands than for others. en_i is the enable of the
 // pipeline registers; it must be low while busy_o is high.
 // Validity, squashes and the destination are the pipeline's business:
