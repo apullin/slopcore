@@ -152,6 +152,8 @@ const vector<Proof> kProofs = {
        "valid_q <= valid_q | fresh"},
       {"a new instruction goes into a place that is taken", "room[q][i] = !valid_q[q][i];", "room[q][i] = 1'b1;"},
       {"the ALU gets the wrong one of two that are ready", "if (start[q][i]) at_start", "if (ready[q][i]) at_start"},
+      {"the ALU gets an instruction that a flush has removed", "(start[q] != '0) && !flush_i.valid",
+       "(start[q] != '0)"},
       {"a lost bet counts as won", "(flush_i.valid || !came_i[q]) ? '0", "flush_i.valid ? '0"},
       {"what depends on a bet counts as certain", "safe[q][i] = (waits_q[q][i] == '0)",
        "safe[q][i] = (view_q[q][i] == '0)"},
