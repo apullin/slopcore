@@ -1,0 +1,63 @@
+name: Temporary, real programs in the RTL
+"on":
+  push:
+    branches: [tmp-real-programs-rtl32]
+permissions:
+  contents: read
+concurrency:
+  group: tmp-real-programs-rtl32
+  cancel-in-progress: true
+env:
+  PACKAGES: git ca-certificates curl make g++ gcc pkgconf libglib2.0-dev zstd e2fsprogs device-tree-compiler qemu-system-riscv
+  CXXFLAGS: -O3 -march=native
+jobs:
+  record:
+    runs-on: ubuntu-24.04
+    container: debian:trixie
+    timeout-minutes: 120
+    defaults: {run: {shell: bash}}
+    steps:
+      - run: apt-get update -qq; apt-get install -y -qq $PACKAGES > /dev/null
+      - uses: actions/checkout@v4
+      - run: time tools/core-model/record_qemu.sh memory
+      - run: |
+          cd build/core-model/rtl; ls -l; sha256sum *.trc.gz *.pages
+          zstd -q --rm -T0 *.pages; ls -l *.zst
+      - uses: actions/upload-artifact@v4
+        with:
+          name: saved
+          compression-level: 0
+          path: |
+            build/core-model/rtl/*.zst
+            build/core-model/rtl/*.trc.gz
+  rtl:
+    needs: record
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {l2: 0, model: "lat=40 icache=32 iways=8 dcache=32 dways=8"}
+          - {l2: 1024, model: "lat=40 icache=32 iways=8 dcache=32 dways=8 l2=1024 l2lat=7"}
+          - {l2: 4096, model: "lat=40 icache=32 iways=8 dcache=32 dways=8 l2=4096 l2lat=8"}
+    name: RTL with ${{ matrix.l2 }} KiB
+    runs-on: ubuntu-24.04
+    container: debian:trixie
+    timeout-minutes: 240
+    defaults: {run: {shell: bash}}
+    env: {CXXFLAGS: }
+    steps:
+      - run: apt-get update -qq; apt-get install -y -qq $PACKAGES verilator gcc-riscv64-unknown-elf > /dev/null
+      - uses: actions/checkout@v4
+      - run: git config --global --add safe.directory "$PWD"
+      - uses: actions/download-artifact@v4
+        with: {name: saved, path: build/core-model/rtl}
+      - run: zstd -dq build/core-model/rtl/*.pages.zst
+      - run: time JOBS=4 L2_KIB=${{ matrix.l2 }} MODEL="${{ matrix.model }}" tools/core-model/replay_rtl.sh
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rtl32-l2-${{ matrix.l2 }}
+          path: |
+            build/core-model/rtl/l2_*/*.log
+            build/core-model/rtl/l2_*/*.txt
+            build/core-model/rtl/l2_*/*.trc.gz
