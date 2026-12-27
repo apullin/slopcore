@@ -48,6 +48,13 @@ entries, and where other indirect jumps go, with three tables in block RAM
 (#182, `docs/CORE.md`, "Jump predictor"). `tools/core-model/jpred.h` is the
 same predictor in C++.
 
+`slop_core.sv` is the pipeline. Four parts of it have files of their own,
+because the out-of-order core (#185) uses them too (#274): `slop_fetch.sv`
+(PC, fetch buffer, target buffer, predictors, up to two expanded
+instructions per cycle), `slop_vlegal.sv` (which vector instructions are
+illegal), `slop_vls.sv` (vector loads and stores, one access at a time) and
+`slop_amo.sv` (AMOs, and the reservation of LR and SC).
+
 L1 caches (memory-interface stage): the core's memory ports are
 request/response (one request in flight per port, response no
 earlier than the next cycle). The integration top is

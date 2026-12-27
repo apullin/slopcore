@@ -197,7 +197,7 @@ whenever idle; the I$ also in the cycle of a hit).
 
 Pipeline behaviour:
 
-- **IF** holds `pc_q` until its fetch word is in the fetch buffer
+- **IF** (`slop_fetch`) holds `pc_q` until its fetch word is in the fetch buffer
   (`fetch_stall`). The buffer (`fb_q`) has two doubleword slots:
   the one `pc_q` is in and the next one. While IF has its word or
   is waiting for it, the next doubleword is prefetched if it is in the
@@ -1139,7 +1139,7 @@ MEM, so its element writes are precise; its CSR side effects
 cycle it leaves EX. Interrupts are injected in ID and so are
 taken at the instruction boundary after the op (latency
 bound = the op's cycle count, at most 5,124 cycles for
-`vdiv` e8 m8 vl=512). The MEM sequencer steps one element group,
+`vdiv` e8 m8 vl=512). The MEM sequencer (`slop_vls`) steps one element group,
 element or segment field at a time through the MMU/PMP/data port: RD cycle (VRF
 reads for index and store data), ACC cycle (held across TLB
 misses), load elements written to the VRF as they complete

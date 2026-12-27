@@ -175,7 +175,7 @@
   logic       perf_r_idex_q, perf_r_exmem_q, perf_r_memwb_q;
   logic       perf_r1_idex_q, perf_r1_exmem_q, perf_r1_memwb_q;
   logic       perf_if_has_instr;
-  assign perf_if_has_instr = !u_core.fetch_stall && !u_core.straddle_enter;
+  assign perf_if_has_instr = !u_core.fetch_stall && !u_core.u_fetch.straddle_enter;
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       perf_t_ifid_q <= 5'(PE_STK_OTHER);
@@ -226,7 +226,7 @@
                          u_core.fetch_stall ? perf_ftag : 5'(PE_STK_FETCH_STRADDLE);
       end else if (!u_core.rem0) begin
         perf_t_ifid_q <= u_core.fetch_stall ? perf_ftag :
-                         u_core.straddle_enter ? 5'(PE_STK_FETCH_STRADDLE)
+                         u_core.u_fetch.straddle_enter ? 5'(PE_STK_FETCH_STRADDLE)
                                                : 5'(PE_STK_OTHER);
       end
     end

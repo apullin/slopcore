@@ -31,6 +31,7 @@ SLOP_SOC_RTL = \
   core/slop_vlegal.sv \
   core/slop_amo.sv \
   core/slop_vls.sv \
+  core/slop_fetch.sv \
   core/slop_core.sv \
   core/slop_sram_sp.sv \
   core/slop_icache.sv \
