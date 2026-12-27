@@ -245,10 +245,10 @@ A marker is a single `csrw mhpmevent31, rs`. The value is
 `0x5045_RRCC`: magic `0x5045` in bits 31:16, the region id in 15:8, and
 the command (1 = begin, 2 = end) in 7:0. `mhpmevent3..31` are legal WARL
 CSRs on this core, and writes to them are ignored. The marker therefore
-has no architectural effect. A CSR write does not flush this pipeline,
-so the marker costs one ordinary instruction. On hardware it is a
-no-op, and the `SLOP PERF` line (from `mcycle`/`minstret`) is the only
-measurement.
+has no architectural effect. Of the CSR writes only those to `satp` and
+the PMP flush this pipeline, so the marker costs one ordinary
+instruction. On hardware it is a no-op, and the `SLOP PERF` line (from
+`mcycle`/`minstret`) is the only measurement.
 
 In simulation, the event counters (§3) count every cycle from the begin
 marker's CSR write up to, but not including, the end marker's. When the
@@ -340,7 +340,7 @@ single-issue and in order, so the slot is read at WB:
    | `stk_fetch_unc` | IF waited for an uncached fetch (boot ROM) |
    | `stk_fetch_itlb` | IF waited for the page-table walker |
    | `stk_branch`, `stk_jal`, `stk_jalr` | a wrong-path instruction in ID or IF was squashed by a taken branch, a `jal` or a `jalr` |
-   | `stk_serial` | squashed by xRET, FENCE.I or SFENCE, IF was blocked by a FENCE.I in MEM, or ID waited a cycle behind a write of a privileged CSR |
+   | `stk_serial` | squashed by xRET, FENCE.I, SFENCE or a write to `satp` or the PMP, IF was blocked by a FENCE.I in MEM, or ID waited a cycle behind a write of a privileged CSR |
    | `stk_loaduse` | load-use interlock |
    | `stk_muldiv`, `stk_fpu`, `stk_vec` | EX was held by the M unit, the FPU or the vector unit, or ID waited for a multiply's result (`stk_muldiv`) |
    | `stk_crypto` | ID waited for a result of `slop_crypto_pipe`: AES, SHA, carry-less multiply, `xperm`, bit counting (#207; `stk_*` of older runs do not have it) |
@@ -375,12 +375,11 @@ Two items of the #56 counter list have no counter of their own:
   `ic_access − ic_miss − ic_unc` and D$ hits = `dc_load + dc_store −
   dc_miss − dc_unc`. The report prints both, with the miss-outstanding
   cycles (§8).
-- **There are no CSR flushes.** On this core a CSR instruction never
-  flushes the pipeline: `flush` in `slop_core.sv` covers only taken
-  branches, `jal`, `jalr`, xRET, FENCE.I and SFENCE. CSR
-  instructions are counted by `ret_csr`, the serializing flushes by
-  `xret_flush`, `fencei_flush` and `sfence_flush`, and traps by
-  `trap_exc` and `trap_irq`.
+- **Few CSR writes flush.** Only a write to `satp` or the PMP does.
+  Those flushes have no counter of their own (their empty slots are in
+  `stk_serial`). CSR instructions are counted by `ret_csr`, the other
+  serializing flushes by `xret_flush`, `fencei_flush` and
+  `sfence_flush`, and traps by `trap_exc` and `trap_irq`.
 
 ## 4. Configurations and memory models
 

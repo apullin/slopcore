@@ -210,9 +210,15 @@ Pipeline behaviour:
   consumes is translated and PMP-checked in that cycle, so faults
   do not depend on what was prefetched. A 32-bit instruction that
   crosses a word boundary takes one cycle when both halves are
-  buffered and allowed, else two. A flush or trap, and a CSR
-  write to `satp` or the PMP, empties the
+  buffered and allowed, else two. A flush or trap empties the
   buffer and marks an outstanding fetch stale (`ifq_drop_q`).
+- **Changes of the translation context.** The next instruction can be
+  at the very address IF was already fetching: behind an xRET or a
+  `csrw satp` in the last word of a page (#231). So a fetch page fault
+  counts only for the VA, privilege and ASID its walk was made for. A
+  CSR write to `satp` or the PMP flushes the instructions fetched behind
+  it, like SFENCE, and stops a running walk, because the new root can
+  come with the same ASID (`vm_fetch_directed.S`, tests 11 to 13).
 - **Branch prediction** (#57). When IF hands an instruction to ID, it
   also picks the next `pc_q`:
   - a conditional branch follows its two-bit counter (64 counters,
@@ -230,8 +236,8 @@ Pipeline behaviour:
   first cycle, while the I$ fetches the doubleword after it. Only
   cacheable doublewords in pages that the PMP allows as a whole are stored. The
   word consumed is still translated and PMP-checked, and a trap, any
-  flush not caused by a jump or branch (xRET, `sfence`, `fence.i`),
-  I$ invalidation, or a CSR write to `satp` or the PMP empties the
+  flush not caused by a jump or branch (xRET, `sfence`, `fence.i`,
+  a CSR write to `satp` or the PMP) or I$ invalidation empties the
   target buffer (`target_buffer_directed.S`).
 
   EX compares the guess with the outcome (`ex_mispredict`) and flushes
@@ -320,10 +326,10 @@ Pipeline behaviour:
 - **Page-table walker** requests share the data port and go
   through the D$ (coherent with PTE stores by construction;
   A/D updates are D$ stores). MEM has priority; an MMU
-  flush/abort (SFENCE.VMA, trap) while a walker request is out
-  drops its response, and so does a walk the MMU abandons
-  itself (`walk_abandon_o`: a data-TLB miss preempting a fetch
-  walk), including a read issued in the abandoning cycle (issue
+  flush/abort (SFENCE.VMA, trap, `satp` write) while a walker
+  request is out drops its response, and so does a walk the MMU
+  abandons itself (`walk_abandon_o`: a data-TLB miss preempting a
+  fetch walk), including a read issued in the abandoning cycle (issue
   #73; `ptw_preempt*_directed.S`). The A/D update is atomic: from
   the read of a leaf PTE that needs A/D to its write-back the
   walker keeps the port (`walk_lock_o`), so an older store to
