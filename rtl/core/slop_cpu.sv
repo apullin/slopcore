@@ -53,6 +53,7 @@ module slop_cpu import slop_cache_pkg::*; #(
 ) (
     input  wire        clk_i,
     input  wire        rst_ni,
+    input  wire        rst_soon_i,      // see slop_core
     input  wire [63:0] boot_pc_i,
     input  wire        cache_en_i,
     // Memory bus master
@@ -104,6 +105,7 @@ module slop_cpu import slop_cache_pkg::*; #(
   ) u_core (
       .clk_i          (clk_i),
       .rst_ni         (rst_ni),
+      .rst_soon_i     (rst_soon_i),
       .cache_en_i     (cache_en_i),
       .boot_pc_i      (boot_pc_i),
       .ireq_valid_o   (ireq_valid),

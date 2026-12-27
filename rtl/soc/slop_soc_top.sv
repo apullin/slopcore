@@ -24,7 +24,7 @@
 // Reset: rst_ni is asserted asynchronously and released through a
 // two-flop synchronizer (rst_sync_q), so every async-reset flop in
 // the SoC leaves reset on a clock edge (reset release is two
-// cycles after rst_ni rises).
+// cycles after rst_ni rises). rst_soon_i: see slop_core.
 //
 // L1 geometry: IC_*/DC_* pass through to slop_cpu (defaults are
 // slop_cpu's). The sky130hd flow and its simulation builds set
@@ -53,6 +53,7 @@ module slop_soc_top #(
 ) (
     input  wire        clk_i,
     input  wire        rst_ni,
+    input  wire        rst_soon_i,
     input  wire [63:0] boot_pc_i,
     input  wire        cache_en_i,   // strap: 0 = L1 caches off
     // External RAM (memory-bus master).
@@ -144,6 +145,7 @@ module slop_soc_top #(
   ) u_cpu (
       .clk_i           (clk_i),
       .rst_ni          (rst_n),
+      .rst_soon_i      (rst_soon_i),
       .boot_pc_i       (boot_pc_i),
       .cache_en_i      (cache_en_i),
       .bus_req_valid_o (c_req_valid),

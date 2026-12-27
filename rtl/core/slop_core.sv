@@ -56,6 +56,8 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
 ) (
     input  wire        clk_i,
     input  wire        rst_ni,
+    input  wire        rst_soon_i,    // 1 from a cycle before a reset: do not read
+                                      // the AES tables (slop_fpga_top; else 0)
     input  wire        cache_en_i,
     input  wire [63:0] boot_pc_i,     // reset PC strap (0 for directed TBs); read
                                       // until the first PC update after reset,
@@ -1624,7 +1626,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
       .rst_ni    (rst_ni),
       .en_i      (!freeze && !mem_stall),
       .kill_i    (trap_take),
-      .req_i     (idex_cry),
+      .req_i     (idex_cry && !rst_soon_i),
       .op_i      (idex_ctrl_q.bext_op[5:0]),
       .a_i       (ex_rs1),
       .b_i       (idex_ctrl_q.alu_src_imm ? idex_imm_q : ex_rs2),

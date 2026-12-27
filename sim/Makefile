@@ -103,10 +103,10 @@ TESTS    := rv64i_directed rv64m_directed md_directed md_irq_directed md_kill_di
 
 .PHONY: core-single all alu muldiv muldiv_mc decoder regfile csr csr-desc plic mmu fpu fpu-ds1 bext crypto_pipe rvc vec vec-xinit icache dcache core core-par core-quick core-quick-fpga core-par-fpga core-par-fpga-nocache core-ds1 core-xinit sw coverage clean riscv-tests riscv-dv \
         core-mdcomb srammacro directed-bins \
-        axibridge fpgatop-quick fpgatop-f2-quick fpgatop fpgatop-rvtests fpgatop-hello \
+        axibridge fpgatop-quick fpgatop-aes-reset fpgatop-f2-quick fpgatop fpgatop-rvtests fpgatop-hello \
         fpgaocl-quick fpgaocl examples examples-bins crypto-header fpgatop-examples fpgatop-f2-examples \
         crypto-lib crypto-lib-files crypto-lib-secrets $(addprefix crypto-lib-trace-,0 1 2 3)
-all: alu muldiv muldiv_mc decoder regfile csr plic mmu fpu fpu-ds1 bext crypto_pipe rvc vec vec-xinit icache dcache core core-ds1 core-single core-mdcomb core-xinit srammacro axibridge fpgatop-quick fpgatop-f2-quick fpgatop-f2-examples fpgaocl-quick \
+all: alu muldiv muldiv_mc decoder regfile csr plic mmu fpu fpu-ds1 bext crypto_pipe rvc vec vec-xinit icache dcache core core-ds1 core-single core-mdcomb core-xinit srammacro axibridge fpgatop-quick fpgatop-aes-reset fpgatop-f2-quick fpgatop-f2-examples fpgaocl-quick \
      examples crypto-header crypto-lib fpgatop-example-hello fpgatop-example-timer_irq coverage
 
 ## ---- Stage gate: upstream riscv-tests (not part of `all`) -------------
@@ -598,6 +598,12 @@ $(BUILD)/fpga_top_tb_f2: $(ROOT)/tb/cpp/fpga_top_tb.cpp $(AXI_TB_H) $(FPGA_RTL) 
 	  -CFLAGS -I$(abspath $(ROOT)/tb/cpp) -CFLAGS -DAXI_DW_BYTES=64 -CFLAGS -DSLOP_F2_MAP \
 	  -o $(abspath $@) $(FPGA_RTL) $(abspath $(ROOT)/tb/cpp/fpga_top_tb.cpp)
 
+# With the FPGA version of the core, which has the AES tables in block RAM.
+$(BUILD)/fpga_top_tb_fpga: $(ROOT)/tb/cpp/fpga_top_tb.cpp $(AXI_TB_H) $(FPGA_RTL) $(CPU_INC) | $(BUILD) $(OBJ)
+	$(VERILATOR) $(VFLAGS_FAST) $(OBJ)/fpgatop_fpga --top-module slop_fpga_top \
+	  $(SRAM_DEF_fpga) -CFLAGS -I$(abspath $(ROOT)/tb/cpp) \
+	  -o $(abspath $@) $(FPGA_RTL) $(abspath $(ROOT)/tb/cpp/fpga_top_tb.cpp)
+
 # FPGA smoke firmware: D$-thrashing memory test with partial
 # stores, then a 170-byte line over the virtual UART RX path.
 $(SOCFW)/fpga_smoke_test.bin: $(ROOT)/sw/fpga-tests/fpga_smoke_test.c \
@@ -643,6 +649,18 @@ fpgatop-quick: $(BUILD)/fpga_top_tb $(BUILD)/fpga_top_tb_w512 $(FPGA_FW)
 	done
 	cd $(BUILD) && ./fpga_top_tb 50000000 $(FPGA_AXI_ARGS) --engine-test \
 	  --load 0x80000000=$(SOCFW)/cpu_soc_test.bin --exit-string "SOC CPU PASS"
+
+# Resets while the core runs AES (#233), on the FPGA version: 32 from the
+# host, 8 of them as short as possible, and 8 of the whole FPGA design.
+# After them the answers must still be right, and slop_fpga_top checks that
+# no AES table is read when a reset starts. Simulation cannot show what a
+# badly timed reset does to a real block RAM.
+fpgatop-aes-reset: $(BUILD)/fpga_top_tb_fpga example-bin-aes
+	cd $(BUILD) && ./fpga_top_tb_fpga 50000000 $(FPGA_AXI_ARGS) \
+	  $$(seq -f '--reset-mid %.0f' 20000 1303 49969) $$(seq -f '--reset-pulse %.0f' 20200 2503 37721) \
+	  $$(seq -f '--cl-reset-mid %.0f' 20500 2503 38021) \
+	  --load 0x80000000=$(EXDIR)/aes/aes.bin \
+	  --exit-string "SLOP TEST PASS aes" --fail-string "SLOP TEST FAIL"
 
 # The F2 map (fpgatop-f2-quick is in `all`): memory engine across 4 GiB
 # and the DDR4/HBM boundary; f2_platform_test with the TX FIFO drained

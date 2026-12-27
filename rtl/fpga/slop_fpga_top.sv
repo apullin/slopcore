@@ -28,9 +28,18 @@
 // and waits for the transaction in flight to finish, then resets
 // the SoC; the AXI side therefore never sees a torn burst and
 // needs no reset of its own. soc_in_reset_o reports the state.
-// The SoC's own reset synchronizer adds two more cycles before
-// the core runs; UART RX bytes are held off for RX_HOLDOFF cycles
-// after release so none land in a UART still in reset.
+// Three registers here and the SoC's own reset synchronizer add
+// five cycles before the core runs; UART RX bytes are held off for
+// RX_HOLDOFF cycles after release so none land in a UART still in
+// reset.
+//
+// Block RAM (#233): the AES tables (slop_aes_rom) are only filled
+// when the FPGA is loaded, and a block RAM can lose its contents if
+// its enable or address changes too close to a clock edge (AMD UG573,
+// "Block RAM Summary"). Registers with an asynchronous reset, like
+// the SoC's, do that. So soc_rst_soon disables the tables from one
+// cycle before every SoC reset. HOLD lasts at least until then, so no
+// reset is shorter than three cycles.
 //
 // Virtual UART: every byte the 16550 transmits (as it enters its
 // serial shifter) is pushed into the TX FIFO (uart_tx_*). By default
@@ -199,7 +208,7 @@ module slop_fpga_top #(
   // HOLD -> (request released) RUN. Starts in HOLD.
   typedef enum logic [1:0] {C_HOLD, C_RUN, C_QUIESCE} cstate_e;
   cstate_e cst_q;
-  logic    soc_rst_n_q;   // drives only slop_soc_top.rst_ni
+  logic    soc_rst_soon;   // the SoC reset follows in the next cycle, or is on
   logic    br_idle;
   logic [$clog2(RX_HOLDOFF + 1)-1:0] holdoff_q;
   logic [63:0] cycle_q;
@@ -208,7 +217,6 @@ module slop_fpga_top #(
   always_ff @(posedge clk_i or negedge rst_n) begin
     if (!rst_n) begin
       cst_q <= C_HOLD;
-      soc_rst_n_q <= 1'b0;
       holdoff_q <= '0;
       cycle_q <= 64'd0;
       rx_flush_q <= 1'b0;
@@ -219,13 +227,9 @@ module slop_fpga_top #(
         C_RUN: if (soc_reset_req_i) cst_q <= C_QUIESCE;
         C_QUIESCE: if (br_idle) begin
           cst_q <= C_HOLD;
-          soc_rst_n_q <= 1'b0;
           rx_flush_q <= 1'b1;
         end
-        default: if (!soc_reset_req_i && !eng_busy) begin  // C_HOLD
-          cst_q <= C_RUN;
-          soc_rst_n_q <= 1'b1;
-        end
+        default: if (!soc_reset_req_i && !eng_busy && soc_rst_soon) cst_q <= C_RUN;  // C_HOLD
       endcase
       if (cst_q != C_RUN) holdoff_q <= '0;
       else if (holdoff_q != ($clog2(RX_HOLDOFF + 1))'(RX_HOLDOFF))
@@ -234,6 +238,34 @@ module slop_fpga_top #(
   end
   assign soc_in_reset_o = (cst_q == C_HOLD);
   assign cycle_count_o = cycle_q;
+
+  // The SoC reset. No asynchronous reset here: rst_n clears cst_q at
+  // any moment, soc_on_q brings that onto the clock.
+  logic [1:0] soc_on_q;
+  logic       soc_rst_n_q;   // drives only slop_soc_top.rst_ni
+  initial begin
+    soc_on_q = '0;
+    soc_rst_n_q = 1'b0;
+  end
+  always @(posedge clk_i) begin   // always_ff would forbid the initial values
+    soc_on_q <= {soc_on_q[0], cst_q != C_HOLD};
+    soc_rst_n_q <= soc_on_q[1];
+  end
+  assign soc_rst_soon = !soc_on_q[1];
+`ifndef SYNTHESIS
+  // No AES table is read at the clock edge that starts the reset, and
+  // none can be at the next one.
+  logic       chk_rd_q;
+  logic [1:0] chk_on_q;
+  always @(posedge clk_i) begin
+    chk_rd_q <= u_soc.u_cpu.u_core.u_crypto.u_aes.en_i && u_soc.u_cpu.u_core.u_crypto.u_aes.req_i;
+    chk_on_q <= {chk_on_q[0], soc_on_q[1]};
+    if ((chk_on_q == 2'b10) && !soc_rst_soon)
+      $error("slop_fpga_top: AES tables enabled as the SoC reset starts");
+  end
+  always @(negedge soc_rst_n_q)
+    if (chk_rd_q) $error("slop_fpga_top: SoC reset while an AES table is read");
+`endif
 
   // Finisher latch (cleared when the SoC is released) and RTC.
   logic        fin_valid;
@@ -283,6 +315,7 @@ module slop_fpga_top #(
   ) u_soc (
       .clk_i           (clk_i),
       .rst_ni          (soc_rst_n_q),
+      .rst_soon_i      (soc_rst_soon),
       .boot_pc_i       (boot_pc_i),
       .cache_en_i      (cache_en_i),
       .mem_req_valid_o (mem_req_valid),
@@ -347,7 +380,7 @@ module slop_fpga_top #(
   ) u_bridge (
       .clk_i         (clk_i),
       .rst_ni        (rst_n),
-      .quiesce_i     (cst_q != C_RUN),
+      .quiesce_i     ((cst_q != C_RUN) || soc_rst_soon),
       .idle_o        (br_idle),
       .err_clr_i     (err_clr_i),
       .err_o         (mem_err_o),
