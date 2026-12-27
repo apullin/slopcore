@@ -483,6 +483,20 @@ ooo-lint: ooo-lint_slow ooo-lint_slow_fpga
 ooo-list: ooo-list_slow_fpga
 ooo-levels: ooo-levels_slow
 
+# Memory queue and load pipe (#191), with LINES_EARLY of slop_ooo_pkg.sv off and
+# on. Tested without the registers around it, because what comes next depends on
+# what it says.
+OOO_TOP_mem := slop_ooo_mem
+OOO_FILES_mem := slop_ooo_pkg.sv slop_ooo_mem.sv slop_ooo_mem_top.sv
+OOO_mem_late := EARLY=0
+OOO_mem_early := EARLY=1
+$(foreach s,mem_late mem_early,$(eval $(call OOO_RULE,$(s),mem)))
+.PHONY: ooo_mem_late ooo_mem_early
+ooo: ooo_mem_late ooo_mem_early
+ooo-lint: ooo-lint_mem_late ooo-lint_mem_early
+ooo-list: ooo-list_mem_late
+ooo-levels: ooo-levels_mem_late
+
 ## ---- RVC decompressor unit test --------------------------------------------
 $(BUILD)/rvc_tb: $(ROOT)/tb/cpp/rvc_tb.cpp $(RTL)/slop_rvc.sv | $(BUILD) $(OBJ)
 	$(VERILATOR) $(VFLAGS) $(OBJ)/rvc --top-module slop_rvc \

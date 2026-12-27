@@ -1,0 +1,1002 @@
+// Testbench of the memory queue, the small TLB and the load pipe
+// (rtl/ooo/slop_ooo_mem.sv). It plays everything around them: a random program,
+// rename, the ALU queues, registers, data cache, store queue, MMU, slow units,
+// head and reorder buffer. All of them take random times, and what they promise
+// only as a hint is sometimes forgotten, sometimes said for nothing.
+//
+// The reference knows the program. Every load must get each byte from the
+// youngest older store that writes it, else from memory. The answer to every
+// try, every report, every announced result and every question to the MMU must
+// come in exactly one cycle, and nothing may start before its operands are
+// there, or later than it could.
+#include <array>
+#include <deque>
+#include <map>
+#include <vector>
+
+#include "Vslop_ooo_mem.h"
+#include "ooo_tb.h"
+
+using Dut = Vslop_ooo_mem;
+
+// ---- The structs of slop_ooo_pkg: the widths of their fields, in order ----
+template <int... W>
+struct Packed {
+  static constexpr int kWidths[] = {W...};
+  static constexpr int kBits = (W + ...);
+  static constexpr int Lsb(int field) {
+    int lsb = kBits;
+    for (int f = 0; f <= field; f++) lsb -= kWidths[f];
+    return lsb;
+  }
+};
+template <class Struct, class Port>
+static uint64_t Read(const Port& port, int field, int element = 0) {
+  return Get(port, element * Struct::kBits + Struct::Lsb(field), Struct::kWidths[field]);
+}
+template <class Struct, class Port>
+static void Set(Port& port, int field, uint64_t v, int element = 0) {
+  Put(port, element * Struct::kBits + Struct::Lsb(field), Struct::kWidths[field], v);
+}
+template <class Port>
+static void Randomize(Port& port, int bits) {
+  for (int at = 0; at < bits; at += 32) Put(port, at, std::min(32, bits - at), rng());
+}
+
+namespace uop {
+enum { valid, unit, op, bars, uses1, uses2, uses3, fp1, fp2, writes, fpd, rs1, rs2, rs3, rd,
+       use_konst, konst, offset, target, taken, branch, pc, half, insn, lane, rob, store,
+       used2, pair2, src2, used1, pair1, src1, used0, pair0, src0, dst };
+using T = Packed<1, 3, 7, 1, 1, 1, 1, 1, 1, 1, 1, 5, 5, 5, 5, 1, 64, 12, 64, 1, 4, 64, 1, 32, 2, 6, 4,
+                 1, 1, 9, 1, 1, 9, 1, 1, 9, 9>;
+}
+namespace waits { enum { place, load }; using T = Packed<12, 1>; }
+namespace places { enum { started, gone }; using T = Packed<12, 12>; }
+namespace pauses { enum { alu, mem }; using T = Packed<1, 1>; }
+namespace progress { enum { any_open, open, any_other, other, oldest }; using T = Packed<1, 6, 1, 6, 6>; }
+namespace flush { enum { valid, steer, pc, to_head }; using T = Packed<1, 1, 64, 1>; }
+namespace book { enum { valid, rob, dst }; using T = Packed<1, 6, 9>; }
+namespace go { enum { valid, rob, at, is_store, store, base, offset, funct3, dst, known, page };
+               using T = Packed<1, 6, 3, 1, 4, 9, 12, 3, 9, 1, 44>; }
+namespace data_go { enum { valid, store, src }; using T = Packed<1, 4, 9>; }
+namespace ask { enum { valid, offset, funct3, ones }; using T = Packed<1, 12, 3, 1>; }
+namespace search { enum { valid, is_store, store, rob, offset, bytes }; using T = Packed<1, 1, 4, 6, 12, 8>; }
+namespace found { enum { overlap, covers, page, data }; using T = Packed<1, 1, 44, 64>; }
+namespace cache_page { enum { ok, fetch, page, other, data }; using T = Packed<1, 1, 44, 1, 64>; }
+namespace tell { enum { hit, data, again }; using T = Packed<1, 64, 1>; }
+namespace leave { enum { valid, at, answer, known, page }; using T = Packed<1, 3, 2, 1, 44>; }
+namespace wake { enum { bet, bet_fp, bet_tag, sure, sure_fp, sure_tag }; using T = Packed<1, 1, 6, 1, 1, 6>; }
+namespace writes_ { enum { valid, fp, tag, data }; using T = Packed<1, 1, 6, 64>; }
+namespace report { enum { valid, at, done, shut, fail }; using T = Packed<1, 5, 1, 1, 1>; }
+namespace page_ask { enum { valid, is_store, vpage }; using T = Packed<1, 1, 52>; }
+namespace page { enum { valid, vpage, page, load_ok, store_ok, store_no }; using T = Packed<1, 52, 44, 1, 1, 1>; }
+namespace left { enum { load, load_rob, store }; using T = Packed<1, 6, 4>; }
+
+enum Unit { kAlu, kBranch, kSlow, kLoad, kStore, kHead, kStop };   // unit_e
+enum Answer { kData, kLater, kRedo };                              // answer_e
+
+constexpr int kLanes = 2, kAluq = 6, kMemq = 8, kStores = 8, kWindow = 32, kPages = 64;
+constexpr long kNever = -1000;       // so long ago that it does not matter
+constexpr long kNotYet = 1L << 60;
+
+struct Inst {
+  long id = 0;                       // in program order, never used twice
+  uint64_t rob = 0, store = 0;       // numbers of its places, without the wrap
+  int x_before = 0, f_before = 0;    // the next registers when it came
+  Unit unit = kAlu;
+  int src[2] = {-1, -1};             // registers of the address and of the data; -1: x0
+  int dst = -1;                      // register that it writes
+  long entered = 0;                  // cycle of its Q
+  long act = 0;                      // from then on an ALU starts, a branch ends, a unit has its result
+  int place = 0;                     // in the ALU queues
+  // In the reorder buffer
+  bool open = false, done = false, failed = false;
+  long closed_at = kNotYet;          // since then it says that this one cannot fail any more
+  // Loads and stores
+  uint64_t base = 0, address = 0, paddr = 0, data = 0;
+  int offset = 0, funct3 = 0;
+  bool redo = false;                 // only the head can do it: misaligned, not allowed, ...
+  long first = kNotYet;              // S of the first try; S of a booked result
+  long data_sent = kNotYet;          // S of the data of a store
+  bool away = false, left = false, page_found = false, asked = false;
+  long left_at = kNotYet;
+  bool rests = false, tried_certain = false;
+  long rests_since = 0, helped = kNotYet;
+  int helps = 0, happened = 0;       // events: 1 page, 2 cache, 4 store queue
+};
+// x: 0 to 63, f: 64 to 127.
+struct Reg {
+  int bank = 0;
+  long owner = -1;                   // the instruction that writes it
+  long started = kNever;             // ALU: cycle of its S
+  long bet = kNever, sure = kNever;  // load pipe: cycles of the announcements
+};
+struct PageEntry { uint64_t page; bool load_ok, store_ok; };
+struct SmallEntry { bool valid; uint64_t vpage; PageEntry e; bool for_store; };
+struct Queued {                      // a store in the store queue
+  uint64_t number;
+  uint32_t bytes = 0;
+  uint64_t offset = 0, page = 0, data = 0;
+  bool has_offset = false, has_page = false, has_data = false, final = false;
+};
+struct Slot {                        // of the load pipe
+  bool valid = false, booked = false;
+  int which = 0;
+  long id = 0;
+};
+struct Look {                        // what a load or store finds in M1
+  bool known = false, redo = false, was_known = false, certain = false;
+  bool overlap = false, covers = false;
+  uint64_t page = 0, data = 0;
+};
+struct Report { bool valid = false, done = false, shut = false, fail = false; };
+
+struct Mix {
+  const char* name;
+  int memory, slow, head, branch, stop;   // percent of the instructions, the rest runs in the ALUs
+  int wrong;                         // percent of the branches that were guessed wrong
+  int waits;                         // percent of the operands that were made shortly before
+  int pause;                         // percent of the cycles
+  int hit;                           // percent of the lines that are in the cache at first
+  int slowness;                      // most cycles for a line, a page, a result, ...
+  int forget, invent;                // percent of the hints of the cache
+  int odd;                           // percent of the accesses that the head has to do for their address
+  int pages, words;                  // how many different ones
+};
+struct Counts {
+  long retired, loads, forwarded, pages_later, lines_later, stores_later, by_head, again, timer, questions,
+      evicted, flushes, clears, thrown, booked, both, paused, two, full;
+};
+static Counts seen;
+
+static uint64_t Spread(uint64_t x) {
+  x = (x ^ x >> 31) * 0x9E3779B97F4A7C15ULL;
+  return x ^ x >> 29;
+}
+static int Size(const Inst& i) { return 1 << (i.funct3 & 3); }
+static uint32_t Bytes(const Inst& i) { return ((1u << Size(i)) - 1) << (i.address & 7) & 255; }
+static bool Memory(const Inst& i) { return i.unit == kLoad || i.unit == kStore; }
+static uint64_t Extend(uint64_t v, int funct3, bool fp) {
+  const int bits = 8 << (funct3 & 3);
+  if (bits == 64) return v;
+  v &= (1ULL << bits) - 1;
+  if (fp) return v | ~0ULL << 32;
+  return !(funct3 & 4) && (v >> (bits - 1) & 1) ? v | ~0ULL << bits : v;
+}
+
+struct World {
+  Dut* dut;
+  const Mix mix;
+  long now = 0, last_retired = 0;
+  // Program, reorder buffer, registers, ALU queues
+  std::deque<Inst> window;
+  std::array<Reg, 128> regs{};
+  long next_id = 0;
+  uint64_t next_rob = 0, next_store = 0;
+  int next_x = 0, next_f = 0;
+  uint32_t alu_places = 0;           // taken
+  int in_queue = 0;                  // places taken in the memory queue
+  long flush_at = kNotYet;
+  bool flush_steer = false, flush_to_head = false, flushed = false;
+  // Pages, cache, memory, store queue
+  std::vector<uint64_t> vpages, words;
+  std::map<uint64_t, PageEntry> table;
+  std::array<SmallEntry, kPages> small{};
+  bool asking = false, ask_store = false;
+  uint64_t ask_vpage = 0;
+  long answer_at = 0;
+  std::map<uint64_t, uint8_t> memory;
+  std::map<uint64_t, bool> lines;    // those that were asked for: whether they are there
+  uint64_t line_wanted = 0;
+  long line_at = kNotYet;
+  bool written = false;              // a store, in the last cycle
+  std::deque<Queued> stores;
+  // The pipe: what is in each stage, and what comes out behind it
+  Slot g, x, m1, m2, after;
+  Look look;                         // of the one in M2
+  std::map<long, uint64_t> results;  // of slow units and head
+  Report report_due;
+  bool write_due = false;
+  uint64_t write_data = 0;
+  long data_in_g = -1, data_in_x = -1;    // stores whose data is there
+  bool blocked = false, paused = false;   // in the last cycle: no slot, no read ports
+  int last_event = 0;
+  bool left_due = false;
+  uint64_t left_rob = 0;
+
+  World(Dut* d, const Mix& m) : dut(d), mix(m) {
+    for (int i = 0; i < m.words; i++) words.push_back(i == 0 ? 0xff8 : uint64_t(i) * 8);
+    // Several pages share a place in the small TLB. Some are at the top of the
+    // address space, where bit 38 is extended.
+    for (int i = 0; i < m.pages; i++)
+      vpages.push_back((Rnd(4) << (Percent(50) ? 6 : 20) | Rnd(m.pages > 16 ? 64 : 3)) |
+                       (Percent(30) ? 0xffffffc000000ULL : 0));
+    NewTable();
+  }
+  void NewTable() {
+    for (uint64_t v : vpages)
+      table[v] = {0x80000 + Rnd(uint64_t(mix.pages)) + (Rnd(4) << 42), !mix.odd || Percent(92), !mix.odd || Percent(88)};
+  }
+  Inst* Find(long id) {
+    for (Inst& i : window) if (i.id == id) return &i;
+    return nullptr;
+  }
+  Inst* In(const Slot& s) { return s.valid ? Find(s.id) : nullptr; }
+  Queued* StoreAt(uint64_t number) {
+    for (Queued& s : stores) if (s.number == number) return &s;
+    return nullptr;
+  }
+  uint8_t Byte(uint64_t paddr) {
+    const auto it = memory.find(paddr);
+    return it != memory.end() ? it->second : uint8_t(Spread(paddr));
+  }
+  static uint64_t Bits(int reg, int bank) {      // as reg_t
+    return reg < 0 ? 0 : uint64_t(reg >> 6) << 8 | uint64_t(bank) << 6 | uint64_t(reg & 63);
+  }
+  uint64_t Bits(int reg) { return reg < 0 ? 0 : Bits(reg, regs[size_t(reg)].bank); }
+
+  // Nothing older can fail any more: really, and as far as progress_i says.
+  bool Certain(const Inst& i) {
+    for (const Inst& o : window) {
+      if (o.id >= i.id) break;
+      if (o.open) return false;
+    }
+    return true;
+  }
+  bool ToldCertain(const Inst& i) {
+    for (const Inst& o : window) {
+      if (o.id >= i.id) break;
+      if (o.open || o.closed_at > now) return false;
+    }
+    return true;
+  }
+  // The register can be read by one that starts in cycle s.
+  bool Usable(int reg, long s) {
+    if (reg < 0) return true;
+    const Reg& r = regs[size_t(reg)];
+    return r.started < s && (r.sure < s || r.bet == s - 1);
+  }
+  static void Close(Inst* i, long cycle) {
+    i->open = false;
+    i->closed_at = cycle + 1 + long(Rnd(4));
+  }
+
+  // ---- A new instruction ----
+  // The registers are given out in turn, so the last 30 are not given out again
+  // while somebody in the window reads them.
+  int NewRegister(bool fp) {
+    int& next = fp ? next_f : next_x;
+    const int r = fp ? 64 + next : 1 + next;
+    next = (next + 1) % (fp ? 64 : 63);
+    return r;
+  }
+  int OldRegister(bool fp) {
+    const int n = fp ? 64 : 63;
+    auto back = [&](uint64_t k) { return (fp ? 64 : 1) + ((fp ? next_f : next_x) + n - 1 - int(k)) % n; };
+    if (Percent(unsigned(mix.waits))) return back(Rnd(4));
+    if (!fp && Percent(20)) return -1;
+    for (int tries = 0; tries < 10; tries++) {
+      const int r = back(Rnd(30));
+      if (Usable(r, now + 1)) return r;
+    }
+    return back(Rnd(30));
+  }
+  Inst Make() {
+    Inst i;
+    i.id = next_id++;
+    i.rob = next_rob++;
+    i.store = next_store;
+    i.x_before = next_x;
+    i.f_before = next_f;
+    i.entered = now;
+    i.act = now + 1 + long(Rnd(uint64_t(mix.slowness)));
+    int p = int(Rnd(100));
+    if ((p -= mix.memory) < 0) i.unit = Percent(60) ? kLoad : kStore;
+    else if ((p -= mix.slow) < 0) i.unit = kSlow;
+    else if ((p -= mix.head) < 0) i.unit = kHead;
+    else if ((p -= mix.branch) < 0) i.unit = kBranch;
+    else if ((p -= mix.stop) < 0) i.unit = kStop;
+    i.open = i.unit != kAlu && i.unit != kSlow;
+    if (!i.open) i.closed_at = 0;
+    if (Memory(i)) {
+      i.funct3 = int(i.unit == kStore ? Rnd(4) : Rnd(7));
+      i.src[0] = OldRegister(false);
+      const uint64_t vpage = vpages[Rnd(vpages.size())];
+      i.address = vpage << 12 | words[Rnd(words.size())] | (Rnd(8) & ~uint64_t(Size(i) - 1));
+      const uint64_t good = i.address;
+      if (Percent(unsigned(mix.odd))) {
+        if (Percent(50)) i.address |= Rnd(uint64_t(Size(i)));
+        else i.address ^= 1ULL << (38 + Rnd(26));
+      }
+      i.offset = int(Rnd(4096)) - 2048;
+      i.base = i.address - uint64_t(int64_t(i.offset));
+      const PageEntry& e = table[vpage];
+      i.redo = i.address != good || !(i.unit == kLoad ? e.load_ok : e.store_ok);
+      i.paddr = e.page << 12 | (i.address & 4095);
+      if (i.unit == kStore) {
+        i.src[1] = OldRegister(Percent(30));
+        i.data = rng();
+        next_store++;
+      }
+    }
+    // FLW and FLD write an f register, slow units and head either kind.
+    const bool can_fp = i.unit == kSlow || i.unit == kHead || (i.unit == kLoad && (i.funct3 & 6) == 2);
+    if (i.unit == kAlu || ((i.unit == kLoad || i.unit == kSlow || i.unit == kHead) && Percent(92)))
+      i.dst = NewRegister(can_fp && Percent(40));
+    if (i.unit == kAlu) {
+      do i.place = int(Rnd(kLanes * kAluq)); while (alu_places >> i.place & 1);
+      alu_places |= 1u << i.place;
+    }
+    if (i.dst >= 0) {
+      Reg& r = regs[size_t(i.dst)];
+      r = Reg{};
+      r.owner = i.id;
+      r.bank = i.unit == kAlu ? i.place / kAluq : kLanes;
+      (i.unit == kAlu ? r.started : r.sure) = kNotYet;
+    }
+    return i;
+  }
+  bool Room(size_t more) {           // for one more behind `more` others of any kind
+    const bool queue = in_queue + int(more) < kMemq;
+    seen.full += !queue;
+    return queue && window.size() + more < size_t(kWindow) && stores.size() + more < size_t(kStores) &&
+           __builtin_popcount(alu_places) < kLanes * kAluq;
+  }
+
+  // What a load has to get: each byte from the youngest older store that
+  // writes it, else from memory.
+  uint64_t Expected(const Inst& load) {
+    uint64_t v = 0;
+    for (int b = 0; b < Size(load); b++) {
+      const uint64_t at = load.paddr + uint64_t(b);
+      const int lane = int(at & 7);
+      uint64_t byte = Byte(at);
+      for (const Queued& s : stores)
+        if (s.final && (s.page << 12 | s.offset) == (at & ~7ULL) && (s.bytes >> lane & 1)) byte = s.data >> (8 * lane);
+      for (const Inst& i : window) {
+        if (i.id >= load.id) break;
+        if (i.unit == kStore && !i.redo && i.paddr >> 3 == at >> 3 && (Bytes(i) >> lane & 1)) byte = i.data >> (8 * lane);
+      }
+      v |= (byte & 255) << (8 * b);
+    }
+    return Extend(v, load.funct3, load.dst >= 64);
+  }
+
+  // ---- One cycle: inputs, outputs, state ----
+  void Cycle() {
+    cycle = uint64_t(++now);
+    const bool flushing = now == flush_at;
+
+    // Results that want a slot, and the head that borrows the read ports.
+    Inst* booker[2] = {nullptr, nullptr};
+    for (Inst& i : window) {
+      const int k = i.unit == kHead;
+      if ((i.unit == kSlow || (k && Certain(i))) && i.act <= now && i.first == kNotYet && !booker[k]) booker[k] = &i;
+    }
+    const bool booked = booker[0] || booker[1], pausing = Percent(unsigned(mix.pause));
+    Randomize(dut->book_i, 2 * book::T::kBits);
+    for (int k = 0; k < 2; k++) {
+      Set<book::T>(dut->book_i, book::valid, booker[k] != nullptr, k);
+      if (!booker[k]) continue;
+      Set<book::T>(dut->book_i, book::rob, booker[k]->rob, k);
+      Set<book::T>(dut->book_i, book::dst, Bits(booker[k]->dst), k);
+    }
+    Set<pauses::T>(dut->pause_i, pauses::alu, Rnd(2));
+    Set<pauses::T>(dut->pause_i, pauses::mem, pausing);
+    uint32_t started = 0;
+    for (Inst& i : window)
+      if (i.unit == kAlu && !i.done && i.act <= now) started |= 1u << i.place;
+    Set<places::T>(dut->places_i, places::started, started);
+    Set<places::T>(dut->places_i, places::gone, started);
+
+    Randomize(dut->progress_i, progress::T::kBits);
+    Set<progress::T>(dut->progress_i, progress::any_open, 0);
+    for (const Inst& i : window)
+      if (i.open || i.closed_at > now) {
+        Set<progress::T>(dut->progress_i, progress::any_open, 1);
+        Set<progress::T>(dut->progress_i, progress::open, i.rob);
+        break;
+      }
+    Randomize(dut->flush_i, flush::T::kBits);
+    Set<flush::T>(dut->flush_i, flush::valid, flushing);
+    if (flushing) {
+      Set<flush::T>(dut->flush_i, flush::steer, flush_steer);
+      Set<flush::T>(dut->flush_i, flush::to_head, flush_to_head);
+    }
+
+    const bool page_comes = asking && now >= answer_at;
+    Randomize(dut->page_i, page::T::kBits);
+    Set<page::T>(dut->page_i, page::valid, page_comes);
+    if (page_comes) {
+      const PageEntry& e = table[ask_vpage];
+      Set<page::T>(dut->page_i, page::vpage, ask_vpage);
+      Set<page::T>(dut->page_i, page::page, e.page);
+      Set<page::T>(dut->page_i, page::load_ok, e.load_ok);
+      Set<page::T>(dut->page_i, page::store_ok, ask_store && e.store_ok);
+      Set<page::T>(dut->page_i, page::store_no, ask_store && !e.store_ok);
+    }
+
+    // Q. What comes in the cycle of a flush is thrown away with the rest.
+    std::vector<Inst> group;
+    Randomize(dut->uop_i, kLanes * uop::T::kBits);
+    while (int(group.size()) < kLanes && Percent(85) && Room(group.size())) group.push_back(Make());
+    for (int l = 0; l < kLanes; l++) {
+      if (l < int(group.size())) PutUop(l, group[size_t(l)]);
+      else Set<uop::T>(dut->uop_i, uop::valid, 0, l);
+    }
+    seen.two += group.size() == 2 && Memory(group[0]) && Memory(group[1]);
+    seen.thrown += flushing && !group.empty();
+
+    // X: the operand. M2: what the store queue found, and booked results.
+    const Inst* in_x = x.booked ? nullptr : In(x);
+    const Inst* in_m2 = m2.booked ? nullptr : In(m2);
+    const bool load_in_m2 = in_m2 && in_m2->unit == kLoad;
+    Put(dut->base_i, 0, 64, in_x ? in_x->base : rng());
+    Randomize(dut->book_data_i, 128);
+    if (m2.valid && m2.booked) Put(dut->book_data_i, 64 * m2.which, 64, results[m2.id]);
+    Randomize(dut->found_i, found::T::kBits);
+    if (load_in_m2) {
+      Set<found::T>(dut->found_i, found::overlap, look.overlap);
+      Set<found::T>(dut->found_i, found::covers, look.covers && look.overlap);
+      // A store that does not cover the load may be on the same page.
+      if (look.overlap && (look.covers || Percent(50))) {
+        Set<found::T>(dut->found_i, found::page, look.page);
+        Set<found::T>(dut->found_i, found::data, look.data);
+      }
+    }
+
+    // The data cache: a line has come, or a store was written.
+    bool hint = Percent(unsigned(mix.invent));
+    if (now == line_at) {
+      lines[line_wanted] = true;
+      line_at = kNotYet;
+      written = true;
+    }
+    if (written && !Percent(unsigned(mix.forget))) hint = true;
+    written = false;
+    Randomize(dut->cache_tell_i, tell::T::kBits);
+    Set<tell::T>(dut->cache_tell_i, tell::again, hint);
+    dut->eval();
+    const uint64_t page = Read<cache_page::T>(dut->cache_page_o, cache_page::page);
+    const bool page_ok = Read<cache_page::T>(dut->cache_page_o, cache_page::ok);
+    const bool fetch = Read<cache_page::T>(dut->cache_page_o, cache_page::fetch);
+    const bool other = Read<cache_page::T>(dut->cache_page_o, cache_page::other);
+    bool hit = Rnd(2);                 // means nothing without a page, or for another result
+    uint64_t result = rng();
+    if (m2.valid && (m2.booked || load_in_m2)) {
+      const uint64_t at = m2.booked ? 0 : page << 12 | (in_m2->address & 4095);
+      const int funct3 = m2.booked ? 3 : in_m2->funct3;
+      uint64_t word = Read<cache_page::T>(dut->cache_page_o, cache_page::data);
+      if (!other && page_ok) {
+        const uint64_t line = at >> 6;
+        if (!lines.count(line)) lines[line] = Percent(unsigned(mix.hit));
+        hit = lines[line] && line_at == kNotYet;    // no hits during a miss, as in today's cache
+        if (!hit && fetch && line_at == kNotYet) {
+          line_wanted = line;
+          line_at = now + 1 + long(Rnd(uint64_t(mix.slowness) * 2));
+        }
+        word = 0;
+        for (int b = 0; b < 8; b++) word |= uint64_t(Byte((at & ~7ULL) + uint64_t(b))) << (8 * b);
+      }
+      if (other || (page_ok && hit)) result = Extend(word >> (8 * (at & 7)), funct3, in_m2 && in_m2->dst >= 64);
+    }
+    Set<tell::T>(dut->cache_tell_i, tell::hit, hit);
+    Set<tell::T>(dut->cache_tell_i, tell::data, result);
+    dut->eval();
+
+    // What the new ones wait for, as the ALU queues say it: without what ends now.
+    const bool sure = Read<wake::T>(dut->wake_o, wake::sure), bet = Read<wake::T>(dut->wake_o, wake::bet);
+    const int sure_reg = int(Read<wake::T>(dut->wake_o, wake::sure_fp) << 6 | Read<wake::T>(dut->wake_o, wake::sure_tag));
+    const int bet_reg = int(Read<wake::T>(dut->wake_o, wake::bet_fp) << 6 | Read<wake::T>(dut->wake_o, wake::bet_tag));
+    Randomize(dut->wait_i, 2 * kLanes * waits::T::kBits);
+    for (size_t l = 0; l < group.size(); l++)
+      for (int s = 0; s < 2; s++) {
+        const int r = group[l].src[s];
+        uint32_t place = 0;
+        bool load = false;
+        if (r >= 0) {
+          const Reg& reg = regs[size_t(r)];
+          const Inst* maker = reg.owner == group[0].id ? &group[0] : Find(reg.owner);
+          if (reg.started == kNotYet) place = 1u << maker->place & ~started;
+          load = reg.sure == kNotYet && !(sure && sure_reg == r);
+        }
+        Set<waits::T>(dut->wait_i, waits::place, place, int(l) * 2 + s);
+        Set<waits::T>(dut->wait_i, waits::load, load, int(l) * 2 + s);
+      }
+    dut->eval();
+
+    // ---- Check. What is said in the cycle of a flush does not count ----
+    CheckLeft();
+    CheckQuestion();
+    if (flushed) CheckEmpty();
+    int event = page_comes | hint << 1;
+    bool gone = false;
+    Slot into_x = g;
+    Look next_look;
+    if (!flushing) {
+      const Inst* go = CheckStart();
+      if (go) into_x = {true, false, 0, go->id};
+      CheckData();
+      CheckX(bet, bet_reg);
+      CheckM1();
+      CheckM2(page_ok, fetch, other, page, hit, sure, sure_reg, result);
+      CheckAfter();
+      gone = dut->gone_o;
+      if (Read<data_go::T>(dut->data_go_o, data_go::valid)) event |= 4;
+      if (in_m2 && in_m2->unit == kStore && look.known) event |= 4;
+      CheckRest(event);
+
+      // ---- What happens at the end of the cycle ----
+      if (const Inst* i = m1.booked ? nullptr : In(m1)) next_look = LookUp(*i);
+      if (after.valid && report_due.valid) {
+        Inst* i = Find(after.id);
+        i->done |= report_due.done;
+        i->failed |= report_due.fail;
+        if (report_due.shut) Close(i, now);
+      }
+      if (sure) regs[size_t(sure_reg)].sure = now;
+      if (bet) regs[size_t(bet_reg)].bet = now;
+      EndOfM2(sure, result);
+      EndOfStores();
+      for (Inst& i : window) {
+        if (i.unit == kAlu && !i.done && (started >> i.place & 1)) {
+          regs[size_t(i.dst)].started = now;
+          alu_places &= ~(1u << i.place);
+          i.done = true;
+        }
+        if (i.unit == kBranch && !i.done && i.act <= now) {
+          i.done = true;
+          i.failed = Percent(unsigned(mix.wrong));
+          if (!i.failed) Close(&i, now);
+        }
+      }
+    }
+    if (page_comes) {
+      SmallEntry& e = small[ask_vpage % kPages];
+      seen.evicted += e.valid && e.vpage != ask_vpage;
+      e = {true, ask_vpage, table[ask_vpage], ask_store};
+      asking = false;
+    }
+    // The oldest store that has retired is written, in cycles without a load.
+    if (!stores.empty() && stores.front().final && !Read<ask::T>(dut->ask_o, ask::valid) && Percent(60)) {
+      const Queued& s = stores.front();
+      for (int b = 0; b < 8; b++)
+        if (s.bytes >> b & 1) memory[s.page << 12 | s.offset | uint64_t(b)] = uint8_t(s.data >> (8 * b));
+      stores.pop_front();
+      written = true;
+    }
+    if (Percent(2) && !lines.empty()) std::next(lines.begin(), long(Rnd(lines.size())))->second = false;
+
+    left_due = false;
+    for (const Inst& i : window)
+      if (!left_due && i.unit == kLoad && (!i.left || i.left_at == now)) left_due = true, left_rob = i.rob;
+    for (const Inst& i : group) {
+      if (!left_due && i.unit == kLoad) left_due = true, left_rob = i.rob;
+      in_queue += Memory(i);
+      if (i.unit == kStore) stores.push_back({i.store});
+      window.push_back(i);
+    }
+    in_queue -= gone;
+    after = m2;
+    m2 = m1;
+    look = next_look;
+    m1 = x;
+    x = into_x;
+    g = {};
+    if (Inst* i = booker[booker[0] ? 0 : 1]) {
+      g = {true, true, booker[0] ? 0 : 1, i->id};
+      i->first = now;
+      results[i->id] = rng();
+      if (i->open) Close(i, now);
+      seen.booked++;
+      seen.both += booker[0] && booker[1];
+    }
+    blocked = pausing || booked;
+    paused = pausing;
+    seen.paused += pausing;
+    last_event = event;
+    flushed = flushing;
+    if (flushing) Flush();
+    else Retire();
+    Clock(dut);
+  }
+
+  void PutUop(int lane, const Inst& i) {
+    using U = uop::T;
+    auto& port = dut->uop_i;
+    Set<U>(port, uop::valid, 1, lane);
+    Set<U>(port, uop::unit, uint64_t(i.unit), lane);
+    if (Memory(i)) Set<U>(port, uop::op, uint64_t(i.funct3), lane);
+    Set<U>(port, uop::writes, i.dst >= 0, lane);
+    Set<U>(port, uop::offset, uint64_t(i.offset), lane);
+    Set<U>(port, uop::rob, i.rob, lane);
+    Set<U>(port, uop::store, i.store, lane);
+    Set<U>(port, uop::used0, i.src[0] >= 0, lane);
+    if (i.src[0] >= 0) Set<U>(port, uop::src0, Bits(i.src[0]), lane);
+    Set<U>(port, uop::used1, i.src[1] >= 0, lane);
+    if (i.src[1] >= 0) Set<U>(port, uop::src1, Bits(i.src[1]), lane);
+    if (i.dst >= 0) Set<U>(port, uop::dst, Bits(i.dst), lane);
+  }
+
+  // ---- G: what S picked in the last cycle ----
+  const Inst* CheckStart() {
+    using T = go::T;
+    const long s = now - 1;
+    const bool valid = Read<T>(dut->go_o, go::valid);
+    const Inst* could = nullptr;       // the oldest one that could start for the first time
+    bool stores_tried = true;
+    for (const Inst& i : window) {
+      if (Memory(i) && !could && i.first == kNotYet && i.entered < s && Usable(i.src[0], s) &&
+          (i.unit == kStore || stores_tried)) could = &i;
+      if (i.unit == kStore && i.first >= s) stores_tried = false;
+    }
+    if (blocked) Check("start: the slot is taken", 0, valid, 0);
+    else if (could) Check("start: nobody, but one could", 0, valid, 1);
+    if (!valid) return nullptr;
+    Inst* i = nullptr;
+    for (Inst& o : window) if (o.rob % (2 * kWindow) == Read<T>(dut->go_o, go::rob)) i = &o;
+    const bool waits = i && Memory(*i) && i->entered < s && !i->left && !i->away;
+    Check("start: one that waits", 0, waits, 1);
+    if (!waits) return nullptr;
+    if (could) Check("start: the oldest one", 0, i->rob <= could->rob, 1);
+    Check("start: its operand is there", 0, Usable(i->src[0], s), 1);
+    for (const Inst& o : window)
+      if (o.id < i->id && o.unit == kStore && i->unit == kLoad) Check("start: older stores first", 0, o.first < s, 1);
+    Check("go: store", 0, Read<T>(dut->go_o, go::store), i->store % (2 * kStores));
+    Check("go: is_store", 0, Read<T>(dut->go_o, go::is_store), i->unit == kStore);
+    if (i->src[0] >= 0) Check("go: base", 0, Read<T>(dut->go_o, go::base), Bits(i->src[0]));
+    else Check("go: x0", 0, Read<T>(dut->go_o, go::base) & 0x13f, 0);
+    Check("go: offset", 0, Read<T>(dut->go_o, go::offset), uint64_t(i->offset) & 4095);
+    Check("go: funct3", 0, Read<T>(dut->go_o, go::funct3), uint64_t(i->funct3));
+    Check("go: dst", 0, Read<T>(dut->go_o, go::dst) & 0x13f, Bits(i->dst, 0));
+    Check("go: known", 0, Read<T>(dut->go_o, go::known), i->page_found);
+    if (i->page_found) Check("go: page", 0, Read<T>(dut->go_o, go::page), i->paddr >> 12);
+    seen.again += i->first != kNotYet;
+    if (i->first == kNotYet) i->first = s;
+    i->away = true;
+    i->rests = false;
+    i->happened = last_event;
+    return i;
+  }
+
+  // The data of the stores, in order, each as soon as it is there.
+  void CheckData() {
+    using T = data_go::T;
+    const long s = now - 1;
+    Inst* next = nullptr;
+    for (Inst& i : window) if (!next && i.unit == kStore && i.data_sent == kNotYet) next = &i;
+    const bool can = next && next->entered < s && Usable(next->src[1], s) && !paused;
+    const bool sent = Read<T>(dut->data_go_o, data_go::valid);
+    Check("data of the next store", 0, sent, can);
+    data_in_x = data_in_g;
+    data_in_g = -1;
+    if (!sent || !can) return;
+    Check("data: store", 0, Read<T>(dut->data_go_o, data_go::store), next->store % (2 * kStores));
+    if (next->src[1] >= 0) Check("data: register", 0, Read<T>(dut->data_go_o, data_go::src), Bits(next->src[1]));
+    else Check("data: x0", 0, Read<T>(dut->data_go_o, data_go::src) & 0x13f, 0);
+    next->data_sent = s;
+    data_in_g = next->id;
+  }
+
+  void CheckX(bool bet, int bet_reg) {
+    using T = ask::T;
+    const Inst* i = In(x);
+    const bool asks = i && (x.booked || i->unit == kLoad);
+    Check("cache: asked", 0, Read<T>(dut->ask_o, ask::valid), asks);
+    if (asks) {
+      Check("cache: offset", 0, Read<T>(dut->ask_o, ask::offset), x.booked ? 0 : i->address & 4095);
+      Check("cache: funct3", 0, Read<T>(dut->ask_o, ask::funct3), x.booked ? 3 : uint64_t(i->funct3));
+      Check("cache: ones", 0, Read<T>(dut->ask_o, ask::ones), !x.booked && i->dst >= 64 && i->funct3 == 2);
+    }
+    const bool bets = i && x.booked && i->dst >= 0;
+    Check("bet", 0, bet, bets);
+    if (bets) Check("bet: register", 0, uint64_t(bet_reg), uint64_t(i->dst));
+  }
+
+  void CheckM1() {
+    using T = search::T;
+    const Inst* i = m1.booked ? nullptr : In(m1);
+    Check("search", 0, Read<T>(dut->search_o, search::valid), i != nullptr);
+    if (!i) return;
+    Check("search: is_store", 0, Read<T>(dut->search_o, search::is_store), i->unit == kStore);
+    Check("search: store", 0, Read<T>(dut->search_o, search::store), i->store % (2 * kStores));
+    Check("search: rob", 0, Read<T>(dut->search_o, search::rob), i->rob % (2 * kWindow));
+    Check("search: offset", 0, Read<T>(dut->search_o, search::offset), i->address & 4095);
+    Check("search: bytes", 0, Read<T>(dut->search_o, search::bytes), Bytes(*i));
+  }
+  Look LookUp(const Inst& i) {
+    Look l;
+    const uint64_t vpage = i.address >> 12;
+    const SmallEntry& e = small[vpage % kPages];
+    const bool here = e.valid && e.vpage == vpage;
+    l.was_known = l.known = i.page_found;
+    l.certain = ToldCertain(i);
+    if (!l.known) {
+      if (i.address % uint64_t(Size(i)) || uint64_t(int64_t(i.address << 25) >> 25) != i.address) l.redo = true;
+      else if (here && i.unit == kLoad) (e.e.load_ok ? l.known : l.redo) = true;
+      else if (here && e.for_store) (e.e.store_ok ? l.known : l.redo) = true;
+    }
+    if (i.unit != kLoad) return l;
+    for (const Queued& s : stores) {
+      if (s.number >= i.store) break;
+      Check("search: older stores have left their offset", 0, s.has_offset, 1);
+      if (s.offset != (i.address & 4088) || !(s.bytes & Bytes(i))) continue;
+      l.overlap = true;
+      l.covers = !(Bytes(i) & ~s.bytes) && s.has_page && s.has_data;
+      l.page = s.page;
+      l.data = s.data;
+    }
+    return l;
+  }
+
+  void CheckM2(bool page_ok, bool fetch, bool other, uint64_t page, bool hit, bool sure, int sure_reg, uint64_t result) {
+    using T = leave::T;
+    const Inst* i = In(m2);
+    const bool asked = i && !m2.booked, load = asked && i->unit == kLoad;
+    const bool data = load && look.known && (look.overlap ? look.covers && look.page == i->paddr >> 12 : hit);
+    const bool got = asked && (load ? data : look.known);
+    const bool announces = i && i->dst >= 0 && (m2.booked || data);
+    Check("answer", 0, Read<T>(dut->leave_o, leave::valid), asked);
+    Check("a place is free", 0, dut->gone_o, asked && (got || look.redo));
+    Check("sure", 0, sure, announces);
+    if (announces) Check("sure: register", 0, uint64_t(sure_reg), uint64_t(i->dst));
+    Check("cache: page allowed", 0, page_ok, load && look.known);
+    Check("cache: fetch", 0, fetch, load && look.known && !look.overlap && (EARLY || look.certain));
+    if (fetch && !EARLY && i) Check("cache: fetch for a certain one", 0, Certain(*i), 1);
+    if (load || (i && m2.booked)) Check("cache: other", 0, other, m2.booked || look.overlap);
+    if (i && m2.booked) Check("booked result", 0, result, results[i->id]);
+    if (!asked) return;
+    Check("answer: which", 0, Read<T>(dut->leave_o, leave::answer), look.redo ? kRedo : got ? kData : kLater);
+    Check("answer: known", 0, Read<T>(dut->leave_o, leave::known), look.known);
+    if (look.known) Check("answer: page", 0, Read<T>(dut->leave_o, leave::page), i->paddr >> 12);
+    if (load && look.known) Check("cache: page", 0, page, i->paddr >> 12);
+    // Done again if it has to be, and only then. The data is right, unless an
+    // older store will be done again: then this load will be, too.
+    if (look.redo || got) Check("answer: the head has to do it", 0, look.redo, i->redo);
+    if (data) {
+      bool wrong_path = false;
+      for (const Inst& o : window) wrong_path |= o.id < i->id && o.unit == kStore && o.redo;
+      if (!wrong_path) Check("data of a load", 0, result, Expected(*i));
+      seen.loads++;
+      seen.forwarded += look.overlap;
+    }
+    seen.by_head += look.redo;
+    if (!look.redo && !got) (!look.known ? seen.pages_later : look.overlap ? seen.stores_later : seen.lines_later)++;
+  }
+  void EndOfM2(bool sure, uint64_t result) {
+    write_due = sure;
+    write_data = result;
+    report_due = {};
+    if (!m2.valid) return;
+    Inst& i = *Find(m2.id);
+    if (m2.booked) {
+      report_due = {true, true, false, false};
+      return;
+    }
+    const uint64_t answer = Read<leave::T>(dut->leave_o, leave::answer);
+    report_due.done = i.unit == kLoad && answer == kData;
+    report_due.shut = look.known && !look.was_known;
+    report_due.fail = answer == kRedo;
+    report_due.valid = report_due.done || report_due.shut || report_due.fail;
+    i.page_found = look.known;
+    i.away = false;
+    if (answer == kLater) {
+      i.rests = true;
+      i.rests_since = now;
+      i.helped = kNotYet;
+      i.helps = !look.known ? 1 : look.overlap ? 6 : 2;
+      i.tried_certain = look.certain;
+      return;
+    }
+    i.left = true;
+    i.left_at = now;
+    if (Queued* s = i.unit == kStore && answer == kData ? StoreAt(i.store) : nullptr) {
+      s->has_page = true;
+      s->page = i.paddr >> 12;
+    }
+  }
+
+  void CheckAfter() {
+    const Inst* i = In(after);
+    const bool writes = i && write_due, reports = i && report_due.valid;
+    Check("write", 0, Read<writes_::T>(dut->write_o, writes_::valid), writes);
+    if (writes) {
+      Check("write: register", 0, Read<writes_::T>(dut->write_o, writes_::fp) << 6 | Read<writes_::T>(dut->write_o, writes_::tag),
+            uint64_t(i->dst));
+      Check("write: data", 0, Read<writes_::T>(dut->write_o, writes_::data), write_data);
+    }
+    Check("report", 0, Read<report::T>(dut->report_o, report::valid), reports);
+    if (reports) {
+      Check("report: place", 0, Read<report::T>(dut->report_o, report::at), i->rob % kWindow);
+      Check("report: done", 0, Read<report::T>(dut->report_o, report::done), report_due.done);
+      Check("report: shut", 0, Read<report::T>(dut->report_o, report::shut), report_due.shut);
+      Check("report: fail", 0, Read<report::T>(dut->report_o, report::fail), report_due.fail);
+    }
+  }
+
+  // Who was told to come again does so in the cycle after an event that may help,
+  // also one since its last start, and after 16 cycles in any case. This is
+  // exact for the oldest one in the queue, for no other goes before it.
+  void CheckRest(int event) {
+    bool oldest = true;
+    for (Inst& i : window) {
+      if (!Memory(i) || i.left) continue;
+      if (i.away) i.happened |= event;
+      if (i.rests) {
+        if (oldest && i.helped < now - 1 && !blocked) Check("again: it could have started", 0, 0, 1);
+        const bool timer = now >= i.rests_since + 16;
+        if (i.helped == kNotYet && now > i.rests_since &&
+            (((event | i.happened) & i.helps) || (ToldCertain(i) && !i.tried_certain) || timer)) {
+          i.helped = now;
+          seen.timer += timer;
+        }
+      }
+      oldest = false;
+    }
+  }
+
+  void CheckQuestion() {
+    using T = page_ask::T;
+    const bool asks = Read<T>(dut->page_ask_o, page_ask::valid);
+    if (asking) {
+      Check("question: until the answer", 0, asks, 1);
+      Check("question: the same", 0, Read<T>(dut->page_ask_o, page_ask::vpage) == ask_vpage &&
+                                         Read<T>(dut->page_ask_o, page_ask::is_store) == ask_store, 1);
+      Check("question: no flush", 0, now == flush_at, 0);
+      return;
+    }
+    if (!asks) return;
+    Inst* who = nullptr;               // only the oldest one that can fail
+    for (Inst& i : window) if (!who && i.open) who = &i;
+    const bool right = who && Memory(*who) && who->entered < now;
+    Check("question: from one that nobody can remove", 0, right, 1);
+    if (!right) return;
+    ask_vpage = Read<T>(dut->page_ask_o, page_ask::vpage);
+    ask_store = Read<T>(dut->page_ask_o, page_ask::is_store);
+    Check("question: page", 0, ask_vpage, who->address >> 12);
+    Check("question: is_store", 0, ask_store, who->unit == kStore);
+    Check("question: once", 0, who->asked, 0);
+    who->asked = true;
+    asking = true;
+    answer_at = now + 1 + long(Rnd(uint64_t(mix.slowness) * 2));
+    seen.questions++;
+  }
+
+  void CheckLeft() {
+    Check("loads left", 0, Read<left::T>(dut->left_o, left::load), left_due);
+    if (left_due) Check("loads left: the oldest", 0, Read<left::T>(dut->left_o, left::load_rob), left_rob % (2 * kWindow));
+    Check("loads left: store", 0, Read<left::T>(dut->left_o, left::store), 0);
+  }
+  void CheckEmpty() {
+    Check("after a flush: start", 0, Read<go::T>(dut->go_o, go::valid), 0);
+    Check("after a flush: data", 0, Read<data_go::T>(dut->data_go_o, data_go::valid), 0);
+    Check("after a flush: cache", 0, Read<ask::T>(dut->ask_o, ask::valid), 0);
+    Check("after a flush: search", 0, Read<search::T>(dut->search_o, search::valid), 0);
+    Check("after a flush: answer", 0, Read<leave::T>(dut->leave_o, leave::valid), 0);
+    Check("after a flush: bet", 0, Read<wake::T>(dut->wake_o, wake::bet), 0);
+    Check("after a flush: sure", 0, Read<wake::T>(dut->wake_o, wake::sure), 0);
+    Check("after a flush: write", 0, Read<writes_::T>(dut->write_o, writes_::valid), 0);
+    Check("after a flush: report", 0, Read<report::T>(dut->report_o, report::valid), 0);
+    Check("after a flush: question", 0, Read<page_ask::T>(dut->page_ask_o, page_ask::valid), 0);
+  }
+
+  // The store queue learns offsets in M1, pages in M2, data one cycle after G.
+  void EndOfStores() {
+    if (const Inst* i = m1.booked ? nullptr : In(m1))
+      if (i->unit == kStore) {
+        Queued* s = StoreAt(i->store);
+        s->has_offset = true;
+        s->offset = i->address & 4088;
+        s->bytes = Bytes(*i);
+      }
+    if (const Inst* i = Find(data_in_x)) {
+      Queued* s = StoreAt(i->store);
+      s->has_data = true;
+      s->data = i->data;
+    }
+    for (Inst& i : window)
+      if (i.unit == kStore && !i.done) i.done = StoreAt(i.store)->has_page && StoreAt(i.store)->has_data;
+  }
+
+  // ---- The end of the window ----
+  void Retire() {
+    for (int l = 0; l < kLanes && !window.empty() && flush_at == kNotYet; l++) {
+      Inst& i = window.front();
+      if (i.unit == kStop && i.act <= now) i.done = i.failed = true;
+      if (i.failed) {
+        if (l > 0) return;
+        flush_at = now + 1;
+        flush_steer = i.unit != kBranch;
+        flush_to_head = Memory(i);
+        return;
+      }
+      if (!i.done || i.open) return;
+      if (i.unit == kStore) StoreAt(i.store)->final = true;
+      if (Memory(i)) Check("retired: it has left the queue", 0, i.left, 1);
+      results.erase(i.id);
+      window.pop_front();
+      last_retired = now;
+      seen.retired++;
+    }
+  }
+  // The test goes on behind the failed one, or at the place of a load or store,
+  // as if that had trapped. The registers of all removed ones come back at once.
+  void Flush() {
+    seen.flushes++;
+    if (!window.empty()) {
+      const Inst& i = window.front();
+      next_rob = i.rob + !Memory(i);
+      next_store = i.store;
+      next_x = i.x_before;
+      next_f = i.f_before;
+    }
+    while (!stores.empty() && !stores.back().final) stores.pop_back();
+    if (flush_steer && !flush_to_head) {
+      seen.clears++;
+      small = {};
+      NewTable();
+    }
+    window.clear();
+    results.clear();
+    for (Reg& r : regs) r.started = r.sure = kNever;
+    alu_places = 0;
+    in_queue = 0;
+    g = x = m1 = m2 = after = Slot{};
+    data_in_g = data_in_x = -1;
+    left_due = false;
+    last_retired = now;
+    flush_at = Percent(15) ? now + 1 : kNotYet;      // sometimes one more, for nothing
+    flush_steer = Rnd(2);
+    flush_to_head = Rnd(2);
+  }
+};
+
+int main(int argc, char** argv) {
+  VerilatedContext context;
+  context.commandArgs(argc, argv);
+  auto* dut = new Dut{&context};
+  // memory slow head branch stop, wrong, waits, pause, hit, slowness, forget invent, odd, pages words
+  const Mix mixes[] = {
+      {"everything", 50, 8, 4, 12, 1, 10, 40, 10, 80, 8, 10, 5, 2, 8, 4},
+      {"full speed", 97, 0, 0, 1, 0, 1, 5, 0, 100, 1, 0, 0, 0, 1, 512},
+      {"slow neighbours", 75, 5, 5, 5, 1, 5, 70, 30, 40, 40, 10, 2, 1, 8, 4},
+      {"overlaps", 90, 2, 2, 2, 1, 5, 30, 5, 95, 6, 5, 2, 0, 3, 2},
+      {"many pages", 80, 2, 2, 5, 0, 5, 30, 5, 90, 5, 5, 2, 1, 120, 4},
+      {"many flushes", 45, 5, 2, 40, 5, 60, 30, 5, 80, 2, 5, 5, 5, 8, 4},
+      {"many results", 35, 40, 15, 5, 1, 5, 60, 20, 80, 3, 5, 5, 1, 8, 4},
+      {"no hints", 80, 2, 2, 5, 1, 5, 30, 5, 60, 6, 100, 0, 1, 8, 4},
+  };
+  for (const Mix& mix : mixes) {
+    dut->rst_ni = 0;
+    World world(dut, mix);
+    Clock(dut);
+    Clock(dut);
+    dut->rst_ni = 1;
+    const Counts before = seen;
+    for (int i = 0; i < 150000 && !fails; i++) {
+      world.Cycle();
+      if (world.now - world.last_retired > 2000) Check("something retires", 0, 0, 1);
+    }
+    std::printf("%-16s %6ld retired, %6ld loads done, %6ld tries again, %5ld flushes\n", mix.name,
+                seen.retired - before.retired, seen.loads - before.loads, seen.again - before.again,
+                seen.flushes - before.flushes);
+  }
+  Happened("loads with data", seen.loads);
+  Happened("of them from a store", seen.forwarded);
+  Happened("answers 'later' for a page", seen.pages_later);
+  Happened("for a line", seen.lines_later);
+  Happened("for a store", seen.stores_later);
+  Happened("answers 'the head has to do it'", seen.by_head);
+  Happened("times only the 16 cycles helped", seen.timer);
+  Happened("questions for a page", seen.questions);
+  Happened("pages that replaced another one", seen.evicted);
+  Happened("flushes", seen.flushes);
+  Happened("of them all pages forgotten", seen.clears);
+  Happened("groups thrown away in the cycle of a flush", seen.thrown);
+  Happened("results of slow units and head", seen.booked);
+  Happened("of them two at once", seen.both);
+  Happened("pauses", seen.paused);
+  Happened("two loads or stores in one cycle", seen.two);
+  Happened("cycles with a full queue", seen.full);
+  return Finish(dut, "memory queue and load pipe");
+}
