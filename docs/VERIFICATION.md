@@ -424,7 +424,10 @@ does the same for our own programs, up to the endless loop at their end:
   `mstatus` on FS dirtying or xRET; those are not compared), and an
   `fflags` update must be logged by both or neither. `fcsr`/`vcsr`
   writes are compared field by field (Spike logs the fields), and an
-  `sstatus` write against the `mstatus` value Spike logs for it;
+  `sstatus` write against the `mstatus` value Spike logs for it. Our own
+  programs are held to more: a write of `sie` or `sip` must fit the `mie`
+  or `mip` that Spike logs, and the CSR that an instruction names must be
+  logged by the core if Spike logs it;
 - vector registers: compared where both logged the register; a register
   that only one side logged must already hold that value on the other
   side (its last logged value, 0 at reset). Writes that leave a register
@@ -593,6 +596,13 @@ Findings:
   `vfwcvt.f.x.v` at e16). Fixed in `1eac727` (legality, int16 sign
   extension, int16/uint16 saturation with NV alone);
   `vfcvt_sew16_directed` fails at test 1 without it.
+- **Core: some instructions that do not exist ran like others** (MISC-MEM
+  with a function above 1, where the cache-block instructions are, as a
+  FENCE; ECALL, EBREAK, xRET and WFI with a register in the rs1 or rd
+  field; SFENCE.VMA with an rd). The ISA leaves open what they do, but a
+  program that tries `cbo.zero` to see whether it is there must not get
+  "yes". Found by our own programs once they drew from every opcode;
+  illegal since then, as on Spike (`make -C sim decoder` checks it too).
 - An invalid `frm` (5-7): Spike traps every vector FP instruction, Slopcore
   only the ones that round. RVV 1.0 makes any vector FP instruction
   reserved then (`norm:V_inv_frm_rsv`), so both are allowed; the
@@ -718,12 +728,16 @@ Each seed gives three programs:
   `mstatus` (MPRV, SUM, MXR, TVM, TW, TSR, FS, VS). The piece is a stream of
   random instructions from tables of all that the core has: every size and
   every way to address memory for vectors, all SEW and LMUL, masks, tail and
-  mask policies, misaligned accesses, illegal instructions, HINTs, CSRs,
-  calls of pages that may not be there. Handlers in M and S read what the
-  trap left behind and go on behind the instruction.
+  mask policies, misaligned accesses, results that go to `x0`, loops closed
+  by every kind of branch, HINTs, CSRs, calls of pages that may not be
+  there, and instructions that do not exist. Handlers in M and S read what
+  the trap left behind and go on behind the instruction.
 
 All builds must retire the same instructions with the same results, stores
 and traps: the default core, the one with a single lane and the FPGA version.
+A mistake that all three share shows only against Spike, with one exception:
+[`reserved.cpp`](../tools/random-programs/reserved.cpp) lists what exists in
+each opcode, from the ISA manual, and no build may retire anything else.
 If a program fails, the first difference is printed and its files stay in
 `build/random-programs`. The rules for Spike are those of
 [Comparison rules](#comparison-rules) above, and the programs stay clear of
@@ -738,7 +752,9 @@ are counted, and a run of 20 seeds or more fails if something never happened:
 - For the third, [`coverage.cpp`](../tools/random-programs/coverage.cpp)
   reads the trace: which instructions and CSRs, each trap from each mode to
   each mode, each reason for a page fault or an access fault, sizes of pages,
-  SEW and LMUL, rounding modes and flags. All counts are in
+  SEW and LMUL, rounding modes and flags, each kind of branch taken forwards,
+  backwards and not at all, units whose result went to `x0`, and opcodes with
+  encodings that do not exist. All counts are in
   `build/random-programs/counts.txt`. `COVERS=DIR` counts the traces of
   another run too (riscv-dv with `--keep`), and fails if only they reached
   something.

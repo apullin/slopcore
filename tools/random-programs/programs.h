@@ -25,6 +25,12 @@ std::string GenerateIsa(uint64_t seed);
 // and the CSRs it reads and writes.
 std::vector<std::string> IsaInstructions();
 
+// Whether no such instruction exists on this core, so that it must trap. Of
+// vector instructions only what does not depend on vtype.
+bool Reserved(uint32_t insn);
+std::string ReservedName(uint32_t insn);  // its kind: opcode and function
+const std::vector<uint32_t>& ReservedKinds();  // one of each, only these bits set
+
 // What one instruction did, or a trap that was taken.
 struct Step {
   bool trap = false;

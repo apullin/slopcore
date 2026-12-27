@@ -18,7 +18,8 @@ constexpr uint32_t kEnd = 0xa001, kLongEnd = 0x6f;  // a jump to itself: the pro
 constexpr uint32_t kMret = 0x30200073;
 constexpr uint64_t kTimer = UINT64_C(1) << 63 | 7;
 constexpr int kFflags = 1, kFrm = 2, kFcsr = 3, kVxsat = 9, kVxrm = 10, kVcsr = 15;
-constexpr int kSstatus = 0x100, kMstatus = 0x300, kMip = 0x344;
+constexpr int kSstatus = 0x100, kSie = 0x104, kSip = 0x144;
+constexpr int kMstatus = 0x300, kMideleg = 0x303, kMie = 0x304, kMip = 0x344;
 constexpr uint64_t kSstatusBits = 0x80000003000de762;  // the part of mstatus in sstatus
 
 uint64_t Hex(const string& s) { return std::strtoull(s.c_str(), nullptr, 16); }
@@ -81,25 +82,32 @@ string Show(const Step& r) {
   return out;
 }
 
-bool Same(const Step& a, const Step& b, bool spike) {
+// Spike logs a write of sstatus, sie or sip as one of the whole register.
+int Whole(int n) { return n == kSstatus ? kMstatus : n == kSie ? kMie : n == kSip ? kMip : n; }
+
+// mideleg: the bits of mie and mip that sie and sip show.
+bool Same(const Step& a, const Step& b, bool spike, uint64_t mideleg) {
   if (a.trap != b.trap || a.pc != b.pc) return false;
   if (a.trap) return a.cause == b.cause && a.tval == b.tval;
   if (a.priv != b.priv || a.insn != b.insn || a.x != b.x || a.f != b.f) return false;
   if (!spike) return a.csr == b.csr && a.stores == b.stores && a.v == b.v;
-  // The core does not log what a vector store writes. The programs load it.
+  // The core does not log what a vector store writes. The programs read the
+  // memory back.
   if (a.stores != b.stores && !IsVectorMemory(a.insn)) return false;
   // Both log fflags whenever it changes. Of the other CSRs that change on
   // the side, only Spike logs some.
   if (a.csr.count(kFflags) != b.csr.count(kFflags)) return false;
   for (const auto& [n, value] : a.csr) {
-    auto it = b.csr.find(n);
-    if (it != b.csr.end() && it->second != value) return false;
-    // Spike logs a write of sstatus as one of mstatus.
-    if (n != kSstatus || it != b.csr.end()) continue;
-    it = b.csr.find(kMstatus);
-    if (it != b.csr.end() && (it->second & kSstatusBits) != value) return false;
+    const auto it = b.csr.find(Whole(n));
+    const uint64_t part = n == Whole(n) ? ~UINT64_C(0) : n == kSstatus ? kSstatusBits : mideleg;
+    if (it != b.csr.end() && (it->second & part) != value) return false;
   }
-  return true;
+  // The CSR that an instruction names must be there if Spike wrote it.
+  if ((a.insn & 127) != 0x73 || (a.insn >> 12 & 3) == 0) return true;
+  int n = int(a.insn >> 20);
+  if (n == kFcsr) n = kFrm;
+  if (n == kVcsr) n = kVxrm;
+  return b.csr.count(Whole(n)) == 0 || a.csr.count(n) != 0;
 }
 
 }  // namespace
@@ -240,8 +248,10 @@ string Compare(const Run& want, const Run& got, bool spike) {
   // The vector registers so far. One that only one side logs must hold the
   // same value on the other: a write may leave it as it was.
   std::vector<string> want_v(32, string(128, '0')), got_v = want_v;
+  uint64_t mideleg = 0;
   for (size_t i = 0; i < want.size() && i < got.size(); i++) {
-    bool same = Same(want[i], got[i], spike);
+    bool same = Same(want[i], got[i], spike, mideleg);
+    if (want[i].csr.count(kMideleg)) mideleg = want[i].csr.at(kMideleg);
     for (const auto& [n, value] : want[i].v) want_v[size_t(n)] = value;
     for (const auto& [n, value] : got[i].v) got_v[size_t(n)] = value;
     if (want[i].trap) want_v = got_v;  // elements before the fault, of which the core logs none

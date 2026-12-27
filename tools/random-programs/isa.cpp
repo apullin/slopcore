@@ -9,6 +9,7 @@
 // Only what the ISA defines, or what the core and Spike decide the same way,
 // so that both must do the same. docs/VERIFICATION.md lists what is left out.
 #include <algorithm>
+#include <set>
 #include <sstream>
 
 #include "programs.h"
@@ -22,7 +23,7 @@ using std::to_string;
 // ---- the instructions --------------------------------------------------
 // Operands, one letter each; everything else stands for itself:
 //   d s    integer register written, read    D S  the same, of x8 to x15
-//   +      integer register read, not x0     f F  FP register, of f8 to f15
+//   e +    the same, but never x0            f F  FP register, of f8 to f15
 //   ~      rounding mode, or nothing         J    a place a little further on
 //   i      -2048 to 2047        z  -32 to 31, not 0       c  -32 to 31
 //   6 5    0 to 63, 0 to 31     n  1 to 63                r  0 to 10
@@ -65,11 +66,11 @@ const Form kCompressed[] = {
     {"D, n", "c.srli c.srai"},
     {"D, c", "c.andi"},
     {"D, y", "c.addi4spn"},
-    {"d, +", "c.mv c.add"},
-    {"d, z", "c.addi"},
-    {"d, c", "c.addiw c.li"},
-    {"d, n", "c.slli"},
-    {"d, u", "c.lui"},
+    {"e, +", "c.mv c.add"},
+    {"e, z", "c.addi"},
+    {"e, c", "c.addiw c.li"},
+    {"e, n", "c.slli"},
+    {"e, u", "c.lui"},
     {"D, b", "c.lbu"},
     {"D, h", "c.lhu c.lh"},
     {"D, w", "c.lw"},
@@ -78,8 +79,8 @@ const Form kCompressed[] = {
     {"S, h", "c.sh"},
     {"S, w", "c.sw"},
     {"S, x", "c.sd"},
-    {"d, p", "c.lwsp"},
-    {"d, q", "c.ldsp"},
+    {"e, p", "c.lwsp"},
+    {"e, q", "c.ldsp"},
     {"s, p", "c.swsp"},
     {"s, q", "c.sdsp"},
     {"F, x", "c.fld c.fsd"},
@@ -365,12 +366,15 @@ struct Generator : Writer {
   string m0, m1, s0, s1, base;
   std::vector<int> pool;  // all others
   Deck integer{kInteger}, compressed{kCompressed}, floating{kFloat}, atomic{kAtomic}, vector;
+  std::vector<uint32_t> reserved = ReservedKinds();
+  size_t next_reserved = 0;
 
   // This piece:
   int mode = 3;             // U, S, M: 0, 1, 3
   bool translated = false;  // loads and stores go through page tables
   uint64_t protected_at = kBacking;  // where a PMP entry begins or ends
   uint64_t behind[kDataPages] = {};  // memory of the pages at kSmall
+  bool one_group = false;   // these pages are one of 64 KiB
   bool rvc = true;
   bool vector_fp = true;    // may use vector FP instructions
   bool vector_on = true;    // none of them traps
@@ -413,8 +417,26 @@ struct Generator : Writer {
     }
   }
   string source() { return X(chance(50) ? fresh : from(0, 32)); }
+  // Where a result goes. Now and then to x0, which must stay 0 for the
+  // instructions behind, too: step() adds some that read it.
+  bool dropped = false;
+  string result(int percent = 5) {
+    const bool zero = chance(percent);
+    dropped |= zero;
+    return zero ? "x0" : reg();
+  }
   string source_f() { return "f" + to_string(chance(50) ? fresh_f : from(0, 32)); }
 
+  // A division whose quotient does not fit (the lowest number by -1), or by 0.
+  // The upper halves mean nothing to the ones of 32 bits.
+  void divide() {
+    const string name = one({"div", "divu", "rem", "remu"}), a = reg(), b = reg();
+    const bool half = chance(50);
+    const uint64_t upper = half ? random() << 32 : 0;
+    li(a, half ? upper | UINT64_C(1) << 31 : UINT64_C(1) << 63);
+    li(b, upper | (chance(30) ? 0 : half ? UINT64_C(0xffffffff) : ~UINT64_C(0)));
+    put({name + (half ? "w" : ""), reg(), a, b});
+  }
   // A result that lies half way between two numbers, which it hardly ever does
   // with random ones.
   void tie() {
@@ -484,7 +506,8 @@ struct Generator : Writer {
     int target = 0, moved = 0;
     for (const char c : e.operands) {
       switch (c) {
-        case 'd': text += reg(); break;
+        case 'd': text += result(e.operands.find_first_of("1248WX") != string::npos ? 20 : 5); break;
+        case 'e': text += reg(); break;
         case 's': text += source(); break;
         case '+': text += X(from(1, 32)); break;
         case 'D': text += low(); break;
@@ -630,6 +653,16 @@ struct Generator : Writer {
     put({"vand.vx", v, v, r});
     if (size != sew) put({"vsetvli", "x0", "x0", Vtype(sew, lmul), agnostic});
   }
+  // The trace does not show what a vector store writes. The test pages of
+  // 4 KiB are read back at the end, of the big ones only those listed here.
+  std::set<uint64_t> written;
+  void stored(uint64_t place) {
+    const bool big = place >= kBig;
+    if (place < kSmall || place >> 38 || (!big && !one_group)) return;
+    const uint64_t offset = place - (big ? kBig : kSmall), page = offset / 4096;
+    for (uint64_t p = page == 0 ? 0 : page - 1; p < std::min<uint64_t>(page + 2, kDataPages); p++)
+      written.insert((big ? kBigPage : kNapotPages) + p * 4096);
+  }
   void emit_vector(const Instruction& e) {
     string text;
     std::vector<Group> groups;
@@ -647,7 +680,9 @@ struct Generator : Writer {
     auto address = [&](bool whole) {
       const string r = reg();
       if (!whole && e.nf == 1 && chance(weights[7] * 2)) {
-        li(r, page_address(8, true));
+        const uint64_t place = page_address(8, true);
+        li(r, place);
+        if (e.name[1] == 's') stored(place);
       } else {
         const bool misaligned = !whole && data > 0 && chance(3);
         put({"addi", r, base, to_string(from(-128, 128) * 8 + misaligned)});
@@ -689,7 +724,7 @@ struct Generator : Writer {
           text += name(first);
           break;
         }
-        case 'd': text += reg(); break;
+        case 'd': text += result(); break;
         case 'f': text += source_f(); break;
         case 'i': text += number(-16, 16); break;
         case '5': text += number(0, 32); break;
@@ -783,39 +818,47 @@ struct Generator : Writer {
 
   // ---- everything else ----
   void reserve() {  // LR and SC of the same size and address
-    const string size = one({".w", ".d"}), r = X(take()), old = reg();
+    const string size = one({".w", ".d"}), r = X(take()), old = result();
     put({"addi", r, base, to_string(8 * from(-128, 128))});
     const Words order = {"", ".aq", ".rl", ".aqrl"};
     put({"lr" + size + one(order), old, "(" + r + ")"});
     if (chance(20)) put({"addi", r, r, "8"});  // another address: SC fails
-    const string ok = reg();
+    const string ok = result();
     put({"sc" + size + one(order), ok, X(from(0, 32)), "(" + r + ")"});
     pool.push_back(std::atoi(r.c_str() + 1));
   }
   void jump() {
     const int kind = from(0, 10);
-    if (kind < 4) {  // a loop
-      const int count = take(), top = label();
-      const string r = X(count);
-      li(r, uint64_t(from(2, 5)));
+    if (kind < 4) {  // a loop, closed by a branch of any kind
+      const int count = take(), other = take(), top = label(), times = from(2, 5);
+      const string r = X(count), end = X(other), branch = one({"beqz", "bnez", "bne", "blt", "bge", "bltu", "bgeu"});
+      const bool down = branch.back() == 'z', swapped = branch.compare(0, 3, "bge") == 0;
+      // From a negative number to a positive one, for the unsigned kinds from
+      // below 2^63 to above.
+      const uint64_t start = (branch.back() == 'u' ? UINT64_C(1) << 63 : 0) - uint64_t(from(0, times + 1));
+      li(r, down ? uint64_t(times) : start);
+      li(end, start + uint64_t(times - swapped));
       place(top);
       frozen++;
       for (int n = from(2, 9); n > 0; n--) step();
       frozen--;
-      put({"addi", r, r, "-1"});
-      put({"bnez", r, L(top)});
+      put({"addi", r, r, down ? "-1" : "1"});
+      if (branch == "beqz") put({"seqz", end, r});
+      if (down) put({branch, branch == "beqz" ? end : r, L(top)});
+      else put({branch, swapped ? end : r, swapped ? r : end, L(top)});
       pool.push_back(count);
+      pool.push_back(other);
     } else if (kind < 6) {  // jumps back and forth
       std::vector<int> order;
       int places[4], end = label();
       for (int& p : places) p = label(), order.push_back(int(&p - places));
       shuffle(&order);
-      put({"jal", reg(), L(places[order[0]])});
+      put({"jal", result(), L(places[order[0]])});
       for (int i = 0; i < 4; i++) {
         place(places[i]);
         for (int n = from(0, 4); n > 0; n--) plain();
         const size_t at = size_t(std::find(order.begin(), order.end(), i) - order.begin());
-        put({"jal", reg(), L(at == 3 ? end : places[order[at + 1]])});
+        put({"jal", result(), L(at == 3 ? end : places[order[at + 1]])});
       }
       place(end);
     } else {
@@ -827,7 +870,7 @@ struct Generator : Writer {
       } else {
         put({"addi", r, r, to_string(-(offset / 2))});
         put({"addi", r, r, to_string(-(offset - offset / 2))});
-        put({"jalr", reg(), At(offset, r)});
+        put({"jalr", result(), At(offset, r)});
       }
       for (int n = from(0, 4); n > 0; n--) plain();
       place(target);
@@ -869,24 +912,21 @@ struct Generator : Writer {
       put({one(how), rd, name, r});
     }
   }
+  // Instructions that do not exist, a few in a row. Half of them have few bits
+  // set, as most of those that do exist.
   void illegal() {
-    const uint32_t any = uint32_t(random());
-    uint32_t w;
-    switch (from(0, 9)) {
-      case 0: { static const uint32_t kCustom[] = {0x0b, 0x2b, 0x5b, 0x7b}; w = (any & ~127u) | kCustom[from(0, 4)]; break; }
-      case 1: w = (any & ~127u) | (chance(50) ? 0x6b : 0x77); break;             // reserved ones
-      case 2: w = (any & 0x01fff000) | 0xfe000033 | (any & 0xf80); break;        // no such operation
-      case 3: w = (any & ~0x707fu) | 0x7003; break;                              // no such load
-      case 4: w = (any & ~0x707fu) | uint32_t(from(4, 8)) << 12 | 0x23; break;   // no such store
-      case 5: w = (any & ~0x707fu) | uint32_t(from(2, 4)) << 12 | 0x63; break;   // no such branch
-      case 6: w = (any & ~0x707fu) | uint32_t(from(1, 8)) << 12 | 0x67; break;   // JALR with a function
-      case 7: w = (any & 0x01ffff80) | 0x06000053; break;                        // FP of 128 bits
-      default:
-        if (!rvc) return;
-        out += "\t.2byte " + one({"0x0000", "0x8002", "0x0004", "0x2001", "0x4002", "0x6002", "0x6081"}) + "\n";
-        return;
+    for (int n = from(2, 6); n > 0; n--) {
+      const uint32_t kind = reserved[next_reserved++ % reserved.size()];
+      const bool full = (kind & 3) == 3;
+      if (!full && !rvc) continue;
+      const uint32_t open = full ? ~UINT32_C(0x707f) : 0x1ffc;
+      uint32_t w;
+      do {
+        w = kind | (uint32_t(random()) & open);
+        if (chance(50)) w &= uint32_t(random()) | ~open;
+      } while (!Reserved(w));
+      out += (full ? "\t.4byte " : "\t.2byte ") + to_string(w) + "\n";
     }
-    out += "\t.4byte " + to_string(w) + "\n";
   }
   void system() {
     const int kind = from(0, 100);
@@ -969,7 +1009,7 @@ struct Generator : Writer {
     if (kind == 4 && chance(20)) chance(50) ? refresh() : refresh_f();
     if (chance(weights[7] / 5)) visit();
     switch (kind) {
-      case 0: emit(integer.draw()); break;
+      case 0: chance(4) ? divide() : emit(integer.draw()); break;
       case 1: emit((rvc ? compressed : integer).draw()); break;
       case 2: chance(12) ? tie() : emit(floating.draw()); break;
       case 3: chance(20) ? reserve() : emit(atomic.draw()); break;
@@ -984,6 +1024,8 @@ struct Generator : Writer {
         else if (rest < 85 || !translated || mode == 3) hint();
         else call_page();
     }
+    for (int n = dropped ? from(1, 4) : 0; n > 0; n--) put({one({"add", "xor", "sltu"}), reg(), "x0", source()});
+    dropped = false;
   }
 
   // ---- pieces ----
@@ -1000,7 +1042,6 @@ struct Generator : Writer {
     if (chance(50)) f |= kD;
     return f;
   }
-  bool one_group = false;  // the pages of 4 KiB are one of 64 KiB
   void page_tables() {
     auto store = [&](uint64_t address, uint64_t entry) {
       if (entry != 0) li(s1, entry);
@@ -1244,7 +1285,17 @@ const char kEnd[] = R"(
 	addi $s1, $s1, 512
 	addi $m0, $m0, -1
 	bnez $m0, 1b
-	li $s0, 1
+	la $s0, written
+2:	ld $s1, 0($s0)
+	beqz $s1, 5f
+	addi $s0, $s0, 8
+	li $m0, 8
+4:	vl8re64.v v8, ($s1)
+	addi $s1, $s1, 512
+	addi $m0, $m0, -1
+	bnez $m0, 4b
+	j 2b
+5:	li $s0, 1
 	la $s1, tohost
 	fence
 	sd $s0, 0($s1)
@@ -1389,9 +1440,12 @@ string GenerateIsa(uint64_t seed) {
       for (int lmul = -3; lmul < 4; lmul++) any |= g.legal(e, e.sew, lmul);
       if (any) g.vector.cards.push_back(e);
     }
-  Writer{std::mt19937_64((seed - 1) / kDecks), {}}.shuffle(&g.vector.cards);
+  Writer shared{std::mt19937_64((seed - 1) / kDecks), {}};
+  shared.shuffle(&g.vector.cards);
+  shared.shuffle(&g.reserved);
   const size_t share = (seed - 1) % kDecks;
   g.vector.next = share * g.vector.cards.size() / kDecks;
+  g.next_reserved = share * g.reserved.size() / kDecks;
   const size_t last = (share + 1) * g.vector.cards.size() / kDecks;
 
   g.replace(kStart);
@@ -1414,8 +1468,11 @@ string GenerateIsa(uint64_t seed) {
     g.replace(machine ? kMachine : kSupervisor);
   }
 
-  // Random numbers behind base + 1024 (refresh), floating-point numbers with
-  // something special among them everywhere else.
+  // Random numbers behind base + 1024 (refresh), one in four of them at an end
+  // of its range; floating-point numbers with something special among them
+  // everywhere else.
+  static const char* const kEnds[] = {"0", "1", "-1", "0x8000000000000000", "0x7fffffffffffffff",
+                                      "0x7fffffff", "0x80000000", "0xffffffff80000000", "0xffffffff"};
   static const char* const kSpecial[] = {
       "0", "0x8000000000000000", "0x7ff0000000000000", "0xfff0000000000000", "0x7ff8000000000000",
       "0x7ff0000000000001", "1", "0x3ff0000000000000", "0xbff0000000000000", "0x0010000000000000",
@@ -1424,17 +1481,21 @@ string GenerateIsa(uint64_t seed) {
       "0xffffffff00800000", "0x7f800000ff800000", "0x7fffffffffffffff", "0xffffffffffffffff"};
   g.out += "\t.macro numbers\n";
   for (int i = 0; i < 1024; i++) {
-    const int kind = i >= 640 && i < 768 ? 9 : g.from(0, 10);
+    const bool integer = i >= 640 && i < 768;
+    const int kind = integer ? 9 : g.from(0, 10);
     const uint64_t bits = g.random();
     g.out += "\t.dword ";
-    if (kind < 3) g.out += kSpecial[g.from(0, int(std::size(kSpecial)))];
+    if (integer && g.chance(25)) g.out += kEnds[g.from(0, int(std::size(kEnds)))];
+    else if (kind < 3) g.out += kSpecial[g.from(0, int(std::size(kSpecial)))];
     else if (kind < 5) g.out += to_string(bits | UINT64_C(0xffffffff) << 32);  // a boxed single
     else if (kind < 7) g.out += to_string((bits & ~(UINT64_C(0x7ff) << 52)) | uint64_t(g.from(1015, 1031)) << 52);  // no huge one
     else g.out += to_string(bits);
     g.out += "\n";
   }
-  // Behind the program, and in the test pages (kBacking).
-  return g.out + "\t.endm\n\t.balign 8\nnext:\t.dword 0\n\t.balign 4096\ndata:\tnumbers\n"
+  g.out += "\t.endm\n\t.balign 8\nnext:\t.dword 0\nwritten:\n";
+  for (const uint64_t page : g.written) g.out += "\t.dword " + to_string(page) + "\n";
+  // Numbers behind the program, and in the test pages (kBacking).
+  return g.out + "\t.dword 0\n\t.balign 4096\ndata:\tnumbers\n"
          "\t.balign 4096\ntohost:\t.dword 0\n\t.balign 64\nfromhost:\t.dword 0\n"
          "\t.balign 4096\n\t.section .pages, \"aw\"\n\tnumbers\n\tnumbers\n";
 }

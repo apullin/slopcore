@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <set>
 #include <sstream>
 
 #include "../core-model/trace.h"
@@ -136,6 +137,18 @@ uint64_t Vlmax(int vtype) {
 
 bool Boxed(uint64_t v) { return v >> 32 == 0xffffffff; }
 
+// Conditional branches, by funct3.
+const char* const kBranches[] = {"beq", "bne", "", "", "blt", "bge", "bltu", "bgeu"};
+
+// By the lower bits of funct3.
+const char* const kDivisions[] = {"div", "divu", "rem", "remu"};
+
+// Units whose integer results come late or from the side, so that they have a
+// way of their own to the next instruction.
+const std::map<int, const char*> kUnits = {
+    {kBext, "bit manipulation"}, {kMul, "MUL"}, {kMulh, "MULH"}, {kDiv, "division"}, {kLoad, "load"},
+    {kAmo, "AMO"}, {kJal, "JAL"}, {kJalr, "JALR"}, {kFp, "FP instruction"}, {kCsr, "CSR instruction"}};
+
 const char* const kRounding[] = {"to nearest, even", "to zero", "down", "up", "to nearest, away"};
 
 }  // namespace
@@ -153,6 +166,7 @@ void Cover(const Run& run, Coverage* coverage) {
 
     if (r.trap) {
       n[Cause(r.cause) + string(", ") + kModes[priv] + " to " + kModes[to]]++;
+      if (r.cause == 2 && Reserved(uint32_t(r.tval))) n[ReservedName(uint32_t(r.tval))]++;
       if (r.cause >> 63) {
         if (s.bit(to == 3 ? 0x305 : 0x105, 0)) n[string("interrupt through the table of ") + kModes[to]]++;
         const uint64_t mine = to == 3 ? ~s.csr[0x303] : s.csr[0x303], ready = s.csr[0x344] & s.csr[0x304] & mine;
@@ -201,6 +215,21 @@ void Cover(const Run& run, Coverage* coverage) {
       }
     }
     if (sc) n[r.stores.empty() ? "SC fails" : "SC succeeds"]++;
+    if (x.cls == kDiv) {
+      const int bits = op == 0x3b ? 32 : 64;
+      const int64_t a = Extend(s.x[rs1], bits), b = Extend(s.x[rs2], bits);
+      const string name = kDivisions[f3 & 3] + string(bits == 32 ? "w" : "");
+      if (b == 0) n[name + " by 0"]++;
+      if (!(f3 & 1) && b == -1 && a == Extend(UINT64_C(1) << (bits - 1), bits)) n[name + " overflows"]++;
+    }
+    if (x.cls == kBranch && i + 1 < run.size()) {
+      const uint64_t next = run[i + 1].pc;
+      n[(op != 0 ? kBranches[f3] : w >> 13 & 1 ? "c.bnez" : "c.beqz") +
+        string(next == r.pc + x.len ? ", not taken" : next < r.pc ? ", taken backwards" : ", taken forwards")]++;
+    }
+    // vmv.x.s, vcpop.m, vfirst.m
+    if (op == 0x57 && f3 == 2 && w >> 26 == 0x10 && rd == 0) n["rd = x0, vector instruction"]++;
+    else if (x.rd == 0 && kUnits.count(x.cls)) n[string("rd = x0, ") + (lr ? "LR" : sc ? "SC" : kUnits.at(x.cls))]++;
 
     if (op == 0x73 && f3 != 0) {
       const int number = int(w >> 20);
@@ -356,7 +385,8 @@ std::vector<string> MustHappen() {
       "page only for code, with MXR", "first store to a page sets D", "instructions in M",
       "instructions in S, no translation", "instructions in S, Sv39", "instructions in U, no translation",
       "instructions in U, Sv39", "load or store of M with the rights of S", "load or store of M with the rights of U",
-      "SC succeeds", "SC fails", "FENCE of some kinds of accesses only", "HINT of 16 bits", "HINT of 32 bits",
+      "SC succeeds", "SC fails", "rd = x0, LR", "rd = x0, SC", "rd = x0, vector instruction",
+      "FENCE of some kinds of accesses only", "HINT of 16 bits", "HINT of 32 bits",
       "single not NaN-boxed", "vector, single from an f register not NaN-boxed", "fixed point saturates",
       "vector, tail agnostic", "vector, tail undisturbed", "vector, mask agnostic", "vector, mask undisturbed",
       "vector, vl 0", "vector, vl between", "vector, vl as large as it can be", "vtype that is not legal",
@@ -367,6 +397,16 @@ std::vector<string> MustHappen() {
                               "timer interrupt", "external interrupt"})
       if (what != "fetch page fault" || way[0] != 'M') all.push_back(what + ", " + way);
   }
+  for (const auto& [unit, name] : kUnits) all.push_back(string("rd = x0, ") + name);
+  for (const string half : {"", "w"}) {
+    for (const string name : kDivisions) all.push_back(name + half + " by 0");
+    for (const string name : {"div", "rem"}) all.push_back(name + half + " overflows");
+  }
+  for (const string branch : {"beq", "bne", "blt", "bge", "bltu", "bgeu", "c.beqz", "c.bnez"})
+    for (const string way : {", not taken", ", taken backwards", ", taken forwards"}) all.push_back(branch + way);
+  std::set<string> reserved;
+  for (const uint32_t kind : ReservedKinds()) reserved.insert(ReservedName(kind));
+  all.insert(all.end(), reserved.begin(), reserved.end());
   for (const string kind : kKinds)
     for (const string page : {"4 KiB", "64 KiB", "2 MiB", "1 GiB"}) all.push_back(kind + ", " + page + " page");
   for (const string unit : {"scalar", "vector"}) {

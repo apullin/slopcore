@@ -102,6 +102,13 @@ string Program(const Options& o, uint64_t seed, size_t which, Counts* counts, Co
   Run first;
   auto check = [&](const string& where, const Run& run, bool ended) {
     if (!ended) wrong += "  " + where + ": did not reach the end\n";
+    for (const Step& s : run) {
+      if (s.trap || !Reserved(s.insn)) continue;
+      char text[80];
+      std::snprintf(text, sizeof text, ": executes %08x at %" PRIx64 ", which does not exist\n", s.insn, s.pc);
+      wrong += "  " + where + text;
+      break;
+    }
     const string difference = Compare(first, run, where == "Spike");
     if (!difference.empty()) wrong += "  " + where + ": " + difference + "\n";
   };
