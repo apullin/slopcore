@@ -177,9 +177,9 @@ module fv_bpred #(
   logic [HL-1:0] past;                     // directions before the looked-up block
   assign past = dirs_q >> (dut.wait_q - 2'd1);
   always_comb if (started && rst_ni) begin
-    a_number:  assert ((dut.next_q == 3'(next_q)) && (dut.ex_q == 3'(ex_no)) &&
-                       (dut.mem_q == 3'(mem_no)) && (dut.mem_v_q == mem_q));
-    if (dut.retire) a_direction: assert (dut.mem_taken_q == dirs_q[front]);
+    a_number:  assert ((dut.next_q == 3'(next_q)) && (dut.g_in_order.ex_q == 3'(ex_no)) &&
+                       (dut.mem_q == 3'(mem_no)) && (dut.g_in_order.mem_v_q == mem_q));
+    if (dut.retire) a_direction: assert (dut.g_in_order.mem_taken_q == dirs_q[front]);
     if (dut.look) begin
       a_history: assert ((dut.h0 == past[10:0]) && (dut.fi == fold_i(past)) &&
                          (dut.ft == fold_t(past)));
@@ -223,10 +223,10 @@ module fv_bpred #(
     h_front:   assert ((id_q != 2'd3) && (dut.replay_q == redirect_q) &&
                        (!redirect_q || ((front == 2'd0) && (dut.wait_q == 2'(mem_q)))));
     h_block:   assert ((dut.block_q == 3'(block)) && (dut.wait_q <= front + 2'(!ex_q)));
-    h_dirs:    assert (recent && (dut.ex_dir_q == dirs_q[front]) &&
-                       (!mem_q || (dut.mem_taken_q == dirs_q[front])));
-    h_old:     assert ((dut.old_q == done_dirs[64:0]) && (dut.old_fi_q == fold_i(done_dirs)) &&
-                       (dut.old_ft_q == fold_t(done_dirs)));
+    h_dirs:    assert (recent && (dut.g_in_order.ex_dir_q == dirs_q[front]) &&
+                       (!mem_q || (dut.g_in_order.mem_taken_q == dirs_q[front])));
+    h_old:     assert ((dut.old_q == done_dirs[64:0]) && (dut.g_in_order.old_fi_q == fold_i(done_dirs)) &&
+                       (dut.g_in_order.old_ft_q == fold_t(done_dirs)));
     if (!redirect_q)
       h_looked: assert ((dut.h0_q == looked[9:0]) && (dut.fi_q == fold_i(looked)) &&
                         (dut.ft_q == fold_t(looked)) && is_for(read_q, block + 6'd1));
