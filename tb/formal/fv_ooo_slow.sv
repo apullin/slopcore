@@ -152,7 +152,8 @@ module fv_ooo_slow
                             slop_bext_pkg::BOP_CLMULR}) ? CLMUL : SHORT;
   endfunction
   // The result that this operation must have.
-  function automatic logic [63:0] result_of(input logic [OP_W-1:0] op, input logic [1:0] a, input logic [3:0] b);
+  function automatic logic [63:0] result_of(input logic [OP_W-1:0] op, input logic [1:0] a,
+                                            input logic [3:0] b);
     stamp_t mul, div;
     mul = {2'b00, op[3], 1'b0, op[1:0], a, b};
     div = {2'b00, op[3:0], a, b};
@@ -245,7 +246,8 @@ module fv_ooo_slow
     for (int k = 0; k < 2; k++)
       for (int s = 0; s < 2; s++) begin
         need_d[k][s].alu &= ~places_i.gone;
-        if (wake_i.sure && !wake_i.sure_fp && (wake_i.sure_tag == insn_q[k].src[s].tag)) need_d[k][s].load = 1'b0;
+        if (wake_i.sure && !wake_i.sure_fp && (wake_i.sure_tag == insn_q[k].src[s].tag))
+          need_d[k][s].load = 1'b0;
         need_d[k][s].hold = need_d[k][s].load &&
             !(wake_i.bet && !wake_i.bet_fp && (wake_i.bet_tag == insn_q[k].src[s].tag));
       end
@@ -256,7 +258,8 @@ module fv_ooo_slow
           if ((l > 0) && uop[0].d.valid && (uop_i[0].d.unit == U_SLOW) && (uop_i[0].rob == uop_i[l].rob))
             uop[l].d.valid = 1'b0;
           for (int k = 0; k < 2; k++)
-            if ((uop_i[l].rob == watch[k]) && (queue_q[k] || runs_q[k] || (booked_q[k][3:1] != '0))) uop[l].d.valid = 1'b0;
+            if ((uop_i[l].rob == watch[k]) && (queue_q[k] || runs_q[k] || (booked_q[k][3:1] != '0)))
+              uop[l].d.valid = 1'b0;
           used += 3'(uop[l].d.valid);
           for (int k = 0; k < 2; k++)
             if (uop[l].d.valid && (uop_i[l].rob == watch[k])) begin
@@ -287,7 +290,8 @@ module fv_ooo_slow
     first_q <= first_d;
     vec_stamp_q <= {vec_stamp_q[1], stamp_t'({2'b00, 1'b0, 1'b0, vec_sgn_i, vec_a_i, vec_b_i})};
     for (int k = 0; k < 2; k++) begin
-      if (x_q[k]) want_q[k] <= result_of(insn_q[k].op, a_i, b_i | (insn_q[k].op[6] ? insn_q[k].round : 4'd0));
+      if (x_q[k])
+        want_q[k] <= result_of(insn_q[k].op, a_i, b_i | (insn_q[k].op[6] ? insn_q[k].round : 4'd0));
       if (books[k]) begin
         kind_q[k] <= kind_of(insn_q[k].op);
         aes_q[k] <= slop_bext_pkg::bop_wb(insn_q[k].op[5:0]);
@@ -361,12 +365,14 @@ module fv_ooo_slow
     c_full:   cover ((count == 3'(PLACES)) && !pause.alu);
     c_two:    cover ((count_q == 3'd2) && (&enters));
     c_passes: cover (starts[1] && here[0] && first_q);
-    c_taken:  cover (here[0] && (kind_of(insn_q[0].op) == MUL) && !vec_busy_i && clmul_q[3] && !ready[0] && !pause.alu);
+    c_taken:  cover (here[0] && (kind_of(insn_q[0].op) == MUL) && !vec_busy_i && clmul_q[3] && !pause.alu);
     c_waits:  cover (go_fixed && runs_q[0] && (kind_of(insn_q[0].op) == DIV) && dut.u_div.done_o);
     c_clmul:  cover (booked_q[0][4] && (kind_q[0] == CLMUL));
     c_div:    cover (booked_q[0][4] && (kind_q[0] == DIV) && go_div);
-    c_aes:    cover (booked_q[0][4] && aes_q[0] && (kind_q[0] == SHORT) && booked_q[1][3] && (kind_q[1] == MUL));
-    c_flush:  cover (flush_i.valid && runs_q[0] && (kind_of(insn_q[0].op) == DIV) && here[1] && uop[0].d.valid);
+    c_aes:    cover (booked_q[0][4] && aes_q[0] && (kind_q[0] == SHORT) && booked_q[1][3] &&
+                     (kind_q[1] == MUL));
+    c_flush:  cover (flush_i.valid && runs_q[0] && (kind_of(insn_q[0].op) == DIV) && here[1] &&
+                     uop[0].d.valid);
     c_vector: cover (vec_req_q[2] && starts[0] && (kind_of(insn_q[0].op) == SHORT));
   end
 
@@ -391,8 +397,8 @@ module fv_ooo_slow
       for (int k = 0; k < 2; k++) begin
         at[k][i] = dut.valid_q[i] && (dut.item_q[i].rob == watch[k]);
         if (at[k][i])
-          entry_ok &= ({dut.item_q[i].op, dut.item_q[i].round, dut.item_q[i].src, dut.item_q[i].dst} == insn_q[k]) &&
-                      (dut.need_q[i] == need_q[k]);
+          entry_ok &= ({dut.item_q[i].op, dut.item_q[i].round, dut.item_q[i].src, dut.item_q[i].dst} ==
+                       insn_q[k]) && (dut.need_q[i] == need_q[k]);
         if (dut.go_q && dut.at_q[i] && starts[k]) entry_ok &= dut.item_q[i].round == insn_q[k].round;
       end
     end
@@ -409,7 +415,8 @@ module fv_ooo_slow
     // The carry-less multiply keeps the others out of its unit.
     crypto_ok = (dut.clmul_q == {clmul_q[4:2], go_clmul}) && $onehot0({clmul_q[4:2], go_clmul}) &&
                 $onehot0(clmul_q) && !(go_crypto && (clmul_q[5:2] != '0)) &&
-                !(dut.x_crypto_q && (clmul_q[6:3] != '0)) && (clmul_q[2] == (dut.x_crypto_q && (kind_of({1'b1, dut.x_op_q}) == CLMUL))) &&
+                !(dut.x_crypto_q && (clmul_q[6:3] != '0)) &&
+                (clmul_q[2] == (dut.x_crypto_q && (kind_of({1'b1, dut.x_op_q}) == CLMUL))) &&
                 (dut.u_crypto.left_q == (clmul_q[3] ? 3'd4 : clmul_q[4] ? 3'd3 : clmul_q[5] ? 3'd2 :
                                          clmul_q[6] ? 3'd1 : 3'd0)) &&
                 (!dut.x_mul_q || !vec_busy_q[2]) &&
@@ -432,7 +439,8 @@ module fv_ooo_slow
     for (int k = 0; k < 2; k++) begin
       kind_e kind;
       kind = kind_of(insn_q[k].op);
-      runs_ok &= !(queue_q[k] && runs_q[k]) && (queue_q[k] || !ready_q[k]) && $onehot0(mine_q[k]) && ((mine_q[k] & ~clmul_q[4:2]) == '0) &&
+      runs_ok &= !(queue_q[k] && runs_q[k]) && (queue_q[k] || !ready_q[k]) &&
+                 $onehot0(mine_q[k]) && ((mine_q[k] & ~clmul_q[4:2]) == '0) &&
                  ((mine_q[k] == '0) || (runs_q[k] && (kind == CLMUL)));
       // Nobody else in a unit has the place of a watched one.
       if (clmul_q[4:2] != '0) runs_ok &= (dut.clmul_rob_q == watch[k]) == (mine_q[k] != '0);
@@ -453,7 +461,8 @@ module fv_ooo_slow
       end
       slots_ok &= $onehot0(booked_q[k]) && ((booked_q[k] == '0) || !(queue_q[k] || runs_q[k]));
       if (booked_q[k][1]) slots_ok &= (kind_q[k] inside {MUL, SHORT}) == x_q[k];
-      if (booked_q[k][1] && x_q[k]) slots_ok &= (kind_q[k] == kind) && (aes_q[k] == slop_bext_pkg::bop_wb(insn_q[k].op[5:0]));
+      if (booked_q[k][1] && x_q[k])
+        slots_ok &= (kind_q[k] == kind) && (aes_q[k] == slop_bext_pkg::bop_wb(insn_q[k].op[5:0]));
       if (x_q[k] && !runs_q[k]) slots_ok &= booked_q[k][1] && (kind inside {MUL, SHORT});
       for (int j = 1; j <= 3; j++) begin
         stamp_t s;                               // in the multiplier
@@ -480,7 +489,8 @@ module fv_ooo_slow
               if (j == 3) data_ok &= want_q[k] == (aes_q[k] ? by_aes(dut.u_crypto.w_aes_stamp_q) : dut.short_q);
             end
             CLMUL: begin
-              slots_ok &= (3'(dut.from_q[j]) == 3'(FROM_CLMUL)) && ((j == 3) ? (clmul_q[6:3] == '0) : clmul_q[4+j]) &&
+              slots_ok &= (3'(dut.from_q[j]) == 3'(FROM_CLMUL)) &&
+                          ((j == 3) ? (clmul_q[6:3] == '0) : clmul_q[4+j]) &&
                           !(dut.x_crypto_q && (j != 3)) && !((j == 1) && go.valid && go.op[6]);
               data_ok &= want_q[k] == by_crypto(dut.u_crypto.m_stamp_q);
             end

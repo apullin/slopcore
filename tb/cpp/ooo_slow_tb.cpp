@@ -72,8 +72,10 @@ struct Reg {
   long start = kNever;               // and when that one started
 };
 struct Mix {
-  int busy, slow, kinds[kKinds];     // percent; percent; weights
-  int waits, delay, load, flush, vector;  // operands that are not there yet; ALU cycles; loads; per 1000 cycles, each
+  int busy, slow;                    // percent: a group comes; an instruction is for this unit
+  int kinds[kKinds];                 // weights
+  int waits, delay, load;            // percent of operands that may be missing; cycles of an ALU; loads
+  int flush, vector;                 // per 1000 cycles
 };
 struct Vec {
   bool busy = false, req = false;

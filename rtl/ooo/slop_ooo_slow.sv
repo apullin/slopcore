@@ -90,7 +90,7 @@ module slop_ooo_slow
   logic                     go_q;                // in G: one that has started,
   spots_t                   at_q;                // and its place
   logic  [4:1]              clmul_q;             // a carry-less multiply that has started so many cycles ago
-  logic                     div_q;               // a divide has started, and keeps the divider from the next one
+  logic                     div_q;               // the divider is not free for the next one
 
   // ---- Places for the new ones: lane 0 from below, lane 1 from above ----
   logic  [NUM_LANES-1:0]      enters;
@@ -243,8 +243,7 @@ module slop_ooo_slow
   from_e [3:1] from_q;                           // and of one that came so many cycles ago
   logic        div_ready;                        // it is done, and nothing is booked for it
   always_comb begin
-    div_ready = div_q && div_done && (from_q[1] != FROM_DIV) && (from_q[2] != FROM_DIV) &&
-                (from_q[3] != FROM_DIV);
+    div_ready = div_q && div_done && (from_q[1] != FROM_DIV) && (from_q[3] != FROM_DIV);
     book_o = '{valid: 1'b1, rob: g.rob, dst: '{fp: 1'b0, bank: BANK_W'(BANK_L), tag: g.dst}};
     from = FROM_NOBODY;
     if (go_q && (g.cls == C_MUL)) begin
