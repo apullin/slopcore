@@ -5,7 +5,8 @@ RTL would take months. [`tools/core-model`](../tools/core-model) answers it
 in seconds: a small C++ program that replays the instructions of a real run
 and counts the cycles, once on today's in-order core and once on the planned
 out-of-order one (#185). All speeds here are per clock cycle. What a size
-does to the clock is not in the model; #187 measures that.
+does to the clock is not in the model: the circuits that decide it are built
+alone (#187, [OOO_CIRCUITS.md](OOO_CIRCUITS.md)).
 
 - [Run it](#run-it)
 - [The sizes](#the-sizes)
