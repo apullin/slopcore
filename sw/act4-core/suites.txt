@@ -3,11 +3,10 @@
 # and full-regression.yml runs one job per line. A listed suite that yields no
 # test for the configuration in slop-core.yaml is an error.
 #
-# Not listed although the configuration selects them, because 37 of their 80
-# tests fail (first run 2026-12-26): InterruptsS, InterruptsSm, S, Sm, SmF,
-# SmV, Sscounterenw, UV. The bugs of the core among them, and why the others
-# fail, are in issue #228.
-scalar I,M,F,D,Zaamo,Zalrsc,Zba,Zbb,Zbc,Zbs,Zbkb,Zbkc,Zbkx,Zicond,Zkne,Zknd,Zknh,Zca,Zcb,Zcd,Zicsr,ZicsrF,Zifencei,Zicntr,ZicntrS,ZicntrSm,ZicntrU,Zmmul,U,UF,ExceptionsF,ExceptionsS,ExceptionsSm,ExceptionsU,ExceptionsZaamo,ExceptionsZalrsc,ExceptionsZc,ExceptionsSv,ExceptionsSvSm,ExceptionsSvZaamo,ExceptionsSvZaamoSm,ExceptionsSvZalrsc,ExceptionsSvZalrscSm,PMPS,PMPSm,PMPU,PMPF,PMPZaamo,PMPZalrsc,PMPZca,Sv,SvPMP,SvSm,Svbare,SvbareSm,Svnapot,Svadu,SvaduPMP,SmVF,Ssccptr,Sstvala,Sstvecd,Ssu64xl
+# Not listed although the configuration selects them, because some of their
+# tests fail: InterruptsS, InterruptsSm, S, Sm, SmV, Sscounterenw. Which ones
+# and why is in issue #228.
+scalar I,M,F,D,Zaamo,Zalrsc,Zba,Zbb,Zbc,Zbs,Zbkb,Zbkc,Zbkx,Zicond,Zkne,Zknd,Zknh,Zca,Zcb,Zcd,Zicsr,ZicsrF,Zifencei,Zicntr,ZicntrS,ZicntrSm,ZicntrU,Zmmul,U,UF,ExceptionsF,ExceptionsS,ExceptionsSm,ExceptionsU,ExceptionsZaamo,ExceptionsZalrsc,ExceptionsZc,ExceptionsSv,ExceptionsSvSm,ExceptionsSvZaamo,ExceptionsSvZaamoSm,ExceptionsSvZalrsc,ExceptionsSvZalrscSm,PMPS,PMPSm,PMPU,PMPF,PMPZaamo,PMPZalrsc,PMPZca,Sv,SvPMP,SvSm,Svbare,SvbareSm,Svnapot,Svadu,SvaduPMP,SmF,SmVF,Ssccptr,Sstvala,Sstvecd,Ssu64xl,UV
 vector-int-a Vx8,Vx64
 vector-int-b Vx16,Vx32
 vector-fp Vf32,Vf64

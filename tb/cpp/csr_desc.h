@@ -39,7 +39,7 @@ inline constexpr CsrField kF_fcsr[] = {
     {"FRM", 5, 3, true, false, 0x0, 0, false},
 };
 inline constexpr CsrField kF_vstart[] = {
-    {"VALUE", 0, 64, true, false, 0x0, 0, false},
+    {"INDEX", 0, 9, true, true, 0x0, 0, false},
 };
 inline constexpr CsrField kF_vxsat[] = {
     {"SAT", 0, 1, true, false, 0x0, 0, false},
@@ -78,7 +78,7 @@ inline constexpr CsrField kF_scounteren[] = {
     {"HPM", 3, 8, true, false, 0x0, 0, false},
 };
 inline constexpr CsrField kF_senvcfg[] = {
-    {"VALUE", 0, 64, true, false, 0x0, 0, false},
+    {"FIOM", 0, 1, true, false, 0x0, 0, false},
 };
 inline constexpr CsrField kF_sscratch[] = {
     {"VALUE", 0, 64, true, false, 0x0, 0, false},
@@ -162,7 +162,8 @@ inline constexpr CsrField kF_mcounteren[] = {
     {"HPM", 3, 8, true, false, 0x0, 0, false},
 };
 inline constexpr CsrField kF_menvcfg[] = {
-    {"VALUE", 0, 64, true, false, 0x0, 0, false},
+    {"FIOM", 0, 1, true, false, 0x0, 0, false},
+    {"ADUE", 61, 1, true, false, 0x0, 0, false},
 };
 inline constexpr CsrField kF_mcountinhibit[] = {
     {"CY", 0, 1, true, false, 0x0, 0, false},
@@ -367,7 +368,7 @@ inline constexpr CsrReg kCsrs[] = {
     {"mie", 0x304, 0x0ULL, false, -1, 0, -1, 0, -1, kF_mie, 6},
     {"mtvec", 0x305, 0x0ULL, false, -1, 0, -1, 0, -1, kF_mtvec, 2},
     {"mcounteren", 0x306, 0x0ULL, false, -1, 0, -1, 0, -1, kF_mcounteren, 4},
-    {"menvcfg", 0x30a, 0x0ULL, false, -1, 0, -1, 0, -1, kF_menvcfg, 1},
+    {"menvcfg", 0x30a, 0x0ULL, false, -1, 0, -1, 0, -1, kF_menvcfg, 2},
     {"mcountinhibit", 0x320, 0x0ULL, false, -1, 0, -1, 0, -1, kF_mcountinhibit, 3},
     {"mhpmevent3", 0x323, 0x0ULL, false, -1, 0, -1, 0, -1, kF_mhpmevent, 1},
     {"mhpmevent4", 0x324, 0x0ULL, false, -1, 0, -1, 0, -1, kF_mhpmevent, 1},

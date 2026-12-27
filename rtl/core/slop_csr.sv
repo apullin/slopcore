@@ -89,7 +89,7 @@ module slop_csr #(
     input  wire        vset_vlmax_i,  // rs1==x0 && rd!=x0 form
     input  wire        vec_dirty_i,   // a vector reg write commits
     input  wire        vstart_we_i,   // faulting vector LS sets vstart
-    input  wire [63:0] vstart_wdata_i,
+    input  wire [8:0]  vstart_wdata_i,
     input  wire        vl_we_i,       // fault-only-first trims vl
     input  wire [9:0]  vl_wdata_i,
     output logic [1:0] vxrm_o,        // fixed-point rounding mode
@@ -140,7 +140,7 @@ module slop_csr #(
   // vl never exceeds VLMAX = 512 (SEW=8, LMUL=8). Ten bits keep 64-bit
   // compares out of the vector load/store address path.
   logic [9:0]  vl_q;
-  logic [63:0] vstart_q;
+  logic [8:0]  vstart_q;       // an element's number, below 512
   logic        vxsat_q;
   logic [1:0]  vxrm_q;
   logic [63:0] mscratch_q, mepc_q, mcause_q, mtval_q;
@@ -195,7 +195,7 @@ module slop_csr #(
   assign vtype_o = {vtype_vill_q, 55'd0, vtype_vma_q, vtype_vta_q,
                     vtype_vsew_q, vtype_vlmul_q};
   assign vl_o = {54'd0, vl_q};
-  assign vstart_o = vstart_q;
+  assign vstart_o = {55'd0, vstart_q};
   assign vxrm_o = vxrm_q;
 
   // vsetvl* next-state computation (combinational; committed
@@ -308,7 +308,7 @@ module slop_csr #(
       12'h001: csr_rdata = {59'd0, fflags_q};                     // fflags
       12'h002: csr_rdata = {61'd0, frm_q};                        // frm
       12'h003: csr_rdata = {56'd0, frm_q, fflags_q};              // fcsr
-      12'h008: csr_rdata = vstart_q;                              // vstart
+      12'h008: csr_rdata = vstart_o;                              // vstart
       12'h009: csr_rdata = {63'd0, vxsat_q};                      // vxsat
       12'h00A: csr_rdata = {62'd0, vxrm_q};                       // vxrm
       12'h00F: csr_rdata = {61'd0, vxrm_q, vxsat_q};              // vcsr
@@ -405,14 +405,16 @@ module slop_csr #(
                         ((priv_q == PRIV_U) && !scounteren_q[counter_bit]);
     end
   end
+  // CSRs of the FP and of the vector state: illegal while FS or VS is
+  // Off, and a write makes the state Dirty.
+  logic fp_csr, vec_csr;
+  assign fp_csr = (addr_i == 12'h001) || (addr_i == 12'h002) || (addr_i == 12'h003);
+  assign vec_csr = (addr_i == 12'h008) || (addr_i == 12'h009) ||
+                   (addr_i == 12'h00A) || (addr_i == 12'h00F) ||
+                   (addr_i == 12'hC20) || (addr_i == 12'hC21) || (addr_i == 12'hC22);
   // TVM: satp access from S-mode is illegal while TVM=1.
   assign illegal_o = !csr_exists || !csr_priv_ok || counter_blocked ||
-                     (((addr_i == 12'h001) || (addr_i == 12'h002) ||
-                       (addr_i == 12'h003)) && (fs_o == 2'b00)) ||
-                     (((addr_i == 12'h008) || (addr_i == 12'h009) ||
-                       (addr_i == 12'h00A) || (addr_i == 12'h00F) ||
-                       (addr_i == 12'hC20) || (addr_i == 12'hC21) ||
-                       (addr_i == 12'hC22)) && (vec_vs_o == 2'b00)) ||
+                     (fp_csr && (fs_o == 2'b00)) || (vec_csr && (vec_vs_o == 2'b00)) ||
                      ((addr_i == 12'h180) && (priv_q == PRIV_S) && mstatus_tvm_q) ||
                      (csr_write_attempt && (addr_i[11:10] == 2'b11));
   assign rdata_o = csr_rdata;
@@ -447,7 +449,7 @@ module slop_csr #(
       12'h001: trace_wval = {59'd0, fflags_q};                     // fflags
       12'h002: trace_wval = {61'd0, frm_q};                        // frm
       12'h003: trace_wval = {56'd0, frm_q, fflags_q};              // fcsr
-      12'h008: trace_wval = vstart_q;                              // vstart
+      12'h008: trace_wval = vstart_o;                              // vstart
       12'h009: trace_wval = {63'd0, vxsat_q};                      // vxsat
       12'h00A: trace_wval = {62'd0, vxrm_q};                       // vxrm
       12'h00F: trace_wval = {61'd0, vxrm_q, vxsat_q};              // vcsr
@@ -817,7 +819,7 @@ module slop_csr #(
       vtype_vsew_q <= 3'd0;
       vtype_vlmul_q <= 3'd0;
       vl_q <= 10'd0;
-      vstart_q <= 64'd0;
+      vstart_q <= 9'd0;
       vxsat_q <= 1'b0;
       vxrm_q <= 2'd0;
       mscratch_q <= 64'd0;
@@ -879,7 +881,7 @@ module slop_csr #(
         vtype_vsew_q <= vset_vill ? 3'd0 : vset_vtype_i[5:3];
         vtype_vlmul_q <= vset_vill ? 3'd0 : vset_vtype_i[2:0];
         vl_q <= vset_vl_o[9:0];
-        vstart_q <= 64'd0;
+        vstart_q <= 9'd0;
         mstatus_vs_q <= 2'b11;
       end
 
@@ -905,17 +907,19 @@ module slop_csr #(
       end else if (ret_en_i) begin
         // xRET (sys_op 1 = MRET, 2 = SRET)
         priv_q <= ret_priv;
+        if (ret_priv != PRIV_M) mstatus_mprv_q <= 1'b0;
         if (sys_op_i == 3'd1) begin
           mstatus_mie_q <= mstatus_mpie_q;
           mstatus_mpie_q <= 1'b1;
           mstatus_mpp_q <= 2'b00;
-          if (ret_priv != PRIV_M) mstatus_mprv_q <= 1'b0;
         end else begin
           mstatus_sie_q <= mstatus_spie_q;
           mstatus_spie_q <= 1'b1;
           mstatus_spp_q <= 1'b0;
         end
       end else if (wr_en_i && !illegal_o) begin
+        if (fp_csr) mstatus_fs_q <= 2'b11;
+        if (vec_csr) mstatus_vs_q <= 2'b11;
         unique case (addr_i)
           12'h001: fflags_q <= wdata_i[4:0];
           12'h002: frm_q <= wdata_i[2:0];
@@ -923,7 +927,7 @@ module slop_csr #(
             fflags_q <= wdata_i[4:0];
             frm_q <= wdata_i[7:5];
           end
-          12'h008: vstart_q <= wdata_i;
+          12'h008: vstart_q <= wdata_i[8:0];
           12'h009: vxsat_q <= wdata_i[0];
           12'h00A: vxrm_q <= wdata_i[1:0];
           12'h00F: begin
@@ -942,7 +946,7 @@ module slop_csr #(
           12'h104: mie_q <= (mie_q & ~mideleg_q) | (wdata_i & mideleg_q);
           12'h105: stvec_q <= {wdata_i[63:2], (wdata_i[1:0] < 2'd2) ? wdata_i[1:0] : 2'd0};
           12'h106: scounteren_q <= wdata_i & 64'h7FF;  // CY|TM|IR|HPM3-10 exist
-          12'h10A: senvcfg_q <= wdata_i;
+          12'h10A: senvcfg_q <= wdata_i & 64'h1;  // FIOM
           12'h140: sscratch_q <= wdata_i;
           12'h141: sepc_q <= {wdata_i[63:1], 1'b0};
           12'h142: scause_q <= wdata_i;
@@ -974,7 +978,7 @@ module slop_csr #(
           12'h304: mie_q <= wdata_i & 64'hAAA;
           12'h305: mtvec_q <= {wdata_i[63:2], (wdata_i[1:0] < 2'd2) ? wdata_i[1:0] : 2'd0};
           12'h306: mcounteren_q <= wdata_i & 64'h7FF;  // CY|TM|IR|HPM3-10 exist
-          12'h30A: menvcfg_q <= wdata_i;
+          12'h30A: menvcfg_q <= wdata_i & 64'h2000_0000_0000_0001;  // ADUE|FIOM
           12'h320: mcountinhibit_q <= wdata_i & 64'h7FD;  // CY|IR|HPM3-10 exist
           12'h340: mscratch_q <= wdata_i;
           12'h341: mepc_q <= {wdata_i[63:1], 1'b0};

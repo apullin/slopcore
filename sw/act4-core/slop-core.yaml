@@ -140,14 +140,14 @@ params:
   MUTABLE_MISA_M: false
   MUTABLE_MISA_U: false
   MUTABLE_MISA_S: false
-  # FS fully writable, Dirty on FP-register writes (precise).
+  # FS fully writable, Dirty on FP-register and fcsr writes (precise).
   MSTATUS_FS_LEGAL_VALUES: [0, 1, 2, 3]
   MUTABLE_MISA_F: false
   MUTABLE_MISA_D: false
   MUTABLE_MISA_B: false
   MUTABLE_MISA_C: false
-  # Hardware sets FS to Dirty whenever an FP register is
-  # written (slop_core.sv fp_dirty).
+  # Hardware sets FS to Dirty whenever an FP register (slop_core.sv
+  # fp_dirty) or fflags, frm or fcsr (slop_csr.sv fp_csr) is written.
   HW_MSTATUS_FS_DIRTY_UPDATE: precise
   MSTATUS_VS_LEGAL_VALUES: [0, 1, 2, 3]
   # The time CSR (0xC01) is readable (mirrors cycle).
@@ -302,7 +302,8 @@ params:
   SEW_MIN: 8
   # mstatus.VS is a plain 2-bit state register (mstatus_vs_q in
   # slop_csr.sv), software-writable to all encodings; a committing
-  # vector register write or vset raises it to Dirty in EX.
+  # vector register write, vset or write to a vector CSR raises it to
+  # Dirty in EX.
   HW_MSTATUS_VS_DIRTY_UPDATE: precise
   # No hypervisor extension, so there is no vsstatus CSR.
   VSSTATUS_VS_EXISTS: false
@@ -340,6 +341,7 @@ params:
   VECTOR_FF_SEG_EXCEPTION_PARTIAL_LOAD: "no_subsegment_loaded"
   VECTOR_LOAD_SEG_FF_OVERWRITE_ELEMENTS_AFTER_FAULT: "no_overwrite"
   VECTOR_FF_NO_EXCEPTION_TRIM: false
-  # vstart is an unmasked CSR write target (12'h008).
+  # vstart keeps the low 9 bits of a write, enough for VLEN 512
+  # (slop_csr.sv case 0x008).
   LEGAL_VSTART: "1_stride"
   IMPRECISE_VECTOR_TRAP_SETTABLE: false

@@ -25,7 +25,7 @@ backed by a reproducible gate and a dated log in
 - **In-house RV64GCV core** — 5-stage in-order pipeline that runs up to two instructions per cycle, RV64IMAFDC + B +
   Zicond + scalar crypto (Zbk*/Zkn*), RVV 1.0 vector (Zve64d, VLEN 512),
   M/S/U, Sv39, PMP, L1 I$/D$. riscv-tests 123/123,
-  RISC-V ACT 2,633/2,634 (one documented waiver; eight suites
+  RISC-V ACT 2,633/2,634 (one documented waiver; six suites
   [not claimed](docs/COMPLIANCE.md)).
 - **Linux** — **Debian 13 with gcc 14 and glibc 2.41** on Linux 6.12
   LTS **on real AWS F2 FPGA hardware**, with the DDR4 and the HBM as two
@@ -224,7 +224,7 @@ and status register is listed in [`docs/CSRS.md`](docs/CSRS.md).
 |---|---:|---|
 | `make core-test` (unit TBs, directed suites, SRAM-macro builds, FPGA top, examples) | PASS | `tb/cpp/`, `sw/core-tests/`, `sw/examples/` |
 | riscv-tests | 123/123 | [summary](docs/evidence/README.md) |
-| RISC-V ACT (scalar, priv, A/F/D/B/K/Zicond/C, Vx/Vls/Vf) | 2,633/2,634, 1 waiver; 8 suites not claimed | [`COMPLIANCE.md`](docs/COMPLIANCE.md) |
+| RISC-V ACT (scalar, priv, A/F/D/B/K/Zicond/C, Vx/Vls/Vf) | 2,633/2,634, 1 waiver; 6 suites not claimed | [`COMPLIANCE.md`](docs/COMPLIANCE.md) |
 | On-core crypto (RTL SoC): secp256k1 + Ed25519 verify, tamper reject | PASS | [summary](docs/evidence/README.md) |
 | Streaming hash engine (70 KATs + SoC firmware) | PASS | [summary](docs/evidence/README.md) |
 | Linux 6.6 (Verilator) | PASS to userspace | [summary](docs/evidence/README.md) |
