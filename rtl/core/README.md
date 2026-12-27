@@ -50,6 +50,11 @@ the branches before them, with two tables in block RAM (#180,
 `docs/CORE.md`, "Direction predictor"). `tools/core-model/bpred.h` is the
 same predictor in C++.
 
+Jump predictor: `slop_jpred.sv` guesses where returns go, with a stack of 8
+entries, and where other indirect jumps go, with three tables in block RAM
+(#182, `docs/CORE.md`, "Jump predictor"). `tools/core-model/jpred.h` is the
+same predictor in C++.
+
 L1 caches (memory-interface stage): the core's memory ports are
 request/response (one request in flight per port, response no
 earlier than the next cycle). The integration top is

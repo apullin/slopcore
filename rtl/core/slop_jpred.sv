@@ -71,7 +71,8 @@ module slop_jpred #(
     step.no = s.no + 2'(ind);
   endfunction
   function automatic logic [PW-1:0] add(logic [PW-1:0] path, logic [16:1] start);
-    add = (path << 1) ^ PW'(start[8:1] ^ start[16:9]);
+    add = path << 1;
+    add[7:0] ^= start[8:1] ^ start[16:9];
   endfunction
 
   state_t        if_q, ex_q, mem_q, ex_d;
