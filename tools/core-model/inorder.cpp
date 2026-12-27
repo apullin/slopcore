@@ -16,14 +16,23 @@ constexpr uint64_t kNever = ~UINT64_C(0);
 struct Bus {
   uint64_t free_at = 0;
   int lat = 1;
+  Cache l2;       // no lines: none
+  int l2lat = 0;
 };
 
-// Sends a request at the first possible cycle >= now.
-bool Send(Bus* bus, uint64_t now, uint64_t* last_beat, bool write) {
+// Sends a request at the first possible cycle >= now. A line that comes back
+// from the L1 is taken to be in the L2 still.
+bool Send(Bus* bus, uint64_t now, uint64_t* last_beat, bool write, uint64_t line) {
   if (now < bus->free_at) return false;
+  int lat = bus->lat;
+  if (!bus->l2.lines.empty()) {
+    const bool hit = write || Find(&bus->l2, line);
+    lat = bus->l2lat + (hit ? 0 : lat);
+    if (!hit) Insert(&bus->l2, line);
+  }
   // A read answers after `lat`, one beat per cycle. A write sends its beats
   // first and gets one answer.
-  *last_beat = write ? now + kBeats - 1 + bus->lat : now + bus->lat + kBeats - 1;
+  *last_beat = write ? now + kBeats - 1 + lat : now + lat + kBeats - 1;
   bus->free_at = *last_beat + 1;
   return true;
 }
@@ -116,13 +125,15 @@ bool StepDCache(DCache* d, Bus* bus, const Access& op, const Access& next, uint6
     return false;
   }
   if (d->state == DCache::kWriteBack) {
-    if (d->until == kNever) Send(bus, now, &d->until, true);
+    if (d->until == kNever) Send(bus, now, &d->until, true, 0);
     else if (now == d->until) d->state = DCache::kWait;
   } else if (d->state == DCache::kWait) {
-    if (Send(bus, now, &d->until, false)) {
+    if (Send(bus, now, &d->until, false, d->line)) {
       d->state = DCache::kFill;
       d->until += 1;  // replay
-      if (d->victim) bus->free_at += kBeats + (d->order == kVictimBehind ? bus->lat : 0);
+      if (d->victim) bus->free_at += kBeats;
+      if (d->victim && d->order == kVictimBehind)
+        bus->free_at += bus->l2.lines.empty() ? bus->lat : bus->l2lat;
       d->victim = false;
     }
   } else if (d->state == DCache::kFill && now == d->until) {
@@ -136,11 +147,12 @@ struct Walker {
   bool active = false, fetch = false;
   uint64_t va = 0;
   int level = 0, leaf = 0;
+  uint64_t second = 0;  // no walk: the second level of the TLB answers then
 };
 
 Access WalkAccess(const Walker& w) {
   Access a;
-  a.valid = w.active;
+  a.valid = w.active && !w.second;
   a.walker = true;
   a.addr = PteAddress(w.va, w.level);
   return a;
@@ -204,12 +216,14 @@ Result RunInOrder(const Trace& t, const InOrderConfig& cfg) {
   std::vector<Guess> guess(n);
   Bus bus;
   bus.lat = cfg.mem.lat;
+  if (cfg.mem.l2) bus.l2 = MakeCache(cfg.mem.l2 * 1024 / 64 / cfg.mem.l2ways, cfg.mem.l2ways);
+  bus.l2lat = cfg.mem.l2lat;
   ICache ic;
   ic.tags = MakeCache(cfg.mem.icache * 1024 / 64 / cfg.mem.iways, cfg.mem.iways);
   DCache dc;
   dc.order = cfg.victim;
   dc.tags = MakeCache(cfg.mem.dcache * 1024 / 64 / cfg.mem.dways, cfg.mem.dways);
-  Cache tlb = MakeCache(1, std::max(1, cfg.mem.tlb));
+  Tlb tlb = MakeTlb(cfg.mem.tlb, cfg.mem.tlb2, cfg.mem.fence);
   Walker walk;
   uint64_t asid = 0;
 
@@ -246,6 +260,12 @@ Result RunInOrder(const Trace& t, const InOrderConfig& cfg) {
   Events seen = {0, 0, 0};
   size_t region = 0;
 
+  auto start_walk = [&](bool is_fetch, uint64_t va, uint64_t now) {
+    const bool there = cfg.mem.tlb2 && Find(&tlb.second, PageOf(va, asid));
+    walk = {true, is_fetch, va, 2, LeafLevel(va), there ? now + kTlb2Lat : 0};
+    seen.walks += !there;
+  };
+
   for (uint64_t now = 1; retired < n; now++) {
     BpredIn step;
     JpredIn jump_step;
@@ -268,18 +288,14 @@ Result RunInOrder(const Trace& t, const InOrderConfig& cfg) {
     bool stall = false;
     if (op_index != kNever) {
       const Inst& x = in[op_index];
-      const uint64_t page = Tagged(x.aux, asid) >> PageShift(x.aux);
       if (x.io) {
         // An uncached access takes as long as it did in the RTL.
         if (io_until == 0) io_until = now + (x.rtl - in[op_index ? op_index - 1 : 0].rtl);
         stall = now + 1 < io_until;
         if (!stall) io_until = 0;
-      } else if (cfg.mem.tlb && x.priv != 3 && !Find(&tlb, page)) {
+      } else if (cfg.mem.tlb && x.priv != 3 && !Find(&tlb.first, PageOf(x.aux, asid))) {
         stall = true;
-        if (!walk.active || walk.fetch) {
-          walk = {true, false, x.aux, 2, LeafLevel(x.aux)};
-          seen.walks++;
-        }
+        if (!walk.active || walk.fetch) start_walk(false, x.aux, now);
       } else {
         op.valid = true;
         op.addr = Tagged(x.aux, asid);
@@ -290,11 +306,15 @@ Result RunInOrder(const Trace& t, const InOrderConfig& cfg) {
         stall = true;
       }
     }
+    if (walk.active && walk.second && now >= walk.second) {
+      FromSecond(&tlb, PageOf(walk.va, asid));
+      walk.active = false;
+    }
     if (!op.valid && walk.active) op = WalkAccess(walk);
     if (StepDCache(&dc, &bus, op, next, now, &seen.dmiss)) {
       if (op.walker) {
         if (walk.level-- == walk.leaf) {
-          Insert(&tlb, Tagged(walk.va, asid) >> PageShift(walk.va));
+          InsertBoth(&tlb, PageOf(walk.va, asid));
           walk.active = false;
         }
       } else {
@@ -372,6 +392,8 @@ Result RunInOrder(const Trace& t, const InOrderConfig& cfg) {
         if (guess[i].wrong || x.cls == kSystem) redirect_p = p + 1;
         if (i + 1 < n && in[i + 1].trap) trap_p = p + 1 + cfg.load + 1;
         if (x.cls == kCsr && x.insn >> 20 == 0x180) asid = x.aux >> 44 & 0xffff;
+        if (IsSfence(x.insn)) Fence(&tlb, x, asid);
+        if (EmptiesTargets(x)) std::fill(target_buffer.begin(), target_buffer.end(), kNever);
         // The counters learn when a branch leaves EX.
         if (!timed) Train(&pred, x, guess[i]);
         older = &x;
@@ -395,7 +417,7 @@ Result RunInOrder(const Trace& t, const InOrderConfig& cfg) {
     } else if (ic.miss != kNever) {
       if (!ic.requested) {
         uint64_t last;
-        if (Send(&bus, now, &last, false)) {
+        if (Send(&bus, now, &last, false, ic.miss)) {
           ic.requested = true;
           ic.replay_at = last + 2;
         }
@@ -424,11 +446,8 @@ Result RunInOrder(const Trace& t, const InOrderConfig& cfg) {
       const size_t slot = dw % target_buffer.size();
       const bool hit = cfg.btb && target_buffer[slot] == dw;
       const bool translated = !cfg.mem.tlb || x.priv == 3 ||
-                              Find(&tlb, Tagged(x.pc, asid) >> PageShift(x.pc));
-      if (!translated && !walk.active) {
-        walk = {true, true, x.pc, 2, LeafLevel(x.pc)};
-        seen.walks++;
-      }
+                              Find(&tlb.first, PageOf(x.pc, asid));
+      if (!translated && !walk.active) start_walk(true, x.pc, now);
       const bool from_target = hit && !have[0];
       const bool page_ok = hit || checked_page == page;
       const bool held0 = have[0] && !(answer && pending_slot == 0);

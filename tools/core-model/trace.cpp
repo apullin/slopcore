@@ -11,7 +11,6 @@ uint32_t Bits(uint32_t w, int hi, int lo) { return (w >> lo) & ((2u << (hi - lo)
 int64_t Sext(uint64_t v, int bits) { return int64_t(v << (64 - bits)) >> (64 - bits); }
 bool LinkReg(int r) { return r == 1 || r == 5; }
 
-constexpr char kMagic[] = "core-model trace: ";
 constexpr int kF = 32;  // first FP register
 
 void Mem(Inst* x, Class cls, int size, int base, int data) {
@@ -163,6 +162,8 @@ void DecodeFull(uint32_t w, Inst* x) {
 
 }  // namespace
 
+const char kTraceHeader[] = "core-model trace: ";
+
 Inst Decode(uint64_t pc, uint32_t insn) {
   Inst x{};
   x.pc = pc;
@@ -220,7 +221,7 @@ int DivCycles(uint32_t w, uint64_t a, uint64_t b) {
 }
 
 uint64_t Pack(FILE* in, FILE* out, const std::string& names, uint64_t skip, uint64_t count) {
-  std::fprintf(out, "%s%s\n", kMagic, names.c_str());
+  std::fprintf(out, "%s%s\n", kTraceHeader, names.c_str());
   uint64_t reg[32] = {0}, last_cycle = 0, seen = 0, kept = 0;
   bool trap = false;
   char line[8192];
@@ -256,7 +257,7 @@ uint64_t Pack(FILE* in, FILE* out, const std::string& names, uint64_t skip, uint
     }
     if (seen++ >= skip) {
       const uint64_t gap = kept ? cycle - last_cycle : 0;
-      r.info = uint32_t(gap > 0xffffff ? 0xffffff : gap) | priv << 24 | uint32_t(trap) << 26;
+      r.info = uint32_t(gap > 0xffffff ? 0xffffff : gap) | priv << 24 | (trap ? kTrapRecord : 0);
       std::fwrite(&r, sizeof r, 1, out);
       if (++kept == count) break;
     }
@@ -266,17 +267,31 @@ uint64_t Pack(FILE* in, FILE* out, const std::string& names, uint64_t skip, uint
   return kept;
 }
 
-Trace LoadTrace(const std::string& path) {
+TraceFile OpenTrace(const std::string& path) {
   const bool gz = path.size() > 3 && path.compare(path.size() - 3, 3, ".gz") == 0;
   FILE* f = gz ? popen(("gzip -dc '" + path + "'").c_str(), "r") : std::fopen(path.c_str(), "rb");
   char header[256];
   if (!f || !std::fgets(header, sizeof header, f) ||
-      std::strncmp(header, kMagic, std::strlen(kMagic)) != 0) {
+      std::strncmp(header, kTraceHeader, std::strlen(kTraceHeader)) != 0) {
     std::fprintf(stderr, "core-model: %s is not a trace\n", path.c_str());
     std::exit(2);
   }
-  std::istringstream names(header + std::strlen(kMagic));
+  return {f, gz, header + std::strlen(kTraceHeader)};
+}
 
+bool Read(TraceFile* t, Record* r) { return std::fread(r, sizeof *r, 1, t->file) == 1; }
+
+void Close(TraceFile* t) { t->pipe ? pclose(t->file) : std::fclose(t->file); }
+
+// csrw mhpmevent31, 0x5045 << 16 | id << 8 | 1 or 2.
+int PerfMark(const Record& r) {
+  const bool csrw = (r.insn & 0x707f) == 0x1073 && r.insn >> 20 == 0x33f;
+  return csrw && r.aux >> 16 == 0x5045 ? r.aux & 0xff : 0;
+}
+
+Trace LoadTrace(const std::string& path) {
+  TraceFile file = OpenTrace(path);
+  std::istringstream names(file.names);
   Trace t;
   const size_t slash = path.rfind('/');
   t.name = path.substr(slash == std::string::npos ? 0 : slash + 1);
@@ -284,7 +299,8 @@ Trace LoadTrace(const std::string& path) {
   uint64_t cycle = 0;
   bool open = false;
   Region region;
-  for (Record r; std::fread(&r, sizeof r, 1, f) == 1;) {
+  for (Record r; Read(&file, &r);) {
+    if (r.info & kPageRecord) continue;
     Inst x = Decode(r.pc, r.insn);
     x.aux = r.aux;
     x.rtl = cycle += r.info & 0xffffff;
@@ -293,22 +309,20 @@ Trace LoadTrace(const std::string& path) {
     // Machine mode sees physical addresses: below DRAM is I/O.
     const bool mem = x.cls == kLoad || x.cls == kStore || x.cls == kAmo;
     x.io = mem && x.priv == 3 && r.aux < 0x80000000u;
-    // slop_perf_begin / _end: csrw mhpmevent31, 0x5045 << 16 | id << 8 | 1 or 2.
-    if (x.cls == kCsr && r.insn >> 20 == 0x33f && r.aux >> 16 == 0x5045) {
-      if ((r.aux & 0xff) == 1) {
-        std::string name;
-        if (!(names >> name)) name = std::to_string(r.aux >> 8 & 0xff);
-        region = {name, t.insts.size(), 0};
-        open = true;
-      } else if (open) {
-        region.last = t.insts.size();
-        t.regions.push_back(region);
-        open = false;
-      }
+    const int mark = PerfMark(r);
+    if (mark == 1) {
+      std::string name;
+      if (!(names >> name)) name = std::to_string(r.aux >> 8 & 0xff);
+      region = {name, t.insts.size(), 0};
+      open = true;
+    } else if (mark && open) {
+      region.last = t.insts.size();
+      t.regions.push_back(region);
+      open = false;
     }
     t.insts.push_back(x);
   }
-  gz ? pclose(f) : std::fclose(f);
+  Close(&file);
   if (t.insts.size() < 2) {
     std::fprintf(stderr, "core-model: %s holds no instructions\n", path.c_str());
     std::exit(2);
@@ -320,7 +334,7 @@ Trace LoadTrace(const std::string& path) {
 }
 
 void SaveTrace(const Trace& t, size_t first, size_t count, FILE* out) {
-  std::fprintf(out, "%s\n", kMagic);
+  std::fprintf(out, "%s\n", kTraceHeader);
   for (size_t i = first; i < t.insts.size() && i - first < count; i++) {
     const Inst& x = t.insts[i];
     const uint64_t gap = i > first ? x.rtl - t.insts[i - 1].rtl : 0;
