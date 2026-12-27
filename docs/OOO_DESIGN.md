@@ -195,7 +195,9 @@ the reader knows which copy to take.
 - **The front end** numbers branches and JALR, up to 16 between fetch and commit, and
   keeps by number what the predictors need to go back: the history, and pointer and
   top of the return stack. A wrong branch goes back to its number, a flush with a PC
-  to the oldest number that has not committed.
+  to the oldest number that has not committed ([built](CORE.md#with-16-branches-in-any-order)).
+  At most one of them leaves fetch per cycle. Direct calls have no number, so the
+  core also reports each one that commits.
 - **When something is full,** rename waits, or takes one instruction if one place is
   left. Without a free branch number, fetch waits. The oldest instruction has all its
   places, so it never waits for one.
@@ -395,7 +397,7 @@ step 13. The new core gets its own list of tests in CI, and that list only grows
 | Step | Content | Tickets | Files | Tested with | Needs | Beside |
 |---|---|---|---|---|---|---|
 | 1 | Each block alone: rename, reorder buffer, ALU queues, registers and ALUs, slow units, memory queue and load pipe, store queue, decode | #187 to #191 | one file, one testbench and, where VERIFICATION.md asks for it, one proof each | random tests against a simple reference, planted bugs, size and levels | | each other, 2, 9, 11 |
-| 2 | Predictors with 16 branches on the way. Today's core keeps its sizes | new | `slop_bpred.sv`, `slop_jpred.sv`, `slop_fetch.sv`, their testbenches and models | their testbenches; today's core with the same cycles | | 1, 3, 9 |
+| 2 | Predictors with 16 branches on the way. Today's core keeps its sizes | #295 | `slop_bpred.sv`, `slop_jpred.sv`, `slop_fetch.sv`, their testbenches and models | their testbenches; today's core with the same cycles | | 1, 3, 9 |
 | 3 | The whole core, every instruction alone. Four pull requests: integer and traps; A, F, D; vector; Linux | #188, #192, #193 | `slop_ooo_core.sv`, `slop_ooo_head.sv`, `slop_cpu.sv`; counters and checkers that look into the core (`slop_perf.svh`, `slop_fpga_top.sv`, `tb/sv`) | riscv-tests, ACT, directed suites, random programs, Linux boot, vector kernels | 1 | 2, 9, 11 |
 | 4 | ALU and branches in the window | #189, #190 | core | as 3; N additions in a chain take N cycles; wrong guesses inside wrong guesses | 2, 3, choice 2 | 9, 11 |
 | 5 | Multiply, divide, crypto | #190, #154 | core, `slop_mul_pipe.sv`, `slop_vec.sv` | as 3; `md_*`, `crypto_*` | 4 | 9, 11 |
