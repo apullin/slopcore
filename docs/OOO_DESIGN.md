@@ -236,10 +236,12 @@ stores. In M2 it gets one of three answers, always after the same time:
 | misaligned, not allowed, a device, a page that the PMP allows only in part, an address that Sv39 does not have | *redo*: the head does it |
 
 - **Who waits tries again,** the oldest first, as soon as anything happens that may
-  help: a line, a page or a store is done, store data came, the D$ is free, or the
-  load has become certain. And every 16 cycles in any case, so a forgotten event costs
-  time but never stops the core. The first try that finds the page keeps it, so the
-  others cannot fault.
+  help: a line, a page or a store is done, store data came, the D$ becomes free, or
+  the load has become certain. And every 16 cycles in any case, so a forgotten event
+  costs time but never stops the core. A hint of the D$ that stays on counts once.
+  Else loads that try again could take every cycle, and stores are written only in
+  cycles without a load. The first try that finds the page keeps it, so the others
+  cannot fault.
 - **A page** that the small TLB does not have is asked for only by a load or store that
   is certain. So there is never more than one question, no flush comes before its
   answer, and the walker sets A and D bits at once, as today. In the first release a

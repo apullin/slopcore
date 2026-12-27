@@ -397,7 +397,8 @@ package slop_ooo_pkg;
 
   typedef struct packed {         // in M2
     logic        ok;              // the page may be read
-    logic        fetch;           // if the line is not there, ask memory for it
+    logic        fetch;           // if the line is not there, ask memory for it. Said again with every try, also while
+                                  // the line is on its way
     logic [43:0] page;            // physical
     logic        other;           // this result does not come from the cache but is `data`:
     logic [63:0] data;            // from the store queue, a slow unit or the head
@@ -406,8 +407,9 @@ package slop_ooo_pkg;
   typedef struct packed {         // in M2, not from registers
     logic        hit;             // the line is there
     logic [63:0] data;            // shifted and extended, straight to the bypass
-    logic        again;           // a load that starts in the next cycle may find what was missing. Only a hint:
-                                  // if it comes too early, the answer is M_LATER again
+    logic        again;           // a line has come, a store was written, ...: a load that starts in the next cycle may
+                                  // find what was missing. It counts when it becomes 1. Only a hint: if it comes too
+                                  // early, the answer is M_LATER again, and without it a load tries after 16 cycles
   } cache_tell_t;
 
   // Store queue to the data cache: the oldest store that is final, until the

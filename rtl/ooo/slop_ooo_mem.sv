@@ -459,14 +459,20 @@ module slop_ooo_mem
   /* verilator lint_on UNUSEDSIGNAL */
 
   // ---- S, G: the queue, or a result that is booked ----
-  logic       booked, gets_page, m2_certain_q;
+  // The hint of the cache counts only when it becomes 1. One that stays 1 would
+  // else let loads that try again take every slot. Then no store could be written,
+  // not even the one they wait for.
+  logic       booked, gets_page, again_q, m2_certain_q;
   logic [2:0] helps;
   assign booked = book_i[0].valid || book_i[1].valid;
   slop_ooo_memq #(.PLACES(PLACES), .STORES(STORES)) u_queue (
       .clk_i, .rst_ni, .flush_i(flush_i.valid), .uop_i, .wait_i, .progress_i, .places_i,
       .wake_i(wake_o), .pause_i(pause_i.mem), .booked_i(booked),
-      .event_i({data_go_o.valid || gets_page, cache_tell_i.again, page_i.valid}),
+      .event_i({data_go_o.valid || gets_page, cache_tell_i.again && !again_q, page_i.valid}),
       .helps_i(helps), .certain_i(m2_certain_q), .leave_i(leave_o), .go_o, .data_go_o, .left_o);
+  always_ff @(posedge clk_i or negedge rst_ni)
+    if (!rst_ni) again_q <= 1'b0;
+    else         again_q <= cache_tell_i.again;
   always_ff @(posedge clk_i) begin
     book_q <= '0;
     book_q.booked <= 1'b1;

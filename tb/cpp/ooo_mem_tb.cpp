@@ -190,6 +190,7 @@ struct World {
   uint64_t line_wanted = 0;
   long line_at = kNotYet;
   bool written = false;              // a store, in the last cycle
+  bool hinted = false;               // by the cache, in the last cycle
   std::deque<Queued> stores;
   // The pipe: what is in each stage, and what comes out behind it
   Slot g, x, m1, m2, after;
@@ -509,7 +510,8 @@ struct World {
     CheckLeft();
     CheckQuestion();
     if (flushed) CheckEmpty();
-    int event = page_comes | hint << 1;
+    int event = page_comes | (hint && !hinted) << 1;
+    hinted = hint;
     bool gone = false;
     Slot into_x = g;
     Look next_look;
@@ -965,6 +967,7 @@ int main(int argc, char** argv) {
       {"many flushes", 45, 5, 2, 40, 5, 60, 30, 5, 80, 2, 5, 5, 5, 8, 4},
       {"many results", 35, 40, 15, 5, 1, 5, 60, 20, 80, 3, 5, 5, 1, 8, 4},
       {"no hints", 80, 2, 2, 5, 1, 5, 30, 5, 60, 6, 100, 0, 1, 8, 4},
+      {"constant hint", 97, 0, 0, 1, 0, 1, 5, 0, 100, 1, 0, 100, 0, 1, 1},
   };
   for (const Mix& mix : mixes) {
     dut->rst_ni = 0;
