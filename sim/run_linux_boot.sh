@@ -9,9 +9,9 @@
 set -uo pipefail
 TB=$1 DIR=$2 LOG=$3
 BAD='Oops|BUG:|WARNING:|cut here|Call Trace:|Kernel panic|Unable to handle|unhandled signal|rcu.*stall|lockup|blocked for more than|failed with error|initcall .* returned -|sbi_trap_error'
-# These four give up on every good boot: the SoC has no DMI table, no EFI and
-# no cache description in its device tree.
-EXPECTED='initcall (dmi_id_init|cacheinfo_sysfs_init|esrt_sysfs_init|efi_shutdown_init)\+'
+# These five give up on every good boot: the SoC has no DMI table, no EFI and
+# no cache description in its device tree, and the core no hypervisor (KVM).
+EXPECTED='initcall (dmi_id_init|cacheinfo_sysfs_init|esrt_sysfs_init|efi_shutdown_init|riscv_kvm_init)\+'
 rm -f "$LOG"
 start=$(date +%s)
 # The testbench writes the console to stdout (and LOG), its verdict to stderr.
