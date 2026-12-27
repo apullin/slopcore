@@ -17,3 +17,4 @@ metrics: [`docs/PERFORMANCE.md`](../../docs/PERFORMANCE.md) §5–7.
 | [`programs`](programs/README.md) | cycles per pass of five small programs |
 | [`sha256chain`](sha256chain/README.md) | cycles/hash, bytes/cycle |
 | [`sha256chain_bulk`](sha256chain_bulk/README.md) | bytes/cycle |
+| [`crypto_lib`](crypto_lib/README.md) | bytes/cycle, speedup over plain C |
