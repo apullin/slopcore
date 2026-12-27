@@ -1042,7 +1042,7 @@ $(BUILD)/slop_host_tb$(L2X): $(ROOT)/tb/cpp/slop_host_tb.cpp $(OBJ)/slop_host_si
 	  -o $(abspath $@) $(FPGA_OCL_RTL) $(abspath $(ROOT)/tb/cpp/slop_host_tb.cpp $(OBJ)/slop_host_sim.o)
 .PHONY: slop-host-sim
 slop-host-sim: $(BUILD)/slop_host_tb$(L2X) $(SOCFW)/disk_test.bin
-	cd $(BUILD) && ./slop_host_tb$(L2X) $(SOCFW)/disk_test.bin $$(($(L2_KIB) * 3 / 2 + 256)) $(FPGA_AXI_ARGS)
+	cd $(BUILD) && ./slop_host_tb$(L2X) $(SOCFW)/disk_test.bin $$(($(L2_KIB) + 256)) $(FPGA_AXI_ARGS)
 
 $(BUILD)/%.bin: $(ROOT)/sw/core-tests/%.S $(ROOT)/sw/core-tests/link.ld | $(BUILD)
 	$(RISCV_GCC) $(SWFLAGS) $< -o $(BUILD)/$*.elf

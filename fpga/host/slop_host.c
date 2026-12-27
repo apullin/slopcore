@@ -200,10 +200,10 @@ static uint64_t cycles(void) { return rd64(R_CYCLE_LO); }  // LO snapshots HI
 // the second-level cache back, so STATUS.soc_in_reset is the only sign that
 // the memory is valid: without it, nothing may be read, saved or loaded.
 //
-// The limit: the largest cache, 8 MiB, has 131,072 lines. A dirty one takes
-// 16 cycles and what the memory needs for a write, 38 cycles on the F2 (an
-// estimate). At 62.5 MHz, the slowest core clock, that is 0.11 s. Giving up
-// too early costs the user the disk, so the limit is far above that.
+// The limit: the largest cache, 8 MiB, needs 0.12 s at 62.5 MHz, the slowest
+// core clock (131,072 dirty lines, simulated with a memory that answers after
+// 38 cycles, about the F2's). Giving up too early costs the user the disk, so
+// the limit is far above that.
 #define HOLD_LIMIT_S 10
 static double hold_soc(uint32_t ctrl) {
   wr(R_CTRL, ctrl | CTRL_RESET_REQ);
