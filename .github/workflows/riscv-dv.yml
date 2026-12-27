@@ -158,6 +158,18 @@ jobs:
           SPIKE="$HOME/opt/spike/bin/spike" scripts/riscv_dv_regress.sh "${args[@]}" \
             2>&1 | tee build-ci-riscv-dv.log
 
+      # Our own programs, which fill the window of an out-of-order core
+      # (#193): 200 for each seed of this run, also on two more builds.
+      - name: Random programs that fill the window
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          SEED: ${{ matrix.seed }}
+        run: |
+          make -C sim random-programs COV=0 BJOBS=4 JOBS=4 \
+            SEEDS="${SEED}00-${SEED}99" SPIKE="$HOME/opt/spike/bin/spike" 2>&1 | tee build-ci-random.log
+          grep "^random programs" build-ci-random.log >> "$GITHUB_STEP_SUMMARY"
+
       - name: Summarize results
         if: always()
         shell: bash
@@ -194,5 +206,7 @@ jobs:
             build-ci-riscv-dv.log
             build/riscv-dv/ci/results.csv
             build-ci-riscv-dv-failures/
+            build-ci-random.log
+            build/random-programs/
           if-no-files-found: warn
           retention-days: 30

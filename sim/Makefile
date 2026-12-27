@@ -120,6 +120,18 @@ all: alu muldiv muldiv_mc decoder regfile csr plic mmu fpu fpu-ds1 bext crypto_p
 riscv-tests: $(BUILD)/core_tb
 	CORE_TB_ARGS="$(CORE_RAND_ARGS)" bash $(ROOT)/sim/run_riscv_tests.sh
 
+## ---- Random programs that fill the window (#193) ----------------------
+# The same programs on three builds of the core, and on Spike with
+# SPIKE=path. SEEDS=7 or 1-20, JOBS=4; docs/VERIFICATION.md.
+RANDOM_SRC := $(wildcard $(ROOT)/tools/random-programs/*.cpp) \
+  $(addprefix $(ROOT)/tools/core-model/,trace.cpp predictor.cpp inorder.cpp ooo.cpp)
+.PHONY: random-programs
+random-programs: $(BUILD)/random-programs $(BUILD)/core_tb $(BUILD)/core_tb_single $(BUILD)/core_tb_fpga
+	RISCV_GCC=$(RISCV_GCC) $< seeds=$(or $(SEEDS),1-20) jobs=$(JOBS) \
+	  out=$(BUILD)/../random-programs $(if $(SPIKE),spike=$(SPIKE)) $(filter-out $<,$^)
+$(BUILD)/random-programs: $(RANDOM_SRC) $(wildcard $(ROOT)/tools/random-programs/*.h $(ROOT)/tools/core-model/*.h) | $(BUILD)
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -pthread $(RANDOM_SRC) -o $@
+
 ## ---- riscv-dv random-instruction regression vs Spike (issue #8) --------
 # Not part of `all`. TESTS=a,b on the command line (default: every
 # supported test; this Makefile's own TESTS list of directed programs is
@@ -1089,7 +1101,7 @@ $(BUILD)/vec_tb_%: $(ROOT)/tb/cpp/vec_tb.cpp $(PKG) $(RTL)/slop_cache_pkg.sv $(F
 
 $(BUILD)/core_tb_%: $(ROOT)/tb/cpp/core_tb.cpp $(ROOT)/tb/cpp/mbus_model.h $(CPU_RTL) $(CPU_INC) \
                   $$(SRAM_MOD_$$*) | $(BUILD) $(OBJ)
-	$(VERILATOR) $(VFLAGS) $(OBJ)/core_$* --top-module slop_cpu \
+	$(VERILATOR) $(VFLAGS) $(OBJ)/core_$* --top-module slop_cpu +define+SLOP_COMMIT_TRACE \
 	  $(SRAM_DEF_$*) $(SRAM_GEO_$*) $(SRAM_MOD_$*) \
 	  "-GC1_BASE=64'h0" "-GC1_SIZE=64'h10000000" \
 	  -CFLAGS -I$(abspath $(ROOT)/tb/cpp) \
@@ -1156,7 +1168,7 @@ $(BUILD)/core_tb_ds1: $(ROOT)/tb/cpp/core_tb.cpp $(ROOT)/tb/cpp/mbus_model.h $(C
 ## ---- Single-issue build (+define+SLOP_SINGLE_ISSUE, #58) -------------
 $(BUILD)/core_tb_single: $(ROOT)/tb/cpp/core_tb.cpp $(ROOT)/tb/cpp/mbus_model.h $(CPU_RTL) $(CPU_INC) | $(BUILD) $(OBJ)
 	$(VERILATOR) $(VFLAGS) $(OBJ)/core_single --top-module slop_cpu \
-	  +define+SLOP_SINGLE_ISSUE \
+	  +define+SLOP_SINGLE_ISSUE +define+SLOP_COMMIT_TRACE \
 	  "-GC1_BASE=64'h0" "-GC1_SIZE=64'h10000000" \
 	  -CFLAGS -I$(abspath $(ROOT)/tb/cpp) \
 	  -o $(abspath $(BUILD)/core_tb_single) $(CPU_RTL) \

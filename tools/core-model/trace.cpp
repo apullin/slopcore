@@ -219,7 +219,7 @@ int DivCycles(uint32_t w, uint64_t a, uint64_t b) {
   return 3 + (digits > 0 ? (digits + 1) / 2 : 0);
 }
 
-bool Pack(FILE* in, FILE* out, const std::string& names, uint64_t skip, uint64_t count) {
+uint64_t Pack(FILE* in, FILE* out, const std::string& names, uint64_t skip, uint64_t count) {
   std::fprintf(out, "%s%s\n", kMagic, names.c_str());
   uint64_t reg[32] = {0}, last_cycle = 0, seen = 0, kept = 0;
   bool trap = false;
@@ -250,7 +250,7 @@ bool Pack(FILE* in, FILE* out, const std::string& names, uint64_t skip, uint64_t
         if (x.cls != kVector && (va != r.aux || size != x.size)) {
           std::fprintf(stderr, "pack: store at pc %" PRIx64 " insn %x: decoded %" PRIx64
                        ":%d, logged %" PRIx64 ":%d\n", pc, insn, r.aux, x.size, va, size);
-          return false;
+          return 0;
         }
       }
     }
@@ -263,8 +263,7 @@ bool Pack(FILE* in, FILE* out, const std::string& names, uint64_t skip, uint64_t
     last_cycle = cycle;
     trap = false;
   }
-  std::fprintf(stderr, "pack: %" PRIu64 " of %" PRIu64 " instructions kept\n", kept, seen);
-  return kept > 0;
+  return kept;
 }
 
 Trace LoadTrace(const std::string& path) {

@@ -31,9 +31,12 @@
 // so EXIT_ADDR (0x1000_0000) is uncached I/O.
 //
 // Usage: core_tb <program.bin|elf> [max_cycles] [--expect-trap CAUSE]
-//          [--irq-timer-after N] [--no-cache] [--mem-lat A:B]
+//          [--irq-timer-after N] [--irq-timer-every N]
+//          [--no-cache] [--mem-lat A:B]
 //          [--mem-gap N] [--mem-ready PCT] [--mem-seed S] [--trace]
 //          [--drain N] [+slop_trace=FILE]
+// --irq-timer-every N: the timer interrupts again and again, each
+// time 1 to 2N cycles after the last one was taken (--mem-seed).
 // --drain N (ELF mode): after the HTIF tohost write, keep clocking
 // N more cycles before exiting (same verdict), so the store and
 // the instructions older than it retire into the commit trace
@@ -50,6 +53,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <random>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -142,6 +146,7 @@ int main(int argc, char** argv) {
   uint64_t max_cycles = 1000000;
   long expect_trap = -1;
   long irq_timer_after = -1;
+  long irq_timer_every = 0;
   bool trace = std::getenv("CORE_TB_TRACE") != nullptr;
   const bool htif_console = std::getenv("CORE_TB_HTIF_CONSOLE") != nullptr;
   bool tohost_lo_pending = false;  // console mode: low word stored
@@ -156,6 +161,8 @@ int main(int argc, char** argv) {
       expect_trap = std::atol(argv[++i]);
     } else if (std::strcmp(argv[i], "--irq-timer-after") == 0 && i + 1 < argc) {
       irq_timer_after = std::atol(argv[++i]);
+    } else if (std::strcmp(argv[i], "--irq-timer-every") == 0 && i + 1 < argc) {
+      irq_timer_after = irq_timer_every = std::atol(argv[++i]);
     } else if (std::strcmp(argv[i], "--trace") == 0) {
       trace = true;
     } else if (std::strcmp(argv[i], "--no-cache") == 0) {
@@ -295,6 +302,7 @@ int main(int argc, char** argv) {
   dut->irq_s_timer_i = 0;
   dut->irq_s_ext_i = 0;
   bool irq_active = false;
+  std::mt19937_64 irq_rng(bus_cfg.seed);
   uint64_t irq_ctl = 0;  // pins driven by stores to kIrqCtlAddr
   uint64_t mtimecmp = ~0ull;
   // Pulse every IRQ pin once while still in reset (mie = 0, so no
@@ -333,6 +341,9 @@ int main(int argc, char** argv) {
       dut->irq_m_timer_i = 0;
       irq_active = false;
       irq_timer_after = -1;
+      if (irq_timer_every > 0) {
+        irq_timer_after = long(cycle) + 1 + long(irq_rng() % uint64_t(2 * irq_timer_every));
+      }
     }
     dut->time_i = mtime;
     dut->irq_m_soft_i = (irq_ctl >> 3) & 1;
