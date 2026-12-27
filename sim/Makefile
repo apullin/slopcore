@@ -344,6 +344,43 @@ crypto_pipe: $(BUILD)/crypto_pipe_tb $(BUILD)/crypto_pipe_tb_fpga
 	cd $(BUILD) && COV_FILE=cov_crypto_pipe.dat ./crypto_pipe_tb
 	cd $(BUILD) && COV_FILE=nocov_crypto_pipe_fpga.dat ./crypto_pipe_tb_fpga
 
+## ---- The hard circuits of the planned out-of-order core (#187) ------------
+# One testbench per circuit, built once per size. `make ooo` runs all.
+OOO_RTL := $(ROOT)/rtl/ooo
+OOO_FILES_iq := slop_ooo_count.sv slop_ooo_iq.sv slop_ooo_iq_top.sv
+OOO_2 := LANES=2 TAG_W=6 BRANCHES=8
+OOO_3 := LANES=3 TAG_W=7 BRANCHES=12
+OOO_4 := LANES=4 TAG_W=7 BRANCHES=12
+OOO_iq_2_8    := $(OOO_2) PAIRS=1 ENTRIES=8 BR_PICKS=1 WAKES=2
+OOO_iq_2_12   := $(OOO_2) PAIRS=1 ENTRIES=12 BR_PICKS=1 WAKES=2
+OOO_iq_3_12   := $(OOO_3) PAIRS=1 ENTRIES=12 BR_PICKS=1 WAKES=3
+OOO_iq_3_16   := $(OOO_3) PAIRS=1 ENTRIES=16 BR_PICKS=1 WAKES=3
+OOO_iq_4_12   := $(OOO_4) PAIRS=1 ENTRIES=12 BR_PICKS=2 WAKES=3
+OOO_iq_4_16   := $(OOO_4) PAIRS=1 ENTRIES=16 BR_PICKS=2 WAKES=3
+OOO_iq_2x2_6  := LANES=2 TAG_W=7 BRANCHES=12 PAIRS=2 ENTRIES=6 BR_PICKS=1 WAKES=3
+OOO_iq_2x2_8  := LANES=2 TAG_W=7 BRANCHES=12 PAIRS=2 ENTRIES=8 BR_PICKS=1 WAKES=3
+OOO_SIZES := iq_2_8 iq_2_12 iq_3_12 iq_3_16 iq_4_12 iq_4_16 iq_2x2_6 iq_2x2_8
+
+# $(1): size, $(2): circuit
+define OOO_RULE
+$(BUILD)/ooo_$(1)_tb: $(ROOT)/tb/cpp/ooo_$(2)_tb.cpp $(ROOT)/tb/cpp/ooo_tb.h \
+                      $(addprefix $(OOO_RTL)/,$(OOO_FILES_$(2))) | $(BUILD) $(OBJ)
+	$(VERILATOR) $(VFLAGS) $(OBJ)/ooo_$(1) --top-module slop_ooo_$(2)_top \
+	  $(addprefix -G,$(OOO_$(1))) -CFLAGS "$(addprefix -D,$(OOO_$(1)))" \
+	  -o $(abspath $(BUILD)/ooo_$(1)_tb) $(addprefix $(OOO_RTL)/,$(OOO_FILES_$(2))) \
+	  $(abspath $(ROOT)/tb/cpp/ooo_$(2)_tb.cpp)
+ooo_$(1): $(BUILD)/ooo_$(1)_tb
+	cd $(BUILD) && COV_FILE=nocov_ooo_$(1).dat ./ooo_$(1)_tb
+ooo-lint_$(1):
+	$(VERILATOR) --lint-only -Wall -Wno-DECLFILENAME --top-module slop_ooo_$(2)_top \
+	  $(addprefix -G,$(OOO_$(1))) $(addprefix $(OOO_RTL)/,$(OOO_FILES_$(2)))
+endef
+$(foreach s,$(OOO_SIZES),$(eval $(call OOO_RULE,$(s),$(firstword $(subst _, ,$(s))))))
+ooo: $(addprefix ooo_,$(OOO_SIZES))
+ooo-lint: $(addprefix ooo-lint_,$(OOO_SIZES))
+.PHONY: ooo ooo-lint
+all: ooo
+
 ## ---- RVC decompressor unit test --------------------------------------------
 $(BUILD)/rvc_tb: $(ROOT)/tb/cpp/rvc_tb.cpp $(RTL)/slop_rvc.sv | $(BUILD) $(OBJ)
 	$(VERILATOR) $(VFLAGS) $(OBJ)/rvc --top-module slop_rvc \
