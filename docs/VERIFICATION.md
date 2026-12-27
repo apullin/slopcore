@@ -16,6 +16,7 @@ the gates are listed in [`../AGENTS.md`](../AGENTS.md) (`make test`,
 | **Formal proofs** | single units, for every input and any length of time | `make -C sim formal` (this page); CI `.github/workflows/formal.yml` when one of them changes |
 | TestFloat | the FPU against SoftFloat | `scripts/testfloat_fpu_vectors.sh` |
 | **riscv-dv vs Spike** | random programs; every retired instruction compared with Spike | `make -C sim riscv-dv` (this page); nightly/manual CI `.github/workflows/riscv-dv.yml` |
+| **Random programs that fill the window** | the same instructions retire on three builds of the core and on Spike | `make -C sim random-programs` (this page); every pull request, and nightly with Spike |
 
 ## Full regression
 
@@ -660,3 +661,63 @@ Findings:
   cause/epc/tval/status and it reads every test PTE back).
 - CI: the workflow has not run on GitHub yet (`workflow_dispatch` needs
   it on the default branch); its steps were replayed on sigil-verify.
+
+## Random programs that fill the window
+
+riscv-dv tests each instruction in many ways, but seldom builds the
+situations in which an out-of-order core goes wrong (#193): these take
+several instructions at the right distance.
+[`tools/random-programs`](../tools/random-programs/generate.cpp) puts its
+programs together from blocks made for one situation each: long chains of
+dependent instructions, wrong guesses inside wrong guesses, loads and stores
+of all sizes in the same 64 bytes, divides next to short instructions,
+traps, interrupts, CSR writes and FENCE.I with a lot of unfinished work
+before them, and code that a store changes.
+
+```sh
+make -C sim random-programs                    # seeds 1-20, two programs each
+make -C sim random-programs SEEDS=7            # one seed again, SEEDS=100-199 for more
+make -C sim random-programs SPIKE=~/opt/spike/bin/spike    # compare with Spike too
+```
+
+Each seed gives two programs. The first is compared with Spike too. The
+second one reads and writes a test device that counts accesses, and gets
+timer interrupts at any time; Spike has neither. All builds must retire the
+same instructions with the same results, stores and traps: the default core,
+the one with a single lane and the FPGA version. If a program fails, the
+first difference is printed and its files stay in `build/random-programs`.
+
+**A program that misses the hard situations proves nothing.** So the core
+model ([CORE_MODEL.md](CORE_MODEL.md)) replays every trace as the planned
+core with two lanes and 32 instructions in flight, and the run prints how
+often each situation came up. It fails if one never did.
+
+Every pull request runs seeds 1-20. The nightly run (`riscv-dv.yml`) takes
+100 seeds that never change and 100 new ones, with Spike.
+
+## What the out-of-order core must promise
+
+The checks above see a mistake only when a wrong result retires. These
+promises are checked in every cycle of every simulation instead, and name
+the block that broke them. Each block of the core (#185) brings its own, as
+assertions in its own file, and those marked "proof" also in `tb/formal`.
+None of this exists yet; each ticket ticks off its rows.
+
+| Promise | Where | Also proven |
+|---|---|---|
+| Instructions retire in program order, each once, and none that a wrong guess or a trap has removed | reorder buffer (#188) | yes |
+| An instruction retires only when it is done, and nothing younger than a trap retires with it | reorder buffer (#188) | yes |
+| Every physical register is in exactly one place: it belongs to a name, waits to be freed, or is free. Also in the cycle of a wrong guess or a trap | rename (#189) | yes |
+| After a wrong guess or a trap, each name stands for the register of its last writer that is left | rename (#189) | yes |
+| No register is written twice before it is given out again, and none is read before it is written | register file (#189) | no |
+| An instruction in a queue leaves it once: started or removed, never both, never neither | each issue queue (#190) | yes |
+| Only instructions with all operands start, the oldest first where the queue says so | each issue queue (#190) | yes |
+| No queue takes an instruction when it is full | each queue (#188, #190, #191) | yes |
+| A load gets each byte from the youngest older store that writes it, else from the cache | load and store queue (#191) | yes, with few entries |
+| A store reaches the cache only after it retired, in program order | store queue (#191) | yes |
+| A device sees an access only from an instruction that nothing older can remove any more, exactly once, in program order. Fetch obeys the same rule | uncached port to the bus (#191) | no |
+| CSRs, `fflags`, `instret`, the LR reservation and the A and D bits of page tables change only for instructions that retire | each writer (#192) | no |
+| Something retires at least every 100,000 cycles, unless the core sleeps in WFI | reorder buffer (#188) | no |
+
+A new block is ready when bugs planted in it are found: by its proof, by its
+assertions, or by the random programs.

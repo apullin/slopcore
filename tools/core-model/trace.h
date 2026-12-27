@@ -77,8 +77,8 @@ int DivCycles(uint32_t insn, uint64_t a, uint64_t b);
 // Simulator text (+slop_trace) on `in` to a trace file on `out`: skips
 // `skip` instructions, then keeps `count` (0: all). `names` are those of
 // the regions, separated by spaces, and go into the first line of the file.
-// Returns false on a trace whose store addresses disagree with the decoder.
-bool Pack(FILE* in, FILE* out, const std::string& names, uint64_t skip, uint64_t count);
+// Returns how many it kept, 0 if the decoder disagrees with a store's address.
+uint64_t Pack(FILE* in, FILE* out, const std::string& names, uint64_t skip, uint64_t count);
 
 // Reads a trace file (.gz through gzip). Without perf markers there is one
 // region, which starts after a quarter of the trace.

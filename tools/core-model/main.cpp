@@ -150,7 +150,9 @@ int main(int argc, char** argv) {
     }
     for (char& c : names)
       if (c == ',') c = ' ';
-    return Pack(stdin, stdout, names, skip, count) ? 0 : 1;
+    const uint64_t kept = Pack(stdin, stdout, names, skip, count);
+    std::fprintf(stderr, "pack: %" PRIu64 " instructions kept\n", kept);
+    return kept ? 0 : 1;
   }
 
   if (args[0] == "cut") {

@@ -132,6 +132,8 @@ Result RunOoo(const Trace& t, const OooConfig& cfg) {
   const size_t n = in.size();
   Result r;
   r.retire.assign(n, 0);
+  r.rename = r.done = r.retire;
+  r.guessed_wrong.assign(n, false);
 
   Predictor pred = MakePredictor(cfg.pred);
   std::vector<Guess> guess(n);
@@ -182,6 +184,8 @@ Result RunOoo(const Trace& t, const OooConfig& cfg) {
       if (x.cls == kCsr && x.insn >> 20 == 0x180) asid = x.aux >> 44 & 0xffff;
       Train(&pred, x, guess[i]);
       r.retire[i] = now;
+      r.done[i] = at(i).done;
+      r.guessed_wrong[i] = guess[i].wrong;
       CountEvents(t, i, &region, mem.seen, &r);
       retired++;
       if (waits_for == i) {  // xRET and the like, or a trap behind it
@@ -322,6 +326,7 @@ Result RunOoo(const Trace& t, const OooConfig& cfg) {
       }
       Entry& e = at(i);
       e = Entry();
+      r.rename[i] = now;
       const uint8_t reads[2] = {x.rs1, x.rs2};
       for (int s = 0; s < 2; s++) {
         size_t from = reads[s] ? writer[reads[s]] : kNone;
