@@ -1,359 +1,444 @@
-// slop_ooo_iq, the integer queue of the planned out-of-order core: every
-// instruction that goes in leaves once, unless a wrong guess drops it; not
-// before its operands are there; and the oldest ready ones go first.
+// slop_ooo_iq, the ALU queues of the planned out-of-order core: every
+// instruction that goes in leaves once, started or removed by a flush; not
+// before its operands are there; and in each queue the oldest one that has
+// them goes first. And what the other queues hear is right: an operand that
+// waits for what wait_o says is ready when its register is there, not
+// earlier and not later.
 //
-// Two instructions, any two, are watched. They carry a mark in the data that
-// the queue hands through: A, and a younger one B. Whatever is shown for A
-// holds for every instruction, because the solver may choose any as A.
-// The operands of A are reg_n[0] and reg_n[1], chosen freely during the
-// first reset, so that their owners can be followed from then on.
+// Watched are two instructions, any two of the same queue, and one operand,
+// any one of any instruction: A, a younger B, and O. Whatever is shown for
+// them holds for all, because the solver may choose them as it likes. A reads
+// the registers regs[0] and regs[1], and O reads regs[0]; these are chosen
+// during the first reset, so that they can be followed from then on.
 //
-// Assumptions, all on inputs, as the rename stage and the units outside
-// keep them:
-//   - a group comes only when room_o was set
-//   - the mask of an instruction is the set of open branches before it; only
-//     open ones are resolved or flushed, one flush at a time, and not a
-//     branch that is resolved in the same cycle
-//   - a new destination is given out once, and not while A waits to read it
-//     or its last owner is still on its way
-//   - A does not read a register whose owner was dropped before it wrote it
-// Results may be announced at any time (wake_dst_i): the queue believes them.
+// Assumptions, all on inputs, as rename and the load pipe keep them:
+//   - at most one instruction for each queue, and only if it has a place free,
+//     counted from places_o; branches only in lane 0
+//   - a register is given out only when its last owner is done, once, and not
+//     while A or O still waits to read it; nothing is announced for it in this
+//     very cycle
+//   - `pair` and the bank of an operand are right
+//   - ALU instructions neither read nor write f registers; the third operand
+//     is one; and x0 is never read or written
+// Results may be announced at any time, and came_i may say anything: the
+// queues believe them.
 `default_nettype none
-module fv_ooo_iq #(
-    parameter int LANES    = 2,
-    parameter int ENTRIES  = 6,
-    parameter int TAG_W    = 3,
-    parameter int BRANCHES = 2,
-    parameter int BR_PICKS = 1,
-    parameter int WAKES    = 1
+module fv_ooo_iq
+  import slop_ooo_pkg::*;
+#(
+    parameter bit BETS = 1'b0
 ) (
     input wire                              clk_i,
     input wire                              rst_ni,
-    input wire [LANES-1:0]                  valid_i,
-    input wire [LANES-1:0]                  branch_i,
-    input wire [LANES-1:0][1:0][TAG_W-1:0]  src_i,
-    input wire [LANES-1:0][TAG_W-1:0]       dst_i,
-    input wire [LANES-1:0]                  open_i,     // this lane opens a branch
-    input wire [LANES-1:0][BRANCHES-1:0]    open_bit_i, // with this bit
-    input wire [LANES-1:0][TAG_W-1:0]       away_dst_i, // this lane's result comes from outside
-    input wire [WAKES-1:0][TAG_W-1:0]       wake_dst_i,
-    input wire [BRANCHES-1:0]               resolve_i,
-    input wire [BRANCHES-1:0]               flush_i,
-    input wire [LANES-1:0]                  pick_a_i,   // watch this one as A
-    input wire [LANES-1:0]                  pick_b_i,
-    input wire [1:0][TAG_W-1:0]             reg_n_i
+    input wire uop_t [NUM_LANES-1:0]        uop_i,
+    input wire wake_t                       wake_i,
+    input wire pause_t                      pause_i,
+    input wire flush_t                      flush_i,
+    input wire [NUM_LANES-1:0]              came_i,
+    input wire [NUM_LANES-1:0]              pick_a_i,    // watch this one as A
+    input wire [NUM_LANES-1:0]              pick_b_i,
+    input wire [NUM_LANES-1:0][2:0]         pick_o_i,
+    input wire [1:0][REG_W:0]               regs_i       // {fp, tag}
 );
-  logic                  started = 1'b0;   // the first reset is over
-  logic [1:0][TAG_W-1:0] reg_n;
+  typedef logic [NUM_LANES-1:0][ALUQ-1:0] spots_t;
+  typedef logic [REG_W:0] name_t;                        // {fp, tag}
+
+  logic        started = 1'b0;                           // the first reset is over
+  name_t [1:0] regs;
   always_ff @(posedge clk_i) begin
     started <= started || !rst_ni;
-    if (!started) reg_n <= reg_n_i;
+    if (!started) regs <= regs_i;
   end
+  always_comb m_regs: assume ((regs_i[0] != '0) && (regs_i[1] != '0));
 
-  logic                             room;
-  logic [LANES-1:0]                 ins_valid, out_valid, out_branch;
-  logic [LANES-1:0][BRANCHES-1:0]   ins_mask, out_mask;
-  logic [LANES-1:0][1:0]            ins_data, out_data;   // {B, A}
-  logic [LANES-1:0][1:0][TAG_W-1:0] out_src;
-  logic [LANES-1:0][TAG_W-1:0]      out_dst;
-  slop_ooo_iq #(
-      .LANES(LANES), .ENTRIES(ENTRIES), .TAG_W(TAG_W), .BRANCHES(BRANCHES), .BR_PICKS(BR_PICKS),
-      .AWAY(LANES), .WAKES(WAKES), .DATA_W(2)
-  ) dut (
-      .clk_i, .rst_ni, .ins_valid_i(ins_valid), .ins_branch_i(branch_i), .ins_src_i(src_i),
-      .ins_dst_i(dst_i), .ins_mask_i(ins_mask), .ins_data_i(ins_data), .away_dst_i, .wake_dst_i,
-      .resolve_i, .flush_i, .room_o(room), .pick_valid_o(out_valid), .pick_branch_o(out_branch),
-      .pick_src_o(out_src), .pick_dst_o(out_dst), .pick_mask_o(out_mask), .pick_data_o(out_data));
+  wait_t   [NUM_LANES-1:0][2:0] waits;
+  places_t                      places;
+  alu_go_t [NUM_LANES-1:0]      go;
+  slop_ooo_iq #(.BETS(BETS)) dut (
+      .clk_i, .rst_ni, .uop_i, .flush_i, .pause_i, .came_i, .wake_i, .wait_o(waits),
+      .places_o(places), .go_o(go));
+
+  // ---- What comes in ----
+  logic [NUM_LANES-1:0] alu;                             // for one of these queues
   always_comb
-    for (int l = 0; l < LANES; l++) ins_valid[l] = valid_i[l] && room && (away_dst_i[l] == '0);
+    for (int l = 0; l < NUM_LANES; l++)
+      alu[l] = uop_i[l].d.valid && (uop_i[l].d.unit inside {U_ALU, U_BRANCH});
+  function automatic name_t name(input reg_t r);
+    return {r.fp, r.tag};
+  endfunction
 
-  // ---- Open branches ----
-  logic [BRANCHES-1:0]               open_q, opened;
-  logic                              bits_free;
-  logic [BRANCHES-1:0][BRANCHES-1:0] older_q;   // [b]: the open ones before b
-  always_comb begin
-    opened = '0;
-    bits_free = 1'b1;
-    for (int l = 0; l < LANES; l++) begin
-      ins_mask[l] = open_q | opened;
-      if (open_i[l]) begin
-        bits_free &= $onehot(open_bit_i[l]) && ((open_bit_i[l] & ins_mask[l]) == '0);
-        opened |= open_bit_i[l];
-      end
-    end
-    m_bit:     assume (bits_free);
-    m_resolve: assume ((resolve_i & ~open_q) == '0);
-    m_flush:   assume (((flush_i & ~open_q) == '0) && ((flush_i & (flush_i - 1'b1)) == '0) &&
-                       ((flush_i & resolve_i) == '0));
-  end
-  always_ff @(posedge clk_i) begin
-    if (!rst_ni) begin
-      open_q <= '0;
-    end else begin
-      open_q <= (open_q | ((flush_i != '0) ? '0 : opened)) & ~resolve_i & ~flush_i;
-      for (int b = 0; b < BRANCHES; b++) begin
-        if (|(older_q[b] & flush_i)) open_q[b] <= 1'b0;
-        older_q[b] <= older_q[b] & ~resolve_i;
-        for (int l = 0; l < LANES; l++)
-          if (open_i[l] && open_bit_i[l][b]) older_q[b] <= ins_mask[l] & ~resolve_i;
-      end
-    end
-  end
+  // ---- The book ----
+  // The two registers, as of the start of this cycle.
+  logic [1:0]  there_q;                                  // whoever starts now or later finds it
+  logic [1:0]  now_q;                                    // who starts now, too, if all bets are won
+  spots_t [1:0] owner_q;                                 // an instruction in this place will write it. 0: the load pipe
+  // A and B
+  logic        a_q, b_q;                                 // in the queue
+  logic        a_was_q, b_was_q;                         // went in once
+  spots_t      a_at_q, b_at_q;                           // their places
+  logic [NUM_LANES-1:0] a_queue_q;
+  logic [1:0]  a_used_q;                                 // A reads regs[s]
+  alu_go_t     a_go_q;                                   // what has to come out
+  logic        a_try_q, a_won_q;                         // started on a bet one cycle ago; two ago, and won
+  logic        a_out_q;                                  // started in the last cycle
+  logic        a_over_q;                                 // left or was removed, and nobody has its place yet
+  logic        a_lost_q;                                 // has lost a bet
+  // O, as another queue keeps it
+  logic        o_q;
+  wait_t       o_wait_q;
+  logic        o_now_q;                                  // ready in this cycle if all bets are won
+  // Instructions in each queue
+  logic [NUM_LANES-1:0][$clog2(ALUQ+1)-1:0] count_q;
 
-  // ---- What the queue should know, as of this cycle (now) and of the last
-  // one (last_q), whose picks are on the outputs now ----
-  typedef enum logic [1:0] {USABLE, IN_QUEUE, OUTSIDE, DROPPED} owner_e;
-  typedef struct packed {
-    logic                       a, b;      // they wait in the queue
-    logic                       a_branch;
-    logic [TAG_W-1:0]           a_dst;
-    logic [BRANCHES-1:0]        a_mask, b_mask;
-    logic                       a_was, b_was;       // they were put in once
-    owner_e [1:0]               owner;     // of the operands of A
-    logic [1:0][BRANCHES-1:0]   owner_mask;
-  } state_t;
-  typedef struct packed {                  // what came in
-    logic [LANES-1:0]               valid, branch, a, b;
-    logic [LANES-1:0][TAG_W-1:0]    dst;
-    logic [LANES-1:0][BRANCHES-1:0] mask;
-    logic [LANES-1:0][TAG_W-1:0]    away;
-    logic [WAKES-1:0][TAG_W-1:0]    wake;
-    logic [BRANCHES-1:0]            resolve, flush;
-  } event_t;
-  state_t last_q, now;
-  event_t ev_q, ev;
-  logic [LANES-1:0] out_a, out_b;
+  logic [NUM_LANES-1:0]      mark_a, mark_b;
+  logic [NUM_LANES-1:0][2:0] mark_o;
   always_comb begin
-    now = last_q;
-    for (int l = 0; l < LANES; l++) begin
-      out_a[l] = out_valid[l] && out_data[l][0];
-      out_b[l] = out_valid[l] && out_data[l][1];
-    end
-    if (|out_a || |(last_q.a_mask & ev_q.flush)) now.a = 1'b0;
-    if (|out_b || |(last_q.b_mask & ev_q.flush)) now.b = 1'b0;
-    for (int l = 0; l < LANES; l++) begin
-      if (ev_q.a[l]) begin
-        now.a = ev_q.flush == '0;
-        now.a_was = 1'b1;
-        now.a_branch = ev_q.branch[l];
-        now.a_dst = ev_q.dst[l];
-        now.a_mask = ev_q.mask[l];
-      end
-      if (ev_q.b[l]) begin
-        now.b = ev_q.flush == '0;
-        now.b_was = 1'b1;
-        now.b_mask = ev_q.mask[l];
-      end
-    end
-    now.a_mask &= ~ev_q.resolve;
-    now.b_mask &= ~ev_q.resolve;
-    for (int s = 0; s < 2; s++) begin
-      for (int l = 0; l < LANES; l++)
-        if (out_valid[l] && (out_dst[l] == reg_n[s]) && (last_q.owner[s] == IN_QUEUE))
-          now.owner[s] = USABLE;
-      for (int w = 0; w < WAKES; w++)
-        if ((ev_q.wake[w] == reg_n[s]) && (last_q.owner[s] == OUTSIDE)) now.owner[s] = USABLE;
-      if ((now.owner[s] != USABLE) && |(last_q.owner_mask[s] & ev_q.flush)) now.owner[s] = DROPPED;
-      for (int l = 0; l < LANES; l++)
-        if ((ev_q.valid[l] && (ev_q.dst[l] == reg_n[s])) || (ev_q.away[l] == reg_n[s])) begin
-          now.owner[s] = (ev_q.flush != '0) ? DROPPED : ev_q.valid[l] ? IN_QUEUE : OUTSIDE;
-          now.owner_mask[s] = ev_q.mask[l];
-        end
-      now.owner_mask[s] &= ~ev_q.resolve;
-      if (reg_n[s] == '0) now.owner[s] = USABLE;
-    end
-  end
-
-  // ---- The marks, and the rules for the registers ----
-  logic [LANES-1:0] mark_a, mark_b;
-  logic             a_reads, given_once, given_free;
-  always_comb begin
-    logic a_seen, b_seen;
-    a_seen = now.a_was;
-    b_seen = now.b_was;
-    for (int l = 0; l < LANES; l++) begin
-      mark_b[l] = ins_valid[l] && pick_b_i[l] && a_seen && !b_seen;
+    logic a_seen, b_seen, o_seen;
+    a_seen = a_was_q;
+    b_seen = b_was_q;
+    o_seen = o_q;
+    for (int l = 0; l < NUM_LANES; l++) begin
+      mark_b[l] = alu[l] && pick_b_i[l] && a_was_q && a_q && !b_seen && a_queue_q[uop_i[l].lane[0]];
       b_seen |= mark_b[l];
-      mark_a[l] = ins_valid[l] && pick_a_i[l] && !a_seen && (src_i[l] == reg_n);
+      mark_a[l] = alu[l] && pick_a_i[l] && !a_seen;
+      for (int s = 0; s < 2; s++)
+        if (uop_i[l].src[s].used && (name(uop_i[l].src[s].from) != regs[s])) mark_a[l] = 1'b0;
       a_seen |= mark_a[l];
-      ins_data[l] = {mark_b[l], mark_a[l]};
+      for (int s = 0; s < 3; s++) begin
+        mark_o[l][s] = uop_i[l].d.valid && uop_i[l].src[s].used && pick_o_i[l][s] && !o_seen &&
+                       (name(uop_i[l].src[s].from) == regs[0]);
+        o_seen |= mark_o[l][s];
+      end
     end
-    a_reads = 1'b1;
-    given_once = 1'b1;
-    given_free = 1'b1;
+  end
+
+  // ---- Assumptions ----
+  logic ok_room, ok_kind, ok_given, ok_source, ok_wake;
+  logic  [NUM_LANES-1:0][1:0] writes;                    // lane l writes regs[k]
+  logic  [NUM_LANES-1:0][1:0] pair;                      // a lane before l does
+  bank_t [NUM_LANES-1:0][1:0] maker;                     // who makes regs[k] for the reader in lane l
+  always_comb
+    for (int l = 0; l < NUM_LANES; l++)
+      for (int k = 0; k < 2; k++) begin
+        writes[l][k] = uop_i[l].d.valid && uop_i[l].d.writes && (name(uop_i[l].dst) == regs[k]);
+        pair[l][k] = 1'b0;
+        maker[l][k] = BANK_W'(BANK_L);
+        for (int q = 0; q < NUM_LANES; q++) if (owner_q[k][q] != '0) maker[l][k] = BANK_W'(q);
+        for (int m = 0; m < l; m++)
+          if (uop_i[m].d.valid && uop_i[m].d.writes && (name(uop_i[m].dst) == regs[k])) begin
+            pair[l][k] = 1'b1;
+            maker[l][k] = uop_i[m].dst.bank;
+          end
+      end
+  always_comb begin
+    logic [NUM_LANES-1:0] taken;
+    ok_room = 1'b1;
+    ok_kind = 1'b1;
+    ok_given = 1'b1;
+    ok_source = 1'b1;
+    ok_wake = 1'b1;
+    taken = '0;
+    for (int l = 0; l < NUM_LANES; l++) begin
+      if (uop_i[l].d.valid) begin
+        if (alu[l]) begin
+          ok_room &= (uop_i[l].lane < BANK_W'(NUM_LANES)) && !taken[uop_i[l].lane[0]] &&
+                     (count_q[uop_i[l].lane[0]] < ALUQ);
+          taken[uop_i[l].lane[0]] = 1'b1;
+          ok_kind &= ((uop_i[l].d.unit != U_BRANCH) || (uop_i[l].lane == '0)) && !uop_i[l].dst.fp &&
+                     !uop_i[l].src[0].from.fp && !uop_i[l].src[1].from.fp && !uop_i[l].src[2].used;
+        end
+        if (uop_i[l].d.writes)
+          ok_kind &= (uop_i[l].dst.bank == (alu[l] ? uop_i[l].lane : BANK_W'(BANK_L))) &&
+                     (name(uop_i[l].dst) != '0);
+        if (uop_i[l].src[2].used) ok_kind &= uop_i[l].src[2].from.fp;
+      end
+      // Given out: the last owner is done, and nobody waits for it.
+      for (int k = 0; k < 2; k++)
+        if (writes[l][k]) begin
+          ok_given &= there_q[k] && !(a_q && a_used_q[k]) && !((k == 0) && o_q);
+          for (int m = 0; m < l; m++) ok_given &= !writes[m][k];
+          for (int m = 0; m <= l; m++) begin
+            ok_given &= !(mark_a[m] && uop_i[m].src[k].used);
+            if (k == 0) ok_given &= mark_o[m] == '0;
+          end
+          ok_wake &= !(wake_i.sure && ({wake_i.sure_fp, wake_i.sure_tag} == regs[k])) &&
+                     !(wake_i.bet && ({wake_i.bet_fp, wake_i.bet_tag} == regs[k]));
+        end
+      // The operands of A and O: who makes them.
+      for (int s = 0; s < 3; s++)
+        for (int k = 0; k < 2; k++)
+          if ((mark_a[l] && (s == k) && uop_i[l].src[s].used) || (mark_o[l][s] && (k == 0)))
+            ok_source &= (uop_i[l].src[s].pair == pair[l][k]) &&
+                         ((!pair[l][k] && there_q[k]) || (uop_i[l].src[s].from.bank == maker[l][k]));
+    end
+    if (!flush_i.valid) begin
+      m_room:   assume (ok_room);
+      m_kind:   assume (ok_kind);
+      m_given:  assume (ok_given);
+      m_source: assume (ok_source);
+      m_wake:   assume (ok_wake);
+    end
+  end
+
+  // ---- The next page of the book ----
+  // Where the one of lane l goes. The queue decides; it only has to be free.
+  spots_t [NUM_LANES-1:0] at;
+  always_comb begin
+    at = '0;
+    for (int l = 0; l < NUM_LANES; l++)
+      for (int q = 0; q < NUM_LANES; q++)
+        if (alu[l] && (uop_i[l].lane == BANK_W'(q))) at[l][q] = dut.fresh[q];
+  end
+  logic a_ready, a_safe, a_paused, a_start, a_gone;
+  always_comb begin
+    a_ready = a_q && !a_try_q && !a_won_q;
+    a_safe = 1'b1;
     for (int s = 0; s < 2; s++) begin
-      logic given, read;                   // by the lanes up to this one
-      given = 1'b0;
-      read = 1'b0;
-      for (int l = 0; l < LANES; l++) begin
-        read |= mark_a[l];
-        if (mark_a[l]) a_reads &= given || (now.owner[s] != DROPPED);
-        if (((ins_valid[l] && (dst_i[l] == reg_n[s])) || (away_dst_i[l] == reg_n[s])) &&
-            (reg_n[s] != '0)) begin
-          given_once &= !given && !read;
-          given = 1'b1;
+      a_ready &= !a_used_q[s] || there_q[s] || now_q[s];
+      a_safe &= !BETS || !a_used_q[s] || there_q[s];
+    end
+    a_paused = pause_i.alu && a_queue_q[NUM_LANES-1];
+    a_start = a_q && ((places.started & a_at_q) != '0);
+    a_gone = a_q && ((places.gone & a_at_q) != '0);
+  end
+  function automatic spots_t queue_of(input logic [NUM_LANES-1:0] queues);
+    for (int q = 0; q < NUM_LANES; q++) queue_of[q] = {ALUQ{queues[q]}};
+  endfunction
+  always_ff @(posedge clk_i) begin
+    if (!rst_ni || flush_i.valid) begin
+      there_q <= '1;
+      now_q <= '0;
+      owner_q <= '0;
+      a_q <= 1'b0;
+      b_q <= 1'b0;
+      a_try_q <= 1'b0;
+      a_won_q <= 1'b0;
+      a_out_q <= 1'b0;
+      o_q <= 1'b0;
+      count_q <= '0;
+      if (!rst_ni) begin
+        a_was_q <= 1'b0;
+        b_was_q <= 1'b0;
+        a_over_q <= 1'b0;
+        a_lost_q <= 1'b0;
+      end else if (a_q) begin
+        a_over_q <= 1'b1;
+      end
+    end else begin
+      for (int k = 0; k < 2; k++) begin
+        now_q[k] <= 1'b0;
+        if (!there_q[k]) begin
+          if (owner_q[k] != '0) begin
+            if ((places.gone & owner_q[k]) != '0) there_q[k] <= 1'b1;
+            if ((places.gone & owner_q[k]) != '0) owner_q[k] <= '0;
+            now_q[k] <= (places.started & owner_q[k]) != '0;
+          end else begin
+            if (wake_i.sure && ({wake_i.sure_fp, wake_i.sure_tag} == regs[k])) there_q[k] <= 1'b1;
+            now_q[k] <= wake_i.bet && ({wake_i.bet_fp, wake_i.bet_tag} == regs[k]);
+          end
+        end
+        for (int l = 0; l < NUM_LANES; l++)
+          if (writes[l][k]) begin
+            there_q[k] <= 1'b0;
+            owner_q[k] <= at[l];
+          end
+      end
+      a_try_q <= a_start && !a_safe;
+      a_won_q <= a_try_q && ((came_i & a_queue_q) != '0);
+      a_out_q <= a_start;
+      a_lost_q <= a_lost_q || (a_try_q && ((came_i & a_queue_q) == '0));
+      if (a_gone) a_q <= 1'b0;
+      if (a_gone) a_over_q <= 1'b1;
+      for (int l = 0; l < NUM_LANES; l++) if ((at[l] & a_at_q) != '0) a_over_q <= 1'b0;
+      if ((places.gone & b_at_q) != '0) b_q <= 1'b0;
+      for (int l = 0; l < NUM_LANES; l++) begin
+        if (mark_a[l]) begin
+          a_q <= 1'b1;
+          a_was_q <= 1'b1;
+          a_at_q <= at[l];
+          for (int q = 0; q < NUM_LANES; q++) a_queue_q[q] <= uop_i[l].lane == BANK_W'(q);
+          for (int s = 0; s < 2; s++) a_used_q[s] <= uop_i[l].src[s].used;
+          a_go_q <= '{
+              valid: 1'b1, rob: uop_i[l].rob, is_branch: uop_i[l].d.unit == U_BRANCH,
+              is_jalr: uop_i[l].d.insn[2], op: uop_i[l].d.op,
+              src: {uop_i[l].src[1].used ? uop_i[l].src[1].from : reg_t'{1'b0, uop_i[l].src[1].from.bank, tag_t'(0)},
+                    uop_i[l].src[0].used ? uop_i[l].src[0].from : reg_t'{1'b0, uop_i[l].src[0].from.bank, tag_t'(0)}},
+              dst: uop_i[l].d.writes ? uop_i[l].dst.tag : tag_t'(0), use_konst: uop_i[l].d.use_konst,
+              konst: uop_i[l].d.konst, offset: uop_i[l].d.offset, target: uop_i[l].d.target,
+              taken: uop_i[l].d.taken, branch: uop_i[l].d.branch};
+        end
+        if (mark_b[l]) begin
+          b_q <= 1'b1;
+          b_was_q <= 1'b1;
+          b_at_q <= at[l];
         end
       end
-      if (given) given_free &= !now.a && (now.owner[s] inside {USABLE, DROPPED});
-    end
-    m_a_reads:    assume (a_reads);
-    m_given_once: assume (given_once);
-    m_given_free: assume (given_free);
-  end
-  always_comb begin
-    ev.valid = ins_valid;
-    ev.branch = branch_i;
-    ev.a = mark_a;
-    ev.b = mark_b;
-    ev.dst = dst_i;
-    ev.mask = ins_mask;
-    ev.away = away_dst_i;
-    ev.wake = wake_dst_i;
-    ev.resolve = resolve_i;
-    ev.flush = flush_i;
-  end
-  always_ff @(posedge clk_i) begin
-    if (!rst_ni) begin
-      last_q <= '0;
-      ev_q <= '0;
-    end else begin
-      last_q <= now;
-      ev_q <= ev;
+      if (o_q) begin
+        o_wait_q.place <= o_wait_q.place & ~places.gone;
+        if (wake_i.sure && ({wake_i.sure_fp, wake_i.sure_tag} == regs[0])) o_wait_q.load <= 1'b0;
+        o_now_q <= ((o_wait_q.place & ~(places.started | places.gone)) == '0) &&
+                   (!o_wait_q.load || (wake_i.bet && ({wake_i.bet_fp, wake_i.bet_tag} == regs[0])) ||
+                    (wake_i.sure && ({wake_i.sure_fp, wake_i.sure_tag} == regs[0])));
+        if (there_q[0]) o_q <= 1'b0;                     // it has started, or could have
+      end
+      for (int l = 0; l < NUM_LANES; l++)
+        for (int s = 0; s < 3; s++)
+          if (mark_o[l][s]) begin
+            o_q <= 1'b1;
+            o_wait_q <= waits[l][s];
+            o_now_q <= ((waits[l][s].place & ~places.started) == '0) &&
+                       (!waits[l][s].load || (wake_i.bet && ({wake_i.bet_fp, wake_i.bet_tag} == regs[0])));
+          end
+      for (int q = 0; q < NUM_LANES; q++) begin
+        logic in;
+        in = 1'b0;
+        for (int l = 0; l < NUM_LANES; l++) in |= alu[l] && (uop_i[l].lane == BANK_W'(q));
+        count_q[q] <= count_q[q] + $bits(count_q[q])'(in) -
+                      ($bits(count_q[q])'($countones(places.gone[q])));
+      end
     end
   end
 
   // ---- What must hold ----
-  localparam int CW = $clog2(LANES + 1);
-  logic          a_ready, a_flushed, b_first, same, gap;
-  logic [CW-1:0] picked, picked_branches;
+  // One label for each promise: Yosys does not take a label in a loop.
+  logic one, same, branch, place, other;
   always_comb begin
-    a_ready = last_q.a && (last_q.owner[0] == USABLE) && (last_q.owner[1] == USABLE);
-    a_flushed = |(last_q.a_mask & ev_q.flush);
-    picked = '0;
-    picked_branches = '0;
-    b_first = 1'b0;
+    one = 1'b1;
     same = 1'b1;
-    gap = 1'b0;
-    for (int l = 0; l < LANES; l++) begin
-      picked += CW'(out_valid[l]);
-      picked_branches += CW'(out_valid[l] && out_branch[l]);
-      gap |= out_valid[l] && (picked != CW'(l + 1));
-      for (int k = l; k < LANES; k++) b_first |= out_b[l] && out_a[k];
-      if (out_a[l])
-        same &= (out_src[l] == reg_n) && (out_dst[l] == last_q.a_dst) &&
-                (out_branch[l] == last_q.a_branch) &&
-                (out_mask[l] == (last_q.a_mask & ~ev_q.resolve));
+    branch = 1'b1;
+    place = 1'b1;
+    for (int q = 0; q < NUM_LANES; q++) begin
+      one &= $onehot0(places.started[q]);
+      if (a_out_q && a_queue_q[q]) begin
+        same &= go[q].valid && (go[q].rob == a_go_q.rob) && (go[q].op == a_go_q.op) &&
+                (go[q].src == a_go_q.src) && (go[q].dst == a_go_q.dst) &&
+                (go[q].use_konst == a_go_q.use_konst) && (go[q].konst == a_go_q.konst);
+        if (q == 0) branch &= go[q] == a_go_q;
+      end
     end
+    // Nobody gets the place of A while A is in it.
+    for (int l = 0; l < NUM_LANES; l++)
+      if (alu[l] && !flush_i.valid) place &= $onehot(at[l]) && (!a_q || ((at[l] & a_at_q) == '0));
+    other = (places.started & queue_of(a_queue_q)) != '0;
   end
+  logic held;                                            // A has all it needs, and stays
+  assign held = a_ready && !a_paused && !a_start;
   always_comb if (started && rst_ni) begin
-    if (|out_a) begin
-      a_once:    assert (last_q.a && $onehot(out_a) && !a_flushed);
-      a_not_yet: assert (a_ready);
-      a_same:    assert (same);
-    end
-    a_lanes:    assert (!gap && !b_first);
-    a_branches: assert (picked_branches <= CW'(BR_PICKS));
-    // A is ready and stays behind: only for older ones, never for B.
-    if (a_ready && !(|out_a) && !a_flushed) begin
-      a_starts: assert ((picked == CW'(LANES)) ||
-                        (last_q.a_branch && (picked_branches == CW'(BR_PICKS))));
-      a_oldest: assert (!(|out_b) || (last_q.a_branch && !(|(out_b & out_branch)) &&
-                                      (picked_branches == CW'(BR_PICKS))));
-    end
+    a_one:     assert (one);
+    a_same:    assert (same);
+    a_branch:  assert (branch);
+    a_place:   assert (place);
+    a_once:    assert (!a_over_q || (((places.started | places.gone) & a_at_q) == '0));
+    a_not_yet: assert (!a_start || (a_ready && !a_paused));
+    a_leaves:  assert (a_gone == ((a_start && a_safe) || a_won_q));
+    // Only for an older one, so not for B.
+    a_starts:  assert (!held || other);
+    a_oldest:  assert (!held || !b_q || ((places.started & b_at_q) == '0));
+    a_there:   assert (!o_q || ((o_wait_q == '0) == there_q[0]));
+    a_now:     assert (!o_q || (o_now_q == (there_q[0] || now_q[0])));
   end
 
-  // ---- How the queue keeps it, for the induction ----
-  // Not promises to the outside: they tie the entries of the queue to what
-  // was followed above. They are proven like the rest.
-  logic [ENTRIES-1:0]      at_a, at_b, ready;
-  logic [1:0][ENTRIES-1:0] at_reg;       // who writes the operands of A
-  logic                    order, masks, kinds, a_entry, b_entry, owners, closed;
-  assign ready = dut.ready_q | dut.ready_br_q;
-  always_comb
-    for (int i = 0; i < ENTRIES; i++) begin
-      at_a[i] = dut.valid_q[i] && dut.data_q[i][0];
-      at_b[i] = dut.valid_q[i] && dut.data_q[i][1];
-      for (int s = 0; s < 2; s++) at_reg[s][i] = dut.valid_q[i] && (dut.dst_q[i] == reg_n[s]);
-    end
-  always_comb begin
-    order = 1'b1;
-    masks = 1'b1;
-    kinds = (ready & ~dut.valid_q) == '0;
-    a_entry = 1'b1;
-    b_entry = 1'b1;
-    for (int i = 0; i < ENTRIES; i++) begin
-      kinds &= !(dut.ready_q[i] && dut.branch_q[i]) && !(dut.ready_br_q[i] && !dut.branch_q[i]);
-      // Of two entries one is older; and that is an order.
-      for (int j = 0; j < ENTRIES; j++)
-        if ((i != j) && dut.valid_q[i] && dut.valid_q[j]) begin
-          order &= dut.older_q[i][j] != dut.older_q[j][i];
-          if (dut.older_q[i][j]) masks &= (dut.mask_q[j] & ~dut.mask_q[i]) == '0;
-          for (int k = 0; k < ENTRIES; k++)
-            if (dut.valid_q[k] && dut.older_q[i][j] && dut.older_q[j][k])
-              order &= dut.older_q[i][k];
+  // ---- How the queues keep it, for the induction ----
+  // Not promises to the outside: they tie the inside of the queues to the
+  // book. They are proven like the rest.
+  spots_t                              trying, winning;  // BETS: g_bets.try_q and won_q
+  spots_t [NUM_LANES-1:0][ALUQ-1:0][1:0] view;
+  assign view = dut.view;
+  if (BETS) begin : g_bets
+    assign trying = dut.g_bets.try_q;
+    assign winning = dut.g_bets.won_q;
+  end else begin : g_no_bets
+    assign trying = '0;
+    assign winning = '0;
+  end
+  logic [NUM_LANES-1:0] ram_a, picked_a;                 // the RAM has what has to come out, and reads it
+  for (genvar q = 0; q < NUM_LANES; q++) begin : g_ram
+    always_comb begin
+      alu_go_t got;
+      got = '0;
+      picked_a[q] = 1'b0;
+      for (int i = 0; i < ALUQ; i++)
+        if (a_at_q[q][i]) begin
+          got = dut.g_go[q].ram[i];
+          picked_a[q] = dut.g_go[q].valid && (dut.g_go[q].at_q == $clog2(ALUQ)'(i));
         end
-      if (dut.valid_q[i]) begin
-        order &= !dut.older_q[i][i];
-        masks &= (dut.mask_q[i] & ~open_q) == '0;
-        for (int b = 0; b < BRANCHES; b++)
-          if (dut.mask_q[i][b]) masks &= (older_q[b] & ~dut.mask_q[i]) == '0;
-      end
-      if (at_a[i]) begin
-        a_entry &= (dut.src_q[i] == reg_n) && (dut.dst_q[i] == now.a_dst) &&
-                   (dut.branch_q[i] == now.a_branch) && (dut.mask_q[i] == now.a_mask) &&
-                   (ready[i] == ((now.owner[0] == USABLE) && (now.owner[1] == USABLE)));
-        for (int s = 0; s < 2; s++) begin
-          a_entry &= (dut.waits_q[i][s] == ((now.owner[s] == IN_QUEUE) ? at_reg[s] : '0)) &&
-                     (dut.out_q[i][s] == (now.owner[s] == OUTSIDE)) &&
-                     (now.owner[s] != DROPPED) &&
-                     ((now.owner[s] == USABLE) || ((now.owner_mask[s] & ~now.a_mask) == '0));
-        end
-      end
-      if (at_b[i]) begin
-        b_entry &= dut.mask_q[i] == now.b_mask;
-        for (int j = 0; j < ENTRIES; j++) if (at_a[j]) b_entry &= dut.older_q[i][j];
-      end
+      ram_a[q] = got == a_go_q;
     end
   end
+  function automatic logic is_before(input int q, input int i, input int j);
+    return (i < j) ? dut.before_q[q][i][j] : !dut.before_q[q][j][i];
+  endfunction
+  logic order, counts, a_entry, a_spot, b_spot, o_waits;
+  logic [1:0] owners;
+  logic [1:0] a_open, a_load;                            // A waits for regs[s]; for the load pipe
   always_comb begin
-    owners = !dut.busy_q[0];
     for (int s = 0; s < 2; s++) begin
-      if (reg_n[s] != '0) begin
-        owners &= (now.owner[s] == IN_QUEUE) ? $onehot(at_reg[s]) : (at_reg[s] == '0);
-        if (now.owner[s] != DROPPED)
-          owners &= dut.busy_q[reg_n[s]] == (now.owner[s] == OUTSIDE);
-        for (int i = 0; i < ENTRIES; i++)
-          if (at_reg[s][i]) owners &= dut.mask_q[i] == now.owner_mask[s];
-        if (now.owner[s] inside {IN_QUEUE, OUTSIDE}) begin
-          owners &= (now.owner_mask[s] & ~open_q) == '0;
-          for (int b = 0; b < BRANCHES; b++)
-            if (now.owner_mask[s][b]) owners &= (older_q[b] & ~now.owner_mask[s]) == '0;
+      a_open[s] = a_used_q[s] && !there_q[s];
+      a_load[s] = a_open[s] && (owner_q[s] == '0);
+    end
+    order = 1'b1;
+    counts = (((trying | winning) & ~dut.valid_q) == '0) && ((trying & winning) == '0);
+    a_entry = $onehot(a_at_q) && ((a_at_q & ~dut.valid_q) == '0);
+    a_spot = $onehot(a_queue_q);
+    b_spot = $onehot(b_at_q) && ((b_at_q & ~dut.valid_q) == '0);
+    for (int q = 0; q < NUM_LANES; q++) begin
+      counts &= count_q[q] == $bits(count_q[q])'($countones(dut.valid_q[q]));
+      a_spot &= a_queue_q[q] == (a_at_q[q] != '0);
+      for (int i = 0; i < ALUQ; i++) begin
+        // Of three in a queue: an order.
+        for (int j = 0; j < ALUQ; j++)
+          for (int k = 0; k < ALUQ; k++)
+            if ((i != j) && (j != k) && (i != k) && dut.valid_q[q][i] && dut.valid_q[q][j] &&
+                dut.valid_q[q][k] && is_before(q, i, j) && is_before(q, j, k))
+              order &= is_before(q, i, k);
+        if (a_at_q[q][i]) begin
+          a_entry &= (dut.dst_q[q][i] == a_go_q.dst) && (trying[q][i] == a_try_q) && (winning[q][i] == a_won_q);
+          for (int s = 0; s < 2; s++)
+            a_entry &= (dut.src_q[q][i][s] == (a_used_q[s] ? regs[s][REG_W-1:0] : '0)) &&
+                       !(a_used_q[s] && regs[s][REG_W]) &&
+                       (dut.waits_q[q][i][s] == (a_open[s] ? owner_q[s] : '0)) &&
+                       (view[q][i][s] == ((a_open[s] && !(BETS && now_q[s])) ? owner_q[s] : '0)) &&
+                       (dut.load_q[q][i][s] == a_load[s]) &&
+                       (dut.hold_q[q][i][s] == (a_load[s] && !now_q[s]));
+          for (int j = 0; j < ALUQ; j++)
+            if (b_at_q[q][j]) b_spot &= !a_q || ((i != j) && is_before(q, i, j));
         end
+        if (b_at_q[q][i]) b_spot &= !a_q || a_queue_q[q];
       end
     end
-    // The branches before an open branch, and before those.
-    closed = 1'b1;
-    for (int b = 0; b < BRANCHES; b++)
-      if (open_q[b]) begin
-        closed &= !older_q[b][b] && ((older_q[b] & ~open_q) == '0);
-        for (int c = 0; c < BRANCHES; c++)
-          if (older_q[b][c]) closed &= (older_q[c] & ~older_q[b]) == '0;
-      end
+    for (int k = 0; k < 2; k++) begin
+      owners[k] = (dut.busy_q[regs[k]] == (!there_q[k] && (owner_q[k] == '0))) &&
+                  ((owner_q[k] == '0) || (!there_q[k] && $onehot(owner_q[k]) && !regs[k][REG_W] &&
+                                          ((owner_q[k] & ~dut.valid_q) == '0)));
+      for (int q = 0; q < NUM_LANES; q++)
+        for (int i = 0; i < ALUQ; i++)
+          if (!regs[k][REG_W] && dut.valid_q[q][i])
+            owners[k] &= owner_q[k][q][i] == (dut.dst_q[q][i] == regs[k][REG_W-1:0]);
+    end
+    o_waits = (o_wait_q.place == (there_q[0] ? '0 : owner_q[0])) &&
+              (o_wait_q.load == (!there_q[0] && (owner_q[0] == '0)));
   end
+  always_comb h_regs: assert (!started || ((regs[0] != '0) && (regs[1] != '0)));
   always_comb if (started && rst_ni) begin
-    h_open:   assert (closed);
     h_order:  assert (order);
-    h_masks:  assert (masks);
-    h_kinds:  assert (kinds);
-    h_a:      assert ((now.a ? $onehot(at_a) : (at_a == '0)) && a_entry && (!now.a || now.a_was));
-    h_b:      assert ((now.b ? $onehot(at_b) : (at_b == '0)) && b_entry && (!now.b || now.b_was) &&
-                      (!now.b_was || now.a_was));
-    h_owners: assert (owners);
-    h_room:   assert (!room || ($countones(~dut.valid_q) >= LANES));
-    c_wait:  cover (|out_a && last_q.b && (last_q.owner_mask[0] != '0) && (reg_n[0] != reg_n[1]));
-    c_late:  cover (|out_b && now.a);
-    c_drop:  cover (last_q.a && a_flushed && (last_q.owner[1] == OUTSIDE));
-    c_full:  cover (&dut.valid_q && now.a);
+    h_count:  assert (counts);
+    h_valid:  assert (!a_was_q || a_go_q.valid);
+    h_a:      assert (!a_q || (a_was_q && a_entry && a_spot));
+    h_go:     assert ((!a_q && !a_out_q) || ((ram_a | ~a_queue_q) == '1));
+    h_out:    assert (!a_out_q || (a_was_q && a_spot && ((picked_a | ~a_queue_q) == '1)));
+    h_try:    assert ((!a_try_q || (a_q && a_out_q)) && (!a_won_q || a_q) && !(a_try_q && a_won_q));
+    h_b:      assert (!b_q || (a_was_q && b_was_q && b_spot));
+    h_owner0: assert (owners[0]);
+    h_owner1: assert (owners[1]);
+    h_o:      assert (!o_q || o_waits);
+    h_over:   assert (!a_over_q || (!a_q && a_was_q && ((a_at_q & (dut.valid_q | winning | trying)) == '0)));
+    c_chain:  cover (a_start && a_used_q[0] && now_q[0] && there_q[0]);
+    c_late:   cover (a_q && !a_ready && ((places.started & b_at_q) != '0) && b_q);
+    c_load:   cover (a_start && a_used_q[1] && !there_q[1] && now_q[1] && (owner_q[1] == '0));
+    c_drop:   cover (a_q && flush_i.valid && (dut.load_q != '0));
+    c_full:   cover ((&dut.valid_q[0]) && a_q && !a_ready);
+    c_pair:   cover (mark_o[1][1] && uop_i[1].src[1].pair && alu[0] && !flush_i.valid && ok_source && ok_given);
+    c_lost:   cover (a_gone && a_lost_q);
   end
 endmodule
 `default_nettype wire

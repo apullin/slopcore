@@ -26,21 +26,25 @@ LUT levels / LUTs, from `make -C sim ooo-levels`:
 
 | Circuit | Sizes for 2 / 3 / 4 lanes | 2 lanes | 3 lanes | 4 lanes | 4 lanes as 2 pairs |
 |---|---|---:|---:|---:|---:|
-| Wake and pick | 12 / 16 / 16 entries, pairs 8 each | 7 / 3,802 | 8 / 9,279 | 8 / 12,193 | 7 / 7,922 |
+| Wake and pick | 2 queues of 6 | 5 / 2,391 | | | |
+| the same, with the early wakeup | 2 queues of 6 | 6 / 2,789 | | | |
+| before #190: one queue | 12 / 16 / 16 entries, pairs 8 each | 7 / 3,802 | 8 / 9,279 | 8 / 12,193 | 7 / 7,922 |
 | the same, smaller | 8 / 12 / 12 entries, pairs 6 each | 7 / 2,468 | 7 / 6,874 | 8 / 9,139 | 7 / 6,537 |
 | Rename | 64 / 80 / 96 registers, 8 / 12 / 12 snapshots | 7 / 2,196 | 7 / 4,357 | 7 / 4,858 | |
 | Load against stores | 8 / 12 / 16 stores, 1 / 2 / 2 loads per cycle | 7 / 1,334 | 7 / 5,731 | 8 / 8,201 | |
 | Register read and ALUs | 64 / 80 / 96 registers | 8 / 7,090 | 8 / 17,672 | **9** / 26,203 | 8 / 24,847 |
 | Reorder buffer | 32 places | 6 / 1,446 | | | |
 
-LUTs used as RAM are included. The queue of 16 for three lanes is mapped with
-a simpler script, because the usual one fails on it. That script gave one
+LUTs used as RAM are included. The one queue for all lanes is gone; commit e0c63a6
+has it. It handed through 16 bits per instruction, the new queues also the constants
+(153 bits), and it knew nothing of f registers. Its size of 16 for three lanes is
+mapped with a simpler script, because the usual one fails on it. That script gave one
 level more for the queue of 16 for four lanes, so 8 may be one too many here.
 
 **What this says.** With two lanes, and with three, every circuit stays
 within the 7 to 8 levels that 300 MHz allows. With four lanes the ALU loop
 does not: it has 9. Two things bring it to 8. One is to build the four lanes
-as two pairs, which also makes the queue a third smaller. The other is to give
+as two pairs, which also made the one queue a third smaller. The other is to give
 shift-and-add (`sh1add` to `sh3add`, `add.uw`) a second cycle. The smaller
 queues save LUTs but hardly any levels, so there is no reason to give up
 speed for them.
@@ -67,26 +71,32 @@ experiments with the model that are not in git.
 
 ## Wake and pick
 
-[`slop_ooo_iq.sv`](../rtl/ooo/slop_ooo_iq.sv) holds the integer instructions
-that wait for their operands. Every cycle it picks the oldest ready ones and
-tells those that waited for them. They are ready in the next cycle, so a
-chain of additions runs at one per cycle. If this took two cycles the core
+[`slop_ooo_iq.sv`](../rtl/ooo/slop_ooo_iq.sv) holds the instructions for the
+ALUs that wait for their operands: one queue of 6 for each ALU. Every cycle each
+queue starts its oldest instruction that has its operands, and tells all that
+waited for it. They can start in the next cycle, so a chain of additions runs at
+one per cycle, also across both queues. If this took two cycles the core
 would lose 7.5% / 9.9% / 14.1% with 2 / 3 / 4 lanes
 ([CORE_MODEL.md](CORE_MODEL.md#other-choices)).
 
 What makes it fast:
 
-- An operand waits for a place in the queue, not for a register number. The
-  pick itself wakes it, with nothing to compare in the loop. Loads and
-  multiplies come with their register number, but from a register.
-- For every pair of entries one bit says which is older. An instruction
-  starts if fewer than 2 / 3 / 4 older ones are ready, so all entries decide
-  at the same time.
-- Branches are limited to one per cycle, two with four lanes.
-- Room for the next group is said one cycle ahead, from registers.
+- An operand waits for a place in the queues, not for a register number. The
+  pick itself wakes it, with nothing to compare in the loop. What the load pipe
+  brings comes with its register number, but early, from a register.
+- Each queue starts only one. So an instruction starts if no older one in its
+  queue is ready, and nobody has to count. For every pair of places one bit says
+  which was filled first.
+- There is only one kind of flush, and it empties both queues.
 
-Oldest first is the simplest order here, not the dearest: the same bits also
-drop everything younger than a wrong guess.
+The queues also say for the instructions of all other queues what their operands
+wait for. For that they keep one bit per register: this result is still to come
+out of the load pipe.
+
+**The early wakeup of loads** (step 10 of the [design](OOO_DESIGN.md#build-order))
+is there as a parameter, `BETS`. Switched off it costs nothing. Switched on it
+costs one level, 398 LUTs and 326 registers: an instruction that started before
+its load had found the data keeps its place, and starts again if it did not come.
 
 ## Rename
 
@@ -171,7 +181,6 @@ With 48 places it has 6 levels and 2,089 LUTs, with 64 places 8 levels and
 
 ```sh
 make -C sim ooo          # all testbenches
-make -C sim ooo-small    # and the ones of the smaller queues
 make -C sim ooo-levels   # the table above, needs Yosys and sv2v
 ```
 
@@ -192,7 +201,6 @@ vivado -mode batch -source fpga/scripts/ooo_clock.tcl -tclargs build/ooo_clock
 
 These circuits are the loops alone. The core still has to add:
 
-- taking back instructions that a load woke although it missed the cache
 - the choice of the pair for each instruction. The model puts instructions
   where their operands are made
 - comparing branches, the PC as an operand, and register read ports for

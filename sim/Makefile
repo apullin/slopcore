@@ -388,15 +388,13 @@ crypto_pipe: $(BUILD)/crypto_pipe_tb $(BUILD)/crypto_pipe_tb_fpga
 	cd $(BUILD) && COV_FILE=nocov_crypto_pipe_fpga.dat ./crypto_pipe_tb_fpga
 
 ## ---- The hard circuits of the planned out-of-order core (#187) ------------
-# One testbench per circuit, built once per size. `make ooo` runs them,
-# `make ooo-small` those of the smaller queues, which CI leaves out: the
-# compiler needs about 10 s for each and the RTL is the same.
+# One testbench per circuit, built once per size. `make ooo` runs them.
 # They test the *_top modules that fpga/scripts/ooo_clock.tcl measures.
 # Rename is tested without its registers, because what comes next depends
 # on the numbers it gives out.
 OOO_TOP_rename := slop_ooo_rename
 OOO_RTL := $(ROOT)/rtl/ooo
-OOO_FILES_iq := slop_ooo_count.sv slop_ooo_iq.sv slop_ooo_iq_top.sv
+OOO_FILES_iq := slop_ooo_pkg.sv slop_ooo_iq.sv slop_ooo_iq_top.sv
 OOO_FILES_rename := slop_ooo_rename.sv slop_ooo_rename_top.sv
 OOO_FILES_sq := slop_ooo_sq.sv slop_ooo_sq_top.sv
 OOO_FILES_exec := slop_ooo_pkg.sv slop_ooo_alu.sv slop_ooo_regfile.sv slop_ooo_exec.sv \
@@ -404,14 +402,8 @@ OOO_FILES_exec := slop_ooo_pkg.sv slop_ooo_alu.sv slop_ooo_regfile.sv slop_ooo_e
 OOO_2 := LANES=2 TAG_W=6 BRANCHES=8
 OOO_3 := LANES=3 TAG_W=7 BRANCHES=12
 OOO_4 := LANES=4 TAG_W=7 BRANCHES=12
-OOO_iq_2_8    := $(OOO_2) PAIRS=1 ENTRIES=8 BR_PICKS=1 WAKES=2
-OOO_iq_2_12   := $(OOO_2) PAIRS=1 ENTRIES=12 BR_PICKS=1 WAKES=2
-OOO_iq_3_12   := $(OOO_3) PAIRS=1 ENTRIES=12 BR_PICKS=1 WAKES=3
-OOO_iq_3_16   := $(OOO_3) PAIRS=1 ENTRIES=16 BR_PICKS=1 WAKES=3
-OOO_iq_4_12   := $(OOO_4) PAIRS=1 ENTRIES=12 BR_PICKS=2 WAKES=3
-OOO_iq_4_16   := $(OOO_4) PAIRS=1 ENTRIES=16 BR_PICKS=2 WAKES=3
-OOO_iq_2x2_6  := LANES=2 TAG_W=7 BRANCHES=12 PAIRS=2 ENTRIES=6 BR_PICKS=1 WAKES=3
-OOO_iq_2x2_8  := LANES=2 TAG_W=7 BRANCHES=12 PAIRS=2 ENTRIES=8 BR_PICKS=1 WAKES=3
+OOO_iq_2      := BETS=0
+OOO_iq_2_bets := BETS=1
 OOO_rename_2  := $(OOO_2)
 OOO_rename_3  := $(OOO_3)
 OOO_rename_4  := $(OOO_4)
@@ -422,10 +414,8 @@ OOO_exec_2    := LANES=2 NEAR=2 REGS=64 TAG_W=6 EXT=2
 OOO_exec_3    := LANES=3 NEAR=3 REGS=80 TAG_W=7 EXT=3
 OOO_exec_4    := LANES=4 NEAR=4 REGS=96 TAG_W=7 EXT=3
 OOO_exec_2x2  := LANES=4 NEAR=2 REGS=96 TAG_W=7 EXT=3
-OOO_SMALL := iq_2_8 iq_3_12 iq_4_12 iq_2x2_6
-OOO_TESTS := iq_2_12 iq_3_16 iq_4_16 iq_2x2_8 rename_2 rename_3 rename_4 \
-             sq_2 sq_3 sq_4 exec_2 exec_3 exec_4 exec_2x2
-OOO_SIZES := $(OOO_SMALL) $(OOO_TESTS)
+OOO_SIZES := iq_2 iq_2_bets rename_2 rename_3 rename_4 sq_2 sq_3 sq_4 \
+             exec_2 exec_3 exec_4 exec_2x2
 
 # $(1): size, $(2): circuit
 define OOO_RULE
@@ -449,14 +439,13 @@ ooo-levels_$(1):
 	  $(addprefix $(OOO_RTL)/,$(OOO_FILES_$(2)))
 endef
 $(foreach s,$(OOO_SIZES),$(eval $(call OOO_RULE,$(s),$(firstword $(subst _, ,$(s))))))
-ooo: $(addprefix ooo_,$(OOO_TESTS))
-ooo-small: $(addprefix ooo_,$(OOO_SMALL))
+ooo: $(addprefix ooo_,$(OOO_SIZES))
 ooo-lint: $(addprefix ooo-lint_,$(OOO_SIZES))
 # For fpga/scripts/ooo_clock.tcl: size, top module, parameters, files.
 ooo-list: $(addprefix ooo-list_,$(OOO_SIZES))
 # LUT levels and sizes with Yosys, minutes for the large ones.
 ooo-levels: $(addprefix ooo-levels_,$(OOO_SIZES))
-.PHONY: ooo ooo-small ooo-lint ooo-list ooo-levels
+.PHONY: ooo ooo-lint ooo-list ooo-levels
 all: ooo
 
 # Reorder buffer (#188). Its size is WINDOW in slop_ooo_pkg.sv; with 24 places

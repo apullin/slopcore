@@ -1,94 +1,80 @@
-// slop_ooo_iq alone, with registers in front of it, so that a timing tool
-// sees one cycle from register to register (#187).
-//
-// PAIRS = 2 is the four-lane core as two pairs: lanes 0 and 1 go to the
-// first queue, 2 and 3 to the second. What one pair picks wakes its own
-// queue at once and the other one a cycle later, from the pick registers,
-// like a result from outside.
+// slop_ooo_iq alone, with registers in front of it and behind what the other
+// queues use in the same cycle, so that a timing tool sees one cycle from
+// register to register (#187). The fields that the queue only hands through
+// are one port, *_data.
 `default_nettype none
-module slop_ooo_iq_top #(
-    parameter int LANES    = 2,    // per pair
-    parameter int PAIRS    = 1,
-    parameter int ENTRIES  = 12,   // per pair
-    parameter int TAG_W    = 6,
-    parameter int BRANCHES = 8,
-    parameter int BR_PICKS = 1,    // per pair
-    parameter int WAKES    = 2,
-    parameter int DATA_W   = 16
+module slop_ooo_iq_top
+  import slop_ooo_pkg::*;
+#(
+    parameter int BETS   = 0,                 // int: Verilator 5.020 takes no bit from -G
+    parameter int DATA_W = OP_W + 1 + 64 + 12 + 64 + 1 + BRANCH_W
 ) (
-    input  wire                                    clk_i,
-    input  wire                                    rst_ni,
-    input  wire  [PAIRS*LANES-1:0]                 ins_valid_i,
-    input  wire  [PAIRS*LANES-1:0]                 ins_branch_i,
-    input  wire  [PAIRS*LANES-1:0][1:0][TAG_W-1:0] ins_src_i,
-    input  wire  [PAIRS*LANES-1:0][TAG_W-1:0]      ins_dst_i,
-    input  wire  [PAIRS*LANES-1:0][BRANCHES-1:0]   ins_mask_i,
-    input  wire  [PAIRS*LANES-1:0][DATA_W-1:0]     ins_data_i,
-    input  wire  [PAIRS*LANES-1:0][TAG_W-1:0]      away_dst_i,
-    input  wire  [WAKES-1:0][TAG_W-1:0]            wake_dst_i,
-    input  wire  [BRANCHES-1:0]                    resolve_i,
-    input  wire  [BRANCHES-1:0]                    flush_i,
-    output wire  [PAIRS-1:0]                       room_o,
-    output wire  [PAIRS*LANES-1:0]                 pick_valid_o,
-    output wire  [PAIRS*LANES-1:0]                 pick_branch_o,
-    output wire  [PAIRS*LANES-1:0][1:0][TAG_W-1:0] pick_src_o,
-    output wire  [PAIRS*LANES-1:0][TAG_W-1:0]      pick_dst_o,
-    output wire  [PAIRS*LANES-1:0][BRANCHES-1:0]   pick_mask_o,
-    output wire  [PAIRS*LANES-1:0][DATA_W-1:0]     pick_data_o
+    input  wire                                     clk_i,
+    input  wire                                     rst_ni,
+    input  wire  [NUM_LANES-1:0]                    in_valid_i,
+    input  wire unit_e [NUM_LANES-1:0]              in_unit_i,
+    input  wire  [NUM_LANES-1:0]                    in_jalr_i,
+    input  wire bank_t [NUM_LANES-1:0]              in_lane_i,
+    input  wire rob_t [NUM_LANES-1:0]               in_rob_i,
+    input  wire source_t [NUM_LANES-1:0][2:0]       in_src_i,
+    input  wire  [NUM_LANES-1:0]                    in_writes_i,
+    input  wire reg_t [NUM_LANES-1:0]               in_dst_i,
+    input  wire  [NUM_LANES-1:0][DATA_W-1:0]        in_data_i,
+    input  wire wake_t                              wake_i,
+    input  wire                                     flush_i,
+    input  wire                                     pause_i,
+    input  wire  [NUM_LANES-1:0]                    came_i,
+    output wait_t [NUM_LANES-1:0][2:0]              wait_o,
+    output places_t                                 places_o,
+    output logic [NUM_LANES-1:0]                    go_valid_o,
+    output logic [NUM_LANES-1:0]                    go_branch_o,
+    output logic [NUM_LANES-1:0]                    go_jalr_o,
+    output rob_t [NUM_LANES-1:0]                    go_rob_o,
+    output reg_t [NUM_LANES-1:0][1:0]               go_src_o,
+    output tag_t [NUM_LANES-1:0]                    go_dst_o,
+    output logic [NUM_LANES-1:0][DATA_W-1:0]        go_data_o
 );
-  localparam int ALL = PAIRS * LANES;
-  logic [ALL-1:0]                 valid_q, branch_q;
-  logic [ALL-1:0][1:0][TAG_W-1:0] src_q;
-  logic [ALL-1:0][TAG_W-1:0]      dst_q, away_q;
-  logic [ALL-1:0][BRANCHES-1:0]   mask_q;
-  logic [ALL-1:0][DATA_W-1:0]     data_q;
-  logic [WAKES-1:0][TAG_W-1:0]    wake_q;
-  logic [BRANCHES-1:0]            resolve_q, flush_q;
+  uop_t    [NUM_LANES-1:0]      uop, uop_q;
+  wake_t                        wake_q;
+  flush_t                       flush_q;
+  pause_t                       pause_q;
+  logic    [NUM_LANES-1:0]      came_q;
+  wait_t   [NUM_LANES-1:0][2:0] waits;
+  places_t                      places;
+  alu_go_t [NUM_LANES-1:0]      go;
+  always_comb
+    for (int l = 0; l < NUM_LANES; l++) begin
+      uop[l] = '0;
+      uop[l].d.valid = in_valid_i[l];
+      uop[l].d.unit = in_unit_i[l];
+      uop[l].d.insn[2] = in_jalr_i[l];
+      uop[l].d.writes = in_writes_i[l];
+      {uop[l].d.op, uop[l].d.use_konst, uop[l].d.konst, uop[l].d.offset, uop[l].d.target,
+       uop[l].d.taken, uop[l].d.branch} = in_data_i[l];
+      uop[l].lane = in_lane_i[l];
+      uop[l].rob = in_rob_i[l];
+      uop[l].src = in_src_i[l];
+      uop[l].dst = in_dst_i[l];
+      go_valid_o[l] = go[l].valid;
+      go_branch_o[l] = go[l].is_branch;
+      go_jalr_o[l] = go[l].is_jalr;
+      go_rob_o[l] = go[l].rob;
+      go_src_o[l] = go[l].src;
+      go_dst_o[l] = go[l].dst;
+      go_data_o[l] = {go[l].op, go[l].use_konst, go[l].konst, go[l].offset, go[l].target,
+                      go[l].taken, go[l].branch};
+    end
   always_ff @(posedge clk_i) begin
-    valid_q   <= ins_valid_i;
-    branch_q  <= ins_branch_i;
-    src_q     <= ins_src_i;
-    dst_q     <= ins_dst_i;
-    mask_q    <= ins_mask_i;
-    data_q    <= ins_data_i;
-    away_q    <= away_dst_i;
-    wake_q    <= wake_dst_i;
-    resolve_q <= resolve_i;
-    flush_q   <= flush_i;
+    uop_q    <= uop;
+    wake_q   <= wake_i;
+    flush_q  <= '{valid: flush_i, default: '0};
+    pause_q  <= '{alu: pause_i, default: '0};
+    came_q   <= came_i;
+    wait_o   <= waits;
+    places_o <= places;
   end
-
-  // With one pair the other one is all zeros.
-  logic [PAIRS-1:0][LANES-1:0][TAG_W-1:0] other_ins, other_pick;
-  for (genvar p = 0; p < PAIRS; p++) begin : g_pair
-    always_comb
-      for (int l = 0; l < LANES; l++) begin
-        other_ins[p][l]  = (PAIRS == 1 || !valid_q[(PAIRS-1-p)*LANES + l]) ? '0
-                           : dst_q[(PAIRS-1-p)*LANES + l];
-        other_pick[p][l] = (PAIRS == 1) ? '0 : pick_dst_o[(PAIRS-1-p)*LANES + l];
-      end
-    slop_ooo_iq #(
-        .LANES(LANES), .ENTRIES(ENTRIES), .TAG_W(TAG_W), .BRANCHES(BRANCHES),
-        .BR_PICKS(BR_PICKS), .AWAY(ALL + LANES), .WAKES(WAKES + LANES), .DATA_W(DATA_W)
-    ) u_iq (
-        .clk_i, .rst_ni,
-        .ins_valid_i  (valid_q[p*LANES+:LANES]),
-        .ins_branch_i (branch_q[p*LANES+:LANES]),
-        .ins_src_i    (src_q[p*LANES+:LANES]),
-        .ins_dst_i    (dst_q[p*LANES+:LANES]),
-        .ins_mask_i   (mask_q[p*LANES+:LANES]),
-        .ins_data_i   (data_q[p*LANES+:LANES]),
-        .away_dst_i   ({other_ins[p], away_q}),
-        .wake_dst_i   ({other_pick[p], wake_q}),
-        .resolve_i    (resolve_q),
-        .flush_i      (flush_q),
-        .room_o       (room_o[p]),
-        .pick_valid_o (pick_valid_o[p*LANES+:LANES]),
-        .pick_branch_o(pick_branch_o[p*LANES+:LANES]),
-        .pick_src_o   (pick_src_o[p*LANES+:LANES]),
-        .pick_dst_o   (pick_dst_o[p*LANES+:LANES]),
-        .pick_mask_o  (pick_mask_o[p*LANES+:LANES]),
-        .pick_data_o  (pick_data_o[p*LANES+:LANES])
-    );
-  end
+  slop_ooo_iq #(.BETS(BETS != 0)) u_iq (
+      .clk_i, .rst_ni, .uop_i(uop_q), .flush_i(flush_q), .pause_i(pause_q), .came_i(came_q),
+      .wake_i(wake_q), .wait_o(waits), .places_o(places), .go_o(go));
 endmodule
 `default_nettype wire
