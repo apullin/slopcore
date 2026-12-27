@@ -1,0 +1,598 @@
+// The out-of-order core (#185): wires between the blocks of rtl/ooo and the
+// parts that it shares with today's core (slop_core.sv): fetch, CSRs, MMU,
+// decoder, units. The ports are those of slop_core, and so is all that software
+// can see, so either core fits into slop_cpu (+define+SLOP_OOO takes this one).
+// docs/OOO_DESIGN.md explains the stages and the blocks.
+//
+//   slop_fetch -> slop_ooo_decode -> slop_ooo_rename -> queues -> registers, units
+//                                          |                          |
+//                                    slop_ooo_rob  <- reports --------+
+//                                          |
+//                           commit_t, flush_t to everybody
+//
+// SLOWER (slower_t) says which classes of instructions still run at the head
+// or alone in the window: for now all of them. FP arithmetic and the vector
+// unit are not here yet.
+`default_nettype none
+module slop_ooo_core
+  import slop_ooo_pkg::*, slop_cache_pkg::FPGA_TIMING, slop_cache_pkg::pma_cacheable,
+         slop_cache_pkg::DOP_LOAD, slop_cache_pkg::DOP_STORE;
+#(
+    parameter logic [63:0] C0_BASE = 64'h0000_0000_8000_0000,
+    parameter logic [63:0] C0_SIZE = 64'h0000_0000_8000_0000,
+    parameter logic [63:0] C1_BASE = 64'h0,
+    parameter logic [63:0] C1_SIZE = 64'h0,
+    parameter slower_t     SLOWER  = '1
+) (
+    // As in slop_core
+    input  wire         clk_i,
+    input  wire         rst_ni,
+    /* verilator lint_off UNUSEDSIGNAL */
+    input  wire         rst_soon_i,      // still to come: slop_ooo_slow reads the AES tables
+    /* verilator lint_on UNUSEDSIGNAL */
+    input  wire         cache_en_i,
+    input  wire  [63:0] boot_pc_i,
+    output logic        ireq_valid_o,
+    input  wire         ireq_ready_i,
+    output wire  [63:0] ireq_addr_o,
+    output wire         ireq_spec_o,
+    input  wire         irsp_valid_i,
+    input  wire  [63:0] irsp_rdata_i,
+    input  wire         irsp_wide_i,
+    output wire         icache_inval_o,
+    output logic        dreq_valid_o,
+    input  wire         dreq_ready_i,
+    output logic [63:0] dreq_addr_o,
+    output logic  [1:0] dreq_op_o,
+    output logic [63:0] dreq_wdata_o,
+    output logic  [7:0] dreq_be_o,
+    output wire         dreq_may_o,
+    output wire         dreq_fast_o,
+    output wire         dpre_valid_o,
+    output wire         dpre_load_o,
+    output wire  [11:0] dpre_addr_o,
+    input  wire         drsp_valid_i,
+    input  wire  [63:0] drsp_rdata_i,
+    output wire         trap_o,
+    output wire  [63:0] trap_cause_o,
+    output wire  [63:0] trap_pc_o,
+    input  wire         trap_halt_i,
+    input  wire  [63:0] time_i,
+    input  wire         irq_m_timer_i,
+    input  wire         irq_m_soft_i,
+    input  wire         irq_m_ext_i,
+    input  wire         irq_s_timer_i,
+    input  wire         ev_imiss_i,
+    input  wire         ev_dmiss_i,
+    input  wire         irq_s_ext_i
+);
+  // ------------------------------------------------------------
+  // What goes from block to block
+  // ------------------------------------------------------------
+  // To everybody
+  commit_t   [NUM_LANES-1:0]     commit;
+  flush_t                        flush;
+  resolve_t                      resolve;
+  progress_t                     progress;
+  wake_t                         wake;
+  // Fetch, decode, rename
+  slop_pkg::fetched_t [1:0]      fetched;
+  logic                          give1, give2, room, fetch_fault, decode_empty, rename_empty;
+  logic      [63:0]              fetch_cause, fetch_fault_va;
+  branch_t                       fetch_no;
+  dec_t      [NUM_LANES-1:0]     dec;
+  slop_pkg::ctrl_t [NUM_LANES-1:0] ctrl, ctrl_q;
+  logic      [NUM_LANES-1:0]     take;
+  uop_t      [NUM_LANES-1:0]     uop;
+  wait_t     [NUM_LANES-1:0][2:0] waits;
+  // Queues, registers, units
+  places_t                       places;
+  alu_go_t   [NUM_LANES-1:0]     alu_go;
+  slow_go_t                      slow_go;
+  mem_go_t                       mem_go;
+  data_go_t                      data_go;
+  head_go_t                      head_go;
+  pause_t                        slow_pause, head_pause;
+  logic      [1:0][63:0]         slow_opnd;
+  logic      [2:0][63:0]         opnd;
+  /* verilator lint_off UNUSEDSIGNAL */      // only the trace reads them
+  write_t    [NUM_LANES-1:0]     alu_write;
+  /* verilator lint_on UNUSEDSIGNAL */
+  write_t                        load_write;
+  book_t                         slow_book, head_book;
+  logic      [63:0]              slow_result, head_result;
+  report_t   [NUM_LANES-1:0]     alu_report;
+  report_t                       load_report, store_report, head_report;
+  // Memory
+  cache_ask_t                    cache_ask;
+  cache_page_t                   cache_page;
+  cache_tell_t                   cache_tell;
+  search_t                       search;
+  found_t                        found;
+  leave_t                        leave;
+  logic                          mem_gone;
+  page_ask_t                     page_ask;
+  page_t                         page;
+  store_put_t                    store_put;
+  logic                          store_put_ready;
+  /* verilator lint_off UNUSEDSIGNAL */      // its store is 0
+  mem_left_t                     load_left;
+  /* verilator lint_on UNUSEDSIGNAL */
+  mem_left_t                     mem_left;
+  store_t                        store_left;
+  // Head
+  head_runs_t                    head_runs, head_over;
+  head_next_t                    head_next;
+  assign mem_left = '{load: load_left.load, load_rob: load_left.load_rob, store: store_left};
+
+  // Which classes are slow. A simulation can choose: +slop_slower=<slower_t in hex>,
+  // or +slop_slower_random for other ones in every cycle.
+  slower_t slower;
+`ifdef SLOP_COMMIT_TRACE
+  slower_t slower_q;
+  logic    slower_random;
+  initial begin
+    slower_q = SLOWER;
+    slower_random = ($value$plusargs("slop_slower=%h", slower_q) == 0) &&
+                    ($test$plusargs("slop_slower_random") != 0);
+  end
+  always @(posedge clk_i) if (slower_random) slower_q <= slower_t'($urandom);
+  assign slower = slower_q;
+`else
+  assign slower = SLOWER;
+`endif
+
+  // ------------------------------------------------------------
+  // CSRs
+  // ------------------------------------------------------------
+  logic [1:0]  priv, fs, vs, data_priv;
+  /* verilator lint_off UNUSEDSIGNAL */
+  logic [63:0] mstatus;
+  /* verilator lint_on UNUSEDSIGNAL */
+  logic [63:0] satp;
+  logic        sum, mxr;
+  logic [11:0] csr_addr;
+  logic [63:0] csr_rdata, csr_rmw_rdata, csr_wdata;
+  logic        csr_illegal, csr_intent, csr_we;
+  logic [2:0]  sys_op;
+  logic        sys_illegal, ret, irq;
+  logic [63:0] ret_pc, irq_cause;
+  logic        trap, trap_halted;
+  logic [63:0] trap_cause, trap_pc, trap_tval, trap_target;
+  logic [24:0] events;
+  logic [NUM_LANES-1:0] retire;
+  logic        fp_written;
+  assign data_priv = ((priv == 2'b11) && mstatus[17]) ? mstatus[12:11] : priv;  // MPRV
+  assign trap_o = trap || trap_halted;
+  assign trap_cause_o = trap_cause;
+  assign trap_pc_o = trap_pc;
+  always_comb begin
+    fp_written = 1'b0;
+    for (int l = 0; l < int'(NUM_LANES); l++) begin
+      retire[l] = commit[l].valid;
+      fp_written |= commit[l].valid && commit[l].writes && commit[l].fpd;
+    end
+  end
+
+  // PMP ports: a is fetch, b data, c the page walker
+  logic [2:0]  pmp_ready;
+  logic        pmp_fetch, pmp_fetch_page, pmp_data, pmp_data_page, pmp_walk;
+  logic [43:0] fetch_page;
+  logic [63:0] fetch_pa, data_pa, walk_addr, walk_wdata;
+  logic        fetch_xlate, data_xlate, walk_req, data_on, data_write;
+  logic [1:0]  walk_acc;
+  slop_csr #(.FPGA_TIMING(FPGA_TIMING)) u_csr (
+      .clk_i, .rst_ni,
+      .addr_i(csr_addr), .rdata_o(csr_rdata), .rmw_rdata_o(csr_rmw_rdata), .illegal_o(csr_illegal),
+      .wr_en_i(csr_we), .wr_intent_i(csr_intent), .wdata_i(csr_wdata),
+      .sys_illegal_o(sys_illegal), .sys_op_i(sys_op), .ret_en_i(ret),
+      .trap_take_i(trap), .trap_cause_i(trap_cause), .trap_pc_i(trap_pc), .trap_tval_i(trap_tval),
+      .trap_target_o(trap_target), .irq_valid_o(irq), .irq_cause_o(irq_cause),
+      .time_i, .irq_m_timer_i, .irq_m_soft_i, .irq_m_ext_i, .irq_s_timer_i, .irq_s_ext_i,
+      .priv_o(priv), .sum_o(sum), .mxr_o(mxr), .satp_o(satp), .mstatus_o(mstatus),
+      .xret_pc_o(ret_pc), .retire_i(retire), .ev_i(events), .fs_o(fs), .vec_vs_o(vs),
+      .fp_dirty_i(fp_written), .fp_load_pend_i(1'b0),
+      // FP arithmetic and the vector unit: to come
+      .fflags_we_i(1'b0), .fflags_i('0), .vset_en_i(1'b0), .vset_avl_i('0), .vset_vtype_i('0),
+      .vset_keep_vl_i(1'b0), .vset_vlmax_i(1'b0), .vec_dirty_i(1'b0), .vstart_we_i(1'b0),
+      .vstart_wdata_i('0), .vl_we_i(1'b0), .vl_wdata_i('0), .vxsat_set_i(1'b0),
+      /* verilator lint_off PINCONNECTEMPTY */
+      .trap_priv_o(), .frm_o(), .vtype_o(), .vl_o(), .vstart_o(), .vset_vl_o(), .vxrm_o(),
+      /* verilator lint_on PINCONNECTEMPTY */
+      .pmp_vld_i({walk_req, data_on && data_xlate, fetch_xlate}), .pmp_rdy_o(pmp_ready),
+      .pmp_addr_a_i(fetch_pa), .pmp_acc_a_i(2'd2), .pmp_priv_a_i(priv), .pmp_allow_a_o(pmp_fetch),
+      .pmp_page_d_i(fetch_page), .pmp_allow_d_o(pmp_fetch_page),
+      .pmp_addr_b_i(data_pa), .pmp_acc_b_i(data_write ? 2'd1 : 2'd0), .pmp_priv_b_i(data_priv),
+      .pmp_wide_b_i(head_wide || !head_access), .pmp_allow_b_o(pmp_data), .pmp_page_b_o(pmp_data_page),
+      .pmp_addr_c_i(walk_addr), .pmp_acc_c_i(walk_acc), .pmp_priv_c_i(2'b01), .pmp_wide_c_i(1'b1),
+      .pmp_allow_c_o(pmp_walk));
+
+  // ------------------------------------------------------------
+  // MMU: fetch, and data. That is the head, or a page for the load pipe
+  // ------------------------------------------------------------
+  // Only an instruction that is certain asks for a page, and the head waits for
+  // older loads and stores, so never both.
+  logic [63:0] fetch_va, head_va, data_va;
+  logic        fetch_mmu_fault, fetch_mmu_page, data_fault, data_fault_page, data_ok;
+  logic        head_access, head_soon, head_write, head_wide, asks;
+  logic        sfence, context_changes, walk_abandon, walk_lock, walk_we, walk_grant;
+  assign asks = page_ask.valid && !page.valid &&
+                (!page_ask.is_store || (page_ask.store == mem_left.store));
+  assign data_on = head_access || asks;
+  assign data_va = (head_access || head_soon) ? head_va : {page_ask.vpage, 12'd0};
+  assign data_write = (head_access || head_soon) ? head_write : page_ask.is_store;
+  assign data_ok = data_xlate && pmp_ready[1];
+  slop_mmu #(.FPGA_TIMING(FPGA_TIMING)) u_mmu (
+      .clk_i, .rst_ni, .satp_i(satp), .sum_i(sum), .mxr_i(mxr),
+      .flush_i(sfence), .abort_i(trap || context_changes),
+      .if_va_i(fetch_va), .if_priv_i(priv), .if_pa_o(fetch_pa), .if_ok_o(fetch_xlate),
+      .if_fault_o(fetch_mmu_fault), .if_fault_page_o(fetch_mmu_page),
+      .d_va_i(data_va), .d_write_i(data_write), .d_priv_i(data_priv), .d_valid_i(data_on),
+      .d_done_i(!data_on || data_fault), .d_pa_o(data_pa), .d_ok_o(data_xlate),
+      .d_fault_o(data_fault), .d_fault_page_o(data_fault_page),
+      // With FPGA_TIMING the translation comes from a register. It is loaded
+      // one cycle ahead for the head, and again until it has what is needed.
+      .dl_va_i(data_va), .dl_write_i(data_write), .dl_mem_i(data_on),
+      .dl_ld_i(!data_on || (!data_ok && !data_fault)), .dl_vld_i(data_on || head_soon),
+      .walk_req_o(walk_req), .walk_abandon_o(walk_abandon), .walk_lock_o(walk_lock),
+      .walk_addr_o(walk_addr), .walk_we_o(walk_we), .walk_wdata_o(walk_wdata), .walk_acc_o(walk_acc),
+      .walk_grant_i(walk_grant), .walk_rdata_i(drsp_rdata_i),
+      // A read that comes back was allowed when it was sent.
+      .walk_pmp_allow_i(pmp_walk || !pmp_ready[2]));
+
+  // The answer to the load pipe. Not for a device, and only for whole pages.
+  // Who may write a page may read it, too, in the page table and in the PMP.
+  // The program sees the D bit change with the store, not later (privileged
+  // architecture: "in program order"), but loads behind it may have read the PTE
+  // already. So if the walk writes a PTE, the head has to do the store, behind a
+  // flush, and the small TLB forgets this answer with it.
+  logic page_good, page_valid_q, walk_wrote_q;
+  page_t page_q;
+  flush_t mem_flush;
+  always_ff @(posedge clk_i or negedge rst_ni)
+    if (!rst_ni) walk_wrote_q <= 1'b0;
+    else walk_wrote_q <= !flush.valid && (walk_wrote_q || (asks && page_ask.is_store && walk_we));
+  always_comb begin
+    mem_flush = flush;
+    if (walk_wrote_q) mem_flush.to_head = 1'b0;
+  end
+  assign page_good = data_ok && pmp_data && pmp_data_page && !(|data_pa[63:56]) &&
+                     pma_cacheable(data_pa, cache_en_i, C0_BASE, C0_SIZE, C1_BASE, C1_SIZE);
+  always_ff @(posedge clk_i or negedge rst_ni)
+    if (!rst_ni) page_valid_q <= 1'b0;
+    else         page_valid_q <= asks && !head_access && (data_ok || data_fault);
+  always_ff @(posedge clk_i) begin
+    page_q.valid    <= 1'b1;
+    page_q.vpage    <= page_ask.vpage;
+    page_q.page     <= data_pa[55:12];
+    page_q.load_ok  <= page_good;
+    page_q.store_ok <= page_good && page_ask.is_store && !walk_wrote_q;
+    page_q.store_no <= !(page_good && !walk_wrote_q) && page_ask.is_store;
+  end
+  always_comb begin
+    page = page_q;
+    page.valid = page_valid_q;
+  end
+
+  // ------------------------------------------------------------
+  // Fetch, decode, rename
+  // ------------------------------------------------------------
+  logic clean, fetch_stall;
+  logic                 branch_commits;
+  logic [NUM_LANES-1:0] calls;
+  always_comb begin
+    branch_commits = 1'b0;                   // at most one per cycle
+    for (int l = 0; l < int'(NUM_LANES); l++) begin
+      branch_commits |= commit[l].valid && commit[l].is_branch;
+      calls[l] = commit[l].valid && commit[l].is_call;
+    end
+  end
+  slop_fetch #(.DUAL(1'b1), .ANY_ORDER(1'b1), .BRANCHES(NUM_BRANCHES)) u_fetch (
+      .clk_i, .rst_ni, .boot_pc_i, .go_i(1'b1), .room1_i(room), .room2_i(room),
+      .give1_o(give1), .instr1_o(fetched[0]), .give2_o(give2), .instr2_o(fetched[1]),
+      .fault_o(fetch_fault), .cause_o(fetch_cause), .tval_o(fetch_fault_va), .stall_o(fetch_stall),
+      .trap_i(flush.valid && flush.steer), .trap_pc_i(flush.pc),
+      .flush_i(resolve.valid && resolve.redirect && !flush.valid), .flush_pc_i(resolve.pc),
+      .flush_jump_i(1'b1),
+      .outcome_i('{done: 1'b0, branch: 1'b0, taken: resolve.taken, jumped: resolve.taken,
+                   to: resolve.pc[38:1], call: 1'b0, ret: 1'b0, ind: 1'b0, guessed: 1'b0, wrong: 1'b0}),
+      .mem_pc_i('0), .wrong_no_i(resolve.branch), .commit_i(branch_commits),
+      .commit_wrong_i(flush.valid && !flush.steer), .calls_i(calls), .no_o(fetch_no),
+      .va_o(fetch_va), .pa_ok_i(fetch_xlate && pmp_ready[0]), .pa_i(fetch_pa),
+      .fault_i(fetch_mmu_fault), .fault_page_i(fetch_mmu_page), .allow_i(pmp_fetch),
+      .page_o(fetch_page), .page_allow_i(pmp_fetch_page), .inval_i(icache_inval_o), .block_i(clean),
+      .ireq_valid_o, .ireq_ready_i, .ireq_addr_o, .irsp_valid_i, .irsp_rdata_i, .irsp_wide_i);
+  // An uncached fetch may have side effects, so it waits for all older instructions.
+  assign ireq_spec_o = !(rename_empty && decode_empty);
+
+  slop_ooo_decode u_decode (
+      .clk_i, .rst_ni, .room_o(room), .give_i({give2, give1}), .instr_i(fetched),
+      .branch_i({fetch_no, fetch_no}), .fault_i(fetch_fault), .fault_page_i(fetch_cause == 64'd12),
+      .fault_addr_i(fetch_fault_va), .flush_i(flush), .resolve_i(resolve), .fs_i(fs), .vs_i(vs),
+      .slower_i(slower), .dec_o(dec), .ctrl_o(ctrl), .take_i(take), .alone_i(rename_empty),
+      .empty_o(decode_empty));
+  slop_ooo_rename u_rename (
+      .clk_i, .rst_ni, .dec_i(dec), .take_o(take), .uop_o(uop), .empty_o(rename_empty), .irq_i(irq),
+      .commit_i(commit), .flush_i(flush), .resolve_i(resolve), .places_i(places), .left_i(mem_left),
+      .mem_gone_i(mem_gone), .slow_gone_i(slow_pause.alu), .head_gone_i(head_pause.mem),
+      .over_i(head_over));
+  always_ff @(posedge clk_i) ctrl_q <= ctrl;     // beside uop
+
+  // ------------------------------------------------------------
+  // Queues, registers and ALUs, slow units
+  // ------------------------------------------------------------
+  slop_ooo_iq u_iq (
+      .clk_i, .rst_ni, .uop_i(uop), .flush_i(flush), .pause_i(slow_pause), .came_i('1),
+      .wake_i(wake), .wait_o(waits), .places_o(places), .go_o(alu_go));
+  slop_ooo_exec u_exec (
+      .clk_i, .rst_ni, .flush_i(flush), .uop_i(uop), .alu_go_i(alu_go), .slow_go_i(slow_go),
+      .mem_go_i(mem_go), .data_go_i(data_go), .head_go_i(head_go), .wake_i(wake),
+      .cache_tell_i(cache_tell), .load_write_i(load_write), .slow_opnd_o(slow_opnd), .opnd_o(opnd),
+      .write_o(alu_write), .report_o(alu_report), .resolve_o(resolve));
+  slop_ooo_slow #(.FPGA_TIMING(FPGA_TIMING)) u_slow (
+      .clk_i, .rst_ni, .flush_i(flush), .uop_i(uop), .wait_i({waits[1][1:0], waits[0][1:0]}),
+      .places_i(places), .wake_i(wake), .pause_o(slow_pause), .go_o(slow_go), .opnd_i(slow_opnd),
+      .book_o(slow_book), .result_o(slow_result),
+      // The vector unit: to come
+      .vec_busy_i(1'b0), .vec_req_i(1'b0), .vec_sgn_i('0), .vec_a_i('0), .vec_b_i('0),
+      /* verilator lint_off PINCONNECTEMPTY */
+      .vec_prod_o());
+      /* verilator lint_on PINCONNECTEMPTY */
+
+  // ------------------------------------------------------------
+  // Loads and stores in the window
+  // ------------------------------------------------------------
+  slop_ooo_mem u_mem (
+      .clk_i, .rst_ni, .flush_i(mem_flush), .progress_i(progress), .uop_i(uop),
+      .wait_i({waits[1][1:0], waits[0][1:0]}), .places_i(places), .pause_i(head_pause),
+      .book_i({head_book, slow_book}), .go_o(mem_go), .data_go_o(data_go), .base_i(opnd[0]),
+      .ask_o(cache_ask), .search_o(search), .found_i(found), .book_data_i({head_result, slow_result}),
+      .cache_page_o(cache_page), .cache_tell_i(cache_tell), .leave_o(leave), .gone_o(mem_gone),
+      .wake_o(wake), .write_o(load_write), .report_o(load_report), .page_ask_o(page_ask),
+      .page_i(page), .left_o(load_left));
+  slop_ooo_sq u_sq (
+      .clk_i, .rst_ni, .search_i(search), .leave_i(leave), .data_go_i(data_go), .commit_i(commit),
+      .flush_i(flush), .data_i(opnd[1]), .put_ready_i(store_put_ready), .found_o(found),
+      .report_o(store_report), .put_o(store_put), .left_o(store_left));
+
+  // ------------------------------------------------------------
+  // Head
+  // ------------------------------------------------------------
+  logic        head_may, head_req, head_rsp, head_pre, head_pre_load;
+  logic [1:0]  head_op;
+  logic [7:0]  head_bytes;
+  logic [63:0] head_data;
+  slop_ooo_head u_head (
+      .clk_i, .rst_ni, .flush_i(flush), .uop_i(uop), .ctrl_i(ctrl_q), .wait_i(waits),
+      .places_i(places), .wake_i(wake), .progress_i(progress), .left_i(mem_left), .pause_o(head_pause),
+      .go_o(head_go), .opnd_i(opnd), .book_o(head_book), .book_taken_i(slow_book.valid),
+      .result_o(head_result), .runs_o(head_runs), .over_o(head_over), .report_o(head_report),
+      .next_o(head_next),
+      .csr_addr_o(csr_addr), .csr_rdata_i(csr_rdata), .csr_rmw_rdata_i(csr_rmw_rdata),
+      .csr_illegal_i(csr_illegal), .csr_intent_o(csr_intent), .csr_we_o(csr_we),
+      .csr_wdata_o(csr_wdata), .sys_op_o(sys_op), .sys_illegal_i(sys_illegal), .ret_o(ret),
+      .ret_pc_i(ret_pc), .priv_i(priv), .irq_i(irq), .irq_cause_i(irq_cause),
+      .trap_o(trap), .trap_cause_o(trap_cause), .trap_pc_o(trap_pc), .trap_tval_o(trap_tval),
+      .trap_target_i(trap_target), .trap_halt_i, .trap_halted_o(trap_halted),
+      .sfence_o(sfence), .context_o(context_changes),
+      .access_o(head_access), .access_soon_o(head_soon), .va_o(head_va), .write_o(head_write),
+      .wide_o(head_wide), .pa_ok_i(data_ok), .pa_i(data_pa), .pa_fault_i(data_fault),
+      .pa_fault_page_i(data_fault_page), .pa_allow_i(pmp_data),
+      .req_may_o(head_may), .req_o(head_req), .req_op_o(head_op), .req_bytes_o(head_bytes),
+      .req_data_o(head_data), .rsp_i(head_rsp), .rsp_data_i(drsp_rdata_i), .pre_o(head_pre),
+      .pre_load_o(head_pre_load), .put_i(store_put), .put_ready_i(store_put_ready),
+      .clean_o(clean), .inval_o(icache_inval_o));
+
+  // ------------------------------------------------------------
+  // Data cache, commit
+  // ------------------------------------------------------------
+  slop_ooo_dport u_dport (
+      .clk_i, .rst_ni,
+      .head_may_i(head_may), .head_req_i(head_req), .head_addr_i(data_pa), .head_op_i(head_op),
+      .head_bytes_i(head_bytes), .head_data_i(head_data), .head_rsp_o(head_rsp),
+      .head_pre_i(head_pre), .head_pre_load_i(head_pre_load), .head_pre_addr_i(head_va[11:0]),
+      .ask_i(cache_ask), .search_i(search), .page_i(cache_page), .tell_o(cache_tell),
+      .put_i(store_put), .put_ready_o(store_put_ready),
+      .walk_req_i(walk_req), .walk_ok_i(pmp_ready[2]), .walk_allow_i(pmp_walk), .walk_lock_i(walk_lock),
+      .walk_drop_i(sfence || trap || context_changes || walk_abandon), .walk_addr_i(walk_addr),
+      .walk_we_i(walk_we), .walk_data_i(walk_wdata), .walk_grant_o(walk_grant),
+      .dreq_valid_o, .dreq_ready_i, .dreq_addr_o, .dreq_op_o, .dreq_wdata_o, .dreq_be_o, .dreq_may_o,
+      .dreq_fast_o, .dpre_valid_o, .dpre_load_o, .dpre_addr_o, .drsp_valid_i, .drsp_rdata_i);
+  slop_ooo_rob u_rob (
+      .clk_i, .rst_ni, .uop_i(uop),
+      .report_i({head_report, store_report, load_report, alu_report}), .head_runs_i(head_runs),
+      .head_next_i(head_next), .commit_o(commit), .flush_o(flush), .progress_o(progress));
+
+  // ------------------------------------------------------------
+  // Events for mhpmcounter3-10, by the numbers of slop_core
+  // ------------------------------------------------------------
+  // What each instruction in the window is; read when it commits, which is
+  // when progress.oldest names the place of commit[0].
+  typedef struct packed {
+    logic vec, fp, store, load, jump, branch;
+  } kind_t;
+  kind_t [WINDOW-1:0]    kind_q;
+  kind_t [NUM_LANES-1:0] kind;
+  logic  [24:1]          ev_q, ev;
+  logic                  fetch_waits, data_waits, fetch_waits_q, data_waits_q;
+  always_ff @(posedge clk_i)
+    for (int l = 0; l < int'(NUM_LANES); l++)
+      if (uop[l].d.valid)
+        kind_q[uop[l].rob[ROB_W-1:0]] <= '{
+            vec: ctrl_q[l].vec, fp: ctrl_q[l].fp_op && !ctrl_q[l].vec,
+            store: ctrl_q[l].mem_write && !ctrl_q[l].mem_read && !ctrl_q[l].vec,
+            load: ctrl_q[l].mem_read && !ctrl_q[l].mem_write && !ctrl_q[l].lr && !ctrl_q[l].vec,
+            jump: ctrl_q[l].jal || ctrl_q[l].jalr, branch: ctrl_q[l].branch};
+  assign fetch_waits = !fetch_xlate && !fetch_mmu_fault;
+  assign data_waits = data_on && !data_xlate && !data_fault;
+  always_comb begin
+    ev = '0;
+    for (int l = 0; l < int'(NUM_LANES); l++) begin
+      kind[l] = commit[l].valid ? kind_q[ROB_W'(progress.oldest[ROB_W-1:0] + ROB_W'(l))] : '0;
+      ev[1] |= kind[l].branch;
+      ev[3] |= kind[l].jump;
+      ev[5] |= kind[l].load;
+      ev[6] |= kind[l].store;
+      ev[7] |= kind[l].fp;
+      ev[8] |= kind[l].vec;
+    end
+    ev[2] = flush.valid && !flush.steer && kind[0].branch;  // wrong guesses
+    ev[4] = flush.valid && !flush.steer && kind[0].jump;
+    ev[9] = commit[NUM_LANES-1].valid;
+    ev[10] = fetch_stall;
+    ev[11] = head_access;
+    ev[16] = ireq_valid_o && ireq_ready_i;
+    ev[18] = dreq_valid_o && dreq_ready_i && (dreq_op_o == DOP_LOAD);
+    ev[19] = dreq_valid_o && dreq_ready_i && (dreq_op_o == DOP_STORE);
+    ev[21] = fetch_waits && !fetch_waits_q;
+    ev[22] = data_waits && !data_waits_q;
+    ev[23] = trap && !trap_cause[63];
+    ev[24] = trap && trap_cause[63];
+    // 17 and 20, cache misses, come registered from the caches.
+  end
+  always_ff @(posedge clk_i or negedge rst_ni)
+    if (!rst_ni) begin
+      ev_q          <= '0;
+      fetch_waits_q <= 1'b0;
+      data_waits_q  <= 1'b0;
+    end else begin
+      ev_q          <= ev;
+      fetch_waits_q <= fetch_waits;
+      data_waits_q  <= data_waits;
+    end
+  assign events = {ev_q, 1'b0} | (25'(ev_imiss_i) << 17) | (25'(ev_dmiss_i) << 20);
+
+`ifndef SYNTHESIS
+  // ------------------------------------------------------------
+  // Commit trace (simulation only), the same as that of slop_core
+  // ------------------------------------------------------------
+  // +slop_trace=<file>: one line for each instruction that retires and for
+  // each trap (docs/VERIFICATION.md). What commit_t does not say is noted for
+  // each place in the window on the way. Written one cycle after the commit:
+  // only then slop_csr shows what a CSR written in the last cycle has become.
+  int tr_fd;
+  initial begin
+    tr_fd = 0;
+`ifdef SLOP_COMMIT_TRACE
+    begin
+      string path;
+      if ($value$plusargs("slop_trace=%s", path)) begin
+        tr_fd = $fopen(path, "w");
+        if (tr_fd == 0) $error("slop_ooo_core: cannot open trace file %s", path);
+      end
+    end
+`endif
+  end
+  final if (tr_fd != 0) $fclose(tr_fd);
+
+  typedef struct packed {
+    logic [63:0] pc;
+    logic [31:0] raw;                        // as in memory
+    logic        half;
+    logic [1:0]  priv;
+    logic        writes;
+    logic [4:0]  rd;
+    reg_t        dst;
+    logic        stores;                     // it wrote memory:
+    logic [63:0] va, data;
+    logic [1:0]  size;
+    logic        csr;                        // it wrote a CSR:
+    logic [11:0] csr_no;
+    logic [63:0] csr_value;                  // and this is read back
+  } tr_t;
+  tr_t         tr       [WINDOW];
+  logic [63:0] tr_reg   [2 << REG_W];        // physical registers, {fp, tag}
+  logic [32:0] tr_raw   [$];                 // {half, raw} of what decode has, in program order
+  logic [NUM_LANES-1:0][32:0] tr_raw_q;      // the same, beside uop
+  logic [ROB_W-1:0] tr_store_at [NUM_STORES];  // whose place in the store queue it is
+  logic        tr_live_q, tr_data_q, tr_csr_q, tr_trap_q;
+  logic [STORE_W-1:0] tr_data_at_q;
+  logic [ROB_W-1:0]   tr_csr_at_q, tr_first_q;
+  logic [NUM_LANES-1:0] tr_commit_q;
+  logic [1:0]  tr_trap_priv_q;
+  logic [63:0] tr_trap_pc_q, tr_trap_cause_q, tr_trap_tval_q, tr_cycle_q;
+  initial tr_live_q = 1'b0;
+  /* verilator lint_off BLKSEQ */            // in one process, in this order
+  always @(posedge clk_i or negedge rst_ni)
+    if (!rst_ni) begin
+      tr_live_q  <= 1'b1;
+      tr_cycle_q <= '0;
+      {tr_data_q, tr_csr_q, tr_trap_q, tr_commit_q} <= '0;
+      tr_raw.delete();
+    end else if (tr_live_q) begin
+      tr_cycle_q <= tr_cycle_q + 64'd1;
+      // The cycle after a commit
+      if (tr_csr_q) begin
+        tr[tr_csr_at_q].csr = 1'b1;
+        tr[tr_csr_at_q].csr_no = u_csr.trace_waddr_q;
+        tr[tr_csr_at_q].csr_value = u_csr.trace_wval;
+      end
+      if (tr_fd != 0) begin
+        for (int l = 0; l < int'(NUM_LANES); l++)
+          if (tr_commit_q[l]) begin
+            automatic tr_t t = tr[ROB_W'(tr_first_q + ROB_W'(l))];
+            if (t.half) $fwrite(tr_fd, "I %0d %0d %h %h", tr_cycle_q, t.priv, t.pc, t.raw[15:0]);
+            else        $fwrite(tr_fd, "I %0d %0d %h %h", tr_cycle_q, t.priv, t.pc, t.raw);
+            if (t.writes)
+              $fwrite(tr_fd, " %s%0d=%h", t.dst.fp ? "f" : "x", t.rd, tr_reg[{t.dst.fp, t.dst.tag}]);
+            if (t.csr) $fwrite(tr_fd, " c%h=%h", t.csr_no, t.csr_value);
+            if (t.stores) $fwrite(tr_fd, " m%h:%0d=%h", t.va, 4'd1 << t.size, t.data);
+            $fwrite(tr_fd, "\n");
+          end
+        if (tr_trap_q)
+          $fwrite(tr_fd, "E %0d %0d %h %h %h\n", tr_cycle_q, tr_trap_priv_q, tr_trap_pc_q,
+                  tr_trap_cause_q, tr_trap_tval_q);
+      end
+      for (int l = 0; l < int'(NUM_LANES); l++) tr_commit_q[l] <= commit[l].valid;
+      tr_first_q      <= progress.oldest[ROB_W-1:0];
+      tr_csr_q        <= csr_we && !csr_illegal;
+      tr_csr_at_q     <= head_runs.rob[ROB_W-1:0];
+      tr_trap_q       <= trap;
+      tr_trap_priv_q  <= priv;
+      tr_trap_pc_q    <= trap_pc;
+      tr_trap_cause_q <= trap_cause;
+      tr_trap_tval_q  <= trap_tval;
+
+      // Results
+      for (int l = 0; l < int'(NUM_LANES); l++)
+        if (alu_write[l].valid) tr_reg[{1'b0, alu_write[l].tag}] = alu_write[l].data;
+      if (load_write.valid) tr_reg[{load_write.fp, load_write.tag}] = load_write.data;
+      // Stores: of the head, and of the window by their place in the store queue
+      if (head_rsp && (head_op == DOP_STORE)) begin
+        tr[head_runs.rob[ROB_W-1:0]].stores = 1'b1;
+        tr[head_runs.rob[ROB_W-1:0]].va = head_va;
+        tr[head_runs.rob[ROB_W-1:0]].data = u_head.store_data;
+        tr[head_runs.rob[ROB_W-1:0]].size = u_head.c.funct3[1:0];
+      end
+      if (search.valid && search.is_store) begin
+        tr[search.rob[ROB_W-1:0]].stores = 1'b1;
+        tr[search.rob[ROB_W-1:0]].va = u_mem.addr_q;
+        tr[search.rob[ROB_W-1:0]].size = u_mem.m1_q.funct3[1:0];
+      end
+      if (tr_data_q) tr[tr_store_at[tr_data_at_q]].data = opnd[1];
+      tr_data_q    <= data_go.valid && !flush.valid;
+      tr_data_at_q <= data_go.store[STORE_W-1:0];
+
+      // From rename into the window
+      for (int l = 0; l < int'(NUM_LANES); l++)
+        if (uop[l].d.valid) begin
+          tr[uop[l].rob[ROB_W-1:0]] = '{
+              pc: uop[l].d.pc, raw: tr_raw_q[l][31:0], half: tr_raw_q[l][32], priv: priv,
+              writes: uop[l].d.writes, rd: uop[l].d.rd, dst: uop[l].dst, default: '0};
+          if (uop[l].d.unit == U_STORE)
+            tr_store_at[uop[l].store[STORE_W-1:0]] = uop[l].rob[ROB_W-1:0];
+        end
+      // Into decode and out of it
+      for (int l = 0; l < int'(NUM_LANES); l++)
+        if (take[l]) tr_raw_q[l] <= tr_raw.pop_front();
+      if (flush.valid ? flush.steer : (resolve.valid && resolve.redirect))
+        tr_raw.delete();
+      else
+        for (int l = 0; l < 2; l++)
+          if ((l == 0) ? give1 : give2)
+            tr_raw.push_back({fetched[l].rvc, fetched[l].rvc ? {16'd0, fetched[l].parcel} : fetched[l].instr});
+    end
+  /* verilator lint_on BLKSEQ */
+`endif
+endmodule
+`default_nettype wire
