@@ -13,6 +13,8 @@
 //      mret; exactly once around a trap, whose handler reads the result
 //      and uses the unit itself
 //   5: a dependent chain takes the same time for any operands
+//   6: a carry-less multiply (several cycles, #209) that a trap removes
+//      does not hold up the handler
 // Code is run twice, the second time from a warm cache.
 // Convention: t0 = test number, exit store 0 = pass.
     .option arch, +v
@@ -354,6 +356,11 @@
     addi s5, s5, 1
     \insn
     SUM_IS s10
+    clmulh a6, s7, s7           // right between two carry-less multiplies
+    \insn
+    clmulh a4, s7, s7
+    bne a4, a6, fail
+    SUM_IS s10
     addi s11, s11, -1
     bnez s11, .Lstall\@
 .endm
@@ -506,6 +513,38 @@ time:
     addi s3, s3, 16
     addi s11, s11, -1
     bnez s11, time
+
+    // ---- 6: a trap, then a clmul behind n other instructions: in MEM, in
+    // EX or not yet there when the trap is taken. Each takes as long as
+    // the first one, n = 8 (one cycle more is allowed, as in 5).
+    li t0, 6
+    li s2, 0
+    .option push
+    .option norvc
+    .irp n, 8, 0, 1, 2, 3, 4
+    li s10, 6
+    li a4, -1
+    .balign 64
+1:  la s9, 2f
+    csrr s5, mcycle
+2:  ecall
+    .rept \n
+    nop
+    .endr
+    clmul a3, s7, s7
+    .rept 8 - \n
+    nop
+    .endr
+    csrr s6, mcycle
+    sub s6, s6, s5
+    minu a4, a4, s6
+    addi s10, s10, -1
+    bnez s10, 1b
+    bnez s2, 3f
+    addi s2, a4, 1
+3:  bltu s2, a4, fail
+    .endr
+    .option pop
 
 pass:
     li t1, 0x10000000

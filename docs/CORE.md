@@ -541,13 +541,14 @@ Tests: `alu_tb.cpp` (every amount, against plain C++ shifts),
 in EX, next to the ALU. The rest are in `rtl/core/slop_crypto_pipe.sv`
 (#207), which works like the multiplier below: it samples the operands
 as the instruction leaves EX and moves with the pipeline registers. A
-new instruction can start every cycle, and none takes longer for some
-operands than for others.
+new instruction can start every cycle, except behind a carry-less
+multiply, and none takes longer for some operands than for others.
 
 | instructions | result ready | instructions that read it wait |
 |---|---|---|
-| `sha256*`, `sha512*`, `xperm4/8`, `clmul*`, `clz*`, `ctz*`, `cpop*` | end of MEM, like MUL | 1 cycle |
+| `sha256*`, `sha512*`, `xperm4/8`, `clz*`, `ctz*`, `cpop*` | end of MEM, like MUL | 1 cycle |
 | `aes64*` (`slop_aes`) | WB, like MULH | 2 cycles |
+| `clmul*` (`slop_clmul`) | end of MEM, where it stays for five cycles | 5 cycles, all others behind it 4 |
 
 - **Waiting.** `cry_stall` is the wait in ID. No instruction in EX reads
   a result that is still in the unit (`a_mul_fwd`, `a_lane1_mul`).
@@ -564,12 +565,25 @@ operands than for others.
   checked in Vivado yet (#233). The table is filled from `aes_sbox_fi`,
   the function of the other version, and is only read for an AES
   instruction.
+- **Carry-less multiply** (#209) has one multiplier, for the low half of
+  a 32x32-bit product, and uses it four times. That is enough, because
+  only the half of the 128-bit product that is asked for is computed,
+  and `clmulh` and `clmulr` are `clmul` with the bits of the operands and
+  of the result in reversed order. The steps are listed in
+  `slop_clmul.sv`. Meanwhile `busy_o`, a register, holds the pipeline
+  through `mem_stall`, also for instructions that do not need the
+  result. A trap ends the multiply at once.
+  In Yosys the FPGA version of the crypto unit has 2,112 LUTs with it. It
+  had 3,963 with a multiplier that takes one cycle. Two steps (two such
+  multipliers) or three (one full 32x32-bit multiplier, Karatsuba) save
+  about 300 LUTs less.
 - **SHA** is eight separate XORs, 435 LUTs in Yosys. Sharing the
   rotations between the instructions (#210) was tried in three forms:
   407, 445 and 691 LUTs. The best one saves 28 LUTs, needs one more
   level, and is larger once the FPGA's wide multiplexers are used.
-- **Unused parts keep still.** The registers of AES, `clmul`, `xperm` and
-  the rest are only written for an instruction of their own.
+- **Unused parts keep still.** The registers of AES and of the rest are
+  only written for an instruction of their own. `clmul` has its operands
+  in the registers of `xperm` and bit counting.
 - **Tests:** `crypto_pipe_tb.cpp` (results and latency of both versions,
   against a golden model), `crypto_pipe_directed.S`, `crypto_irq_directed.S`.
 
