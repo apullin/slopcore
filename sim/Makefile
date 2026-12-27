@@ -70,7 +70,7 @@ CORE_RTL := $(PKG) $(RTL)/slop_cache_pkg.sv $(RTL)/slop_regfile.sv \
             $(RTL)/slop_decoder.sv \
             $(RTL)/slop_pmp.sv $(RTL)/slop_csr.sv $(RTL)/slop_mmu.sv \
             $(RTL)/slop_bpred.sv $(RTL)/slop_jpred.sv \
-            $(RTL)/slop_vlegal.sv $(RTL)/slop_amo.sv $(RTL)/slop_core.sv
+            $(RTL)/slop_vlegal.sv $(RTL)/slop_amo.sv $(RTL)/slop_vls.sv $(RTL)/slop_core.sv
 # L1 caches + CPU wrapper (slop_cpu is the harness top).
 CACHE_RTL := $(RTL)/slop_cache_pkg.sv $(RTL)/slop_sram_sp.sv \
              $(RTL)/slop_icache.sv $(RTL)/slop_dcache.sv \
