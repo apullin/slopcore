@@ -13,6 +13,7 @@
 #
 #   make -C sim -f Makefile.oops oops-core-tb       # build/sim/oops_core_tb
 #   make -C sim -f Makefile.oops oops-soc-rtl-tb    # build/sim/oops_soc_rtl_tb
+#   make -C sim -f Makefile.oops oops-ram-range     # both ends of the RAM on it
 #   make -C sim -f Makefile.oops oops-ptw-preempt   # 3 tests x 3 bus timings
 #   make -C sim -f Makefile.oops oops-ptw-walker    # all walker tests x 3 timings
 # OOPS_CFG=fpga builds and runs the same in the FPGA configuration
@@ -34,7 +35,7 @@ OOPS_DEFS := $(if $(OOPS_CFG),$(SRAM_DEF_$(OOPS_CFG)))
 OOPS_CORE_TB := oops_core_tb$(OOPS_SFX)
 OOPS_LOG := oops$(OOPS_SFX)
 
-.PHONY: oops-core-tb oops-soc-rtl-tb oops-ptw-preempt
+.PHONY: oops-core-tb oops-soc-rtl-tb oops-ram-range oops-ptw-preempt
 oops-core-tb: $(BUILD)/$(OOPS_CORE_TB)
 oops-soc-rtl-tb: $(BUILD)/oops_soc_rtl_tb$(OOPS_SFX)
 
@@ -49,9 +50,14 @@ $(BUILD)/$(OOPS_CORE_TB): $(ROOT)/tb/cpp/core_tb.cpp $(ROOT)/tb/cpp/mbus_model.h
 $(BUILD)/oops_soc_rtl_tb$(OOPS_SFX): $(ROOT)/tb/cpp/soc_rtl_tb.cpp $(ROOT)/tb/cpp/mbus_model.h $(SOC_RTL) $(FPU_INC) \
                           $(OOPS_CHK) $(OOPS_DPI) | $(BUILD) $(OBJ)
 	$(VERILATOR) $(VFLAGS_FAST) $(OBJ)/oops_socrtl$(OOPS_SFX) $(OOPS_VFLAGS) $(OOPS_DEFS) --top-module slop_soc_top \
-	  -CFLAGS -I$(abspath $(ROOT)/tb/cpp) \
+	  "-GRAM_CACHE_SIZE=$(SOC_RAM)" -CFLAGS -I$(abspath $(ROOT)/tb/cpp) \
 	  -o $(abspath $@) $(SOC_RTL) $(OOPS_CHK) \
 	  $(abspath $(ROOT)/tb/cpp/soc_rtl_tb.cpp) $(abspath $(OOPS_DPI))
+
+# socrtl-ram-range (sim/Makefile) under the checker, which ends it at the
+# first load or fetch that gives something else than the memory holds.
+oops-ram-range: $(BUILD)/oops_soc_rtl_tb$(OOPS_SFX) $(SOCFW)/ram_range_test.bin
+	cd $(BUILD) && OOPSCHK_FATAL=1 ./oops_soc_rtl_tb$(OOPS_SFX) 1000000 $(CORE_RAND_ARGS) $(RAM_RANGE)
 
 # The fetch-walk preemption tests (also in core-test) under the
 # checker at three bus timings; each run's log is
