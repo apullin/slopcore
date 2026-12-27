@@ -4,7 +4,8 @@ The planned out-of-order core (#185) gains its speed from a few circuits
 that must finish within one clock cycle. If they take two, much of the gain
 is lost. So they are built first, each alone, in [`rtl/ooo`](../rtl/ooo), to
 see whether 300 MHz is possible before the core is written (#187). Nothing
-here is part of today's core.
+here is part of today's core. [OOO_DESIGN.md](OOO_DESIGN.md) says how the core
+is built and what it changes in these circuits.
 
 **The clock is not measured yet.** [`ooo_clock.tcl`](../fpga/scripts/ooo_clock.tcl)
 places and routes every circuit on the F2's FPGA, but has not been run. Until
