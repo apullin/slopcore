@@ -78,7 +78,7 @@ jobs:
           set -o pipefail
           ccache -z
           make -C sim -j4 --output-sync=target BJOBS=1 alu muldiv muldiv_mc \
-            decoder regfile csr plic mmu fpu bext crypto_pipe rvc bpred vec icache dcache \
+            decoder regfile csr plic mmu fpu bext crypto_pipe rvc bpred vec icache dcache l2cache \
             2>&1 | tee build-ci-unit.log
           grep -E "TB PASS" build-ci-unit.log >> "$GITHUB_STEP_SUMMARY"
           ccache -s
@@ -215,12 +215,73 @@ jobs:
             sw/examples/aes/aes.c sw/sdk/lib/slop_crypto_lib.c -o build/aes
           qemu-riscv64 -cpu "$CPU" build/aes
 
+  # The FPGA top with the second-level cache on. No F2 image has it yet, so
+  # a pull request runs this only if it changes something near the cache;
+  # main always does.
+  l2-cache:
+    name: SoC with a second-level cache (${{ matrix.kib }} KiB)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        kib: [16, 1024]
+    steps:
+      - name: Check out Slopcore
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2  # a pull request is tested as a merge into main
+
+      - name: Does this change concern the cache?
+        id: changed
+        run: |
+          run=true
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            files=$(git diff --name-only HEAD^1)
+            grep -E '^(rtl/(fpga|soc)/|rtl/core/slop_(.cache|cache_pkg|bus_arb|cpu)|sw/(fpga|soc)-tests/|tb/cpp/(fpga_top_tb|axi4_slave_model)|sim/Makefile|\.github/workflows/core-regression)' \
+              <<< "$files" || run=false
+          fi
+          echo "run=$run" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Install Verilator and RISC-V toolchain
+        if: steps.changed.outputs.run == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y verilator ccache gcc-riscv64-unknown-elf \
+            build-essential python3
+
+      - name: Cache compiled C++
+        if: steps.changed.outputs.run == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-l2-${{ matrix.kib }}-${{ github.sha }}
+          restore-keys: ccache-l2-${{ matrix.kib }}-
+
+      - name: Resets, reboots, the F2 memory map and the SDK examples
+        if: steps.changed.outputs.run == 'true'
+        shell: bash
+        run: |
+          set -o pipefail
+          make -C sim -j3 --output-sync=target BJOBS=2 fpgatop-l2-${{ matrix.kib }} \
+            2>&1 | tee build-ci-l2.log
+          grep -E "TB PASS|EXAMPLE PASS|^L2: " build-ci-l2.log >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: l2-cache-${{ matrix.kib }}-${{ github.sha }}
+          path: build-ci-l2.log
+          if-no-files-found: warn
+          retention-days: 30
+
   # The check branch protection requires on main. It keeps this name and
   # passes only if every job above did.
   core-tbs:
     name: Verilator unit + directed core TBs
     if: always()
-    needs: [unit-tbs, directed, sdk-examples, crypto-lib]
+    needs: [unit-tbs, directed, sdk-examples, crypto-lib, l2-cache]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -230,10 +291,11 @@ jobs:
           DIRECTED: ${{ needs.directed.result }}
           EXAMPLES: ${{ needs.sdk-examples.result }}
           CRYPTO: ${{ needs.crypto-lib.result }}
+          L2: ${{ needs.l2-cache.result }}
         run: |
-          echo "unit TBs: $UNIT, directed tests: $DIRECTED, SDK examples: $EXAMPLES, crypto library: $CRYPTO"
+          echo "unit TBs: $UNIT, directed tests: $DIRECTED, SDK examples: $EXAMPLES, crypto library: $CRYPTO, L2: $L2"
           [ "$UNIT" = success ] && [ "$DIRECTED" = success ] && [ "$EXAMPLES" = success ] &&
-            [ "$CRYPTO" = success ]
+            [ "$CRYPTO" = success ] && [ "$L2" = success ]
 
   riscv-tests-smoke:
     name: riscv-tests smoke subset on the core

@@ -106,7 +106,7 @@ TESTS    := rv64i_directed rv64m_directed md_directed md_irq_directed md_kill_di
 # additions to these two lists collide in every merge.
 .PHONY: core-single all alu muldiv muldiv_mc decoder regfile csr csr-desc plic mmu fpu fpu-ds1 bext crypto_pipe bpred rvc vec vec-xinit icache dcache core core-par core-quick core-quick-fpga core-par-fpga core-par-fpga-nocache core-ds1 core-xinit sw coverage clean riscv-tests riscv-dv \
         core-mdcomb srammacro directed-bins \
-        axibridge l2cache fpgatop-l2 fpgatop-quick fpgatop-aes-reset fpgatop-f2-quick fpgatop fpgatop-rvtests fpgatop-hello \
+        axibridge l2cache fpgatop-l2 fpgatop-l2-16 fpgatop-l2-1024 fpgatop-quick fpgatop-aes-reset fpgatop-f2-quick fpgatop fpgatop-rvtests fpgatop-hello \
         fpgaocl-quick fpgaocl examples examples-bins crypto-header fpgatop-examples fpgatop-f2-examples \
         crypto-lib crypto-lib-files crypto-lib-secrets $(addprefix crypto-lib-trace-,0 1 2 3)
 all: alu muldiv muldiv_mc decoder regfile csr plic mmu fpu fpu-ds1 bext crypto_pipe bpred rvc vec vec-xinit icache dcache core core-ds1 core-single core-mdcomb core-xinit srammacro axibridge l2cache fpgatop-l2 fpgatop-quick fpgatop-aes-reset fpgatop-f2-quick fpgatop-f2-examples fpgaocl-quick \
@@ -756,8 +756,13 @@ fpgatop-f2-examples: $(addprefix fpgatop-f2-example-,$(F2_EXAMPLES))
 # With the second-level cache: resets, reboots, the F2 map and the examples.
 # 16 KiB, no more than the L1 has, so that lines are evicted all the time;
 # 1 MiB on the F2 map. The last run has the cache but switched off.
-fpgatop-l2:
+# The firmware is built here first: the makes below may run side by side.
+L2_FW := $(FPGA_FW) $(addprefix $(SOCFW)/,f2_platform_test.bin f2_memtest.bin) \
+         $(addprefix example-bin-,$(EXAMPLES) $(F2_EXAMPLES))
+fpgatop-l2: fpgatop-l2-16 fpgatop-l2-1024
+fpgatop-l2-16: $(L2_FW)
 	$(MAKE) L2_KIB=16 fpgatop-quick fpgatop-examples fpgatop-aes-reset
+fpgatop-l2-1024: $(L2_FW)
 	$(MAKE) L2_KIB=1024 fpgatop-f2-quick fpgatop-f2-examples
 	$(MAKE) L2_KIB=1024 fpgatop-f2-examples FPGA_AXI_ARGS="$(FPGA_AXI_ARGS) --no-l2"
 
