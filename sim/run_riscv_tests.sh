@@ -16,7 +16,7 @@
 set -u
 cd "$(dirname "$0")/.."
 
-RT=${RISCV_TESTS_DIR:-third_party/cva6/tmp/riscv-tests}
+RT=${RISCV_TESTS_DIR:-third_party/riscv-tests}
 BUILD=build/riscv-tests
 CORE_TB=${CORE_TB:-build/sim/core_tb}
 # Extra harness options (e.g. bus latency) for every run.

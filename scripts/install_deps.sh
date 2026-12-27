@@ -134,8 +134,8 @@ mkdir -p third_party
 echo "== Fetching Berkeley SoftFloat ${SOFTFLOAT_COMMIT:0:8} =="
 clone_pin third_party/berkeley-softfloat-3 \
   https://github.com/ucb-bar/berkeley-softfloat-3.git "$SOFTFLOAT_COMMIT"
-# `make riscv-tests`: point sim/run_riscv_tests.sh here with
-# RISCV_TESTS_DIR (deps/env.sh exports it).
+# `make riscv-tests` looks here; deps/env.sh exports RISCV_TESTS_DIR, so
+# that other worktrees find it too.
 echo "== Fetching riscv-tests ${RISCV_TESTS_COMMIT:0:8} =="
 clone_pin third_party/riscv-tests \
   https://github.com/riscv-software-src/riscv-tests.git "$RISCV_TESTS_COMMIT"
