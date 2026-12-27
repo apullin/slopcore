@@ -241,6 +241,7 @@ instruction starts that has its operands and a free unit.
 | Multiply, AES, SHA, XPERM, bit counts | 4 | 1 |
 | Carry-less multiply | 7 | 5 |
 | Divide with n steps, two bits each | 7 + n | 6 + n |
+| Divide by zero or with an overflow | 6 | 5 |
 
 - **One slot per cycle.** A result takes the slot of a load, booked four cycles
   before. A multiply needs its slot at a fixed time, so it does not start when a
