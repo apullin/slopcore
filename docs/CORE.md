@@ -245,8 +245,9 @@ Pipeline behaviour:
   with the next one fetched.
 
   Lane 0 is the full pipeline. Lane 1 (`idex1_*`, `exmem1_*`,
-  `memwb1_*`) has one ALU and takes only `OP`, `OP-IMM`, `LUI` and
-  `AUIPC` instructions that the ALU executes. It cannot trap, redirect
+  `memwb1_*`) has one ALU and takes only `OP`, `OP-IMM` (and their
+  32-bit forms), `LUI` and `AUIPC` instructions that the ALU executes,
+  rotates and `bext` included. It cannot trap, redirect
   or stall, so every exception, memory access, CSR access and redirect
   is still in lane 0. ID issues a pair (`pair`) when:
   - one of the two is such an ALU instruction and the other is an ALU,
@@ -507,10 +508,31 @@ and `trap_halt_i` freezes on the first trap for the
 with a store to `0x1000_0000` (0 = pass, nonzero = failing
 test number).
 
+## Shifter in `slop_alu`
+
+Each of the two ALUs has one shifter (#211) for all shifts and rotates,
+`slli.uw` and `bext`, 64 and 32 bits wide:
+
+- **Rotate.** The operand is rotated right by `n`: the amount, or minus
+  the amount for a shift or rotate to the left. A 32-bit operation
+  rotates two copies of its word and uses the lower half.
+- **Mask.** `n` bits have come round to the top. A right shift
+  overwrites them with zeros or the sign, a left shift overwrites all
+  others, a rotate keeps everything. `bext` keeps only bit 0.
+
+The rotates cost no extra logic in the ALU, so they are in both lanes
+and pair like shifts. `bset`, `bclr` and `binv` stay in `slop_bext`: from
+this mask they would cost about 490 LUTs more in each ALU and save 104
+there. A funnel shifter was larger (1,151 against 804 LUTs for the whole
+ALU, Yosys).
+
+Tests: `alu_tb.cpp` (every amount, against plain C++ shifts),
+`shift_directed.S` (both lanes, against additions and logic).
+
 ## Bit manipulation and crypto: `slop_bext` and `slop_crypto_pipe`
 
-`rtl/core/slop_bext.sv` does the short bit-manipulation instructions in
-EX, next to the ALU. The others are in `rtl/core/slop_crypto_pipe.sv`
+`rtl/core/slop_bext.sv` does the other short bit-manipulation instructions
+in EX, next to the ALU. The rest are in `rtl/core/slop_crypto_pipe.sv`
 (#207), which works like the multiplier below: it samples the operands
 as the instruction leaves EX and moves with the pipeline registers. A
 new instruction can start every cycle, and none takes longer for some

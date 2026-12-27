@@ -1,7 +1,8 @@
 // Slopcore in-house core: testbench of the one-cycle B/Zicond
 // unit (slop_bext) against the golden model in bext_golden.h.
 // Operations of slop_crypto_pipe (crypto_pipe_tb.cpp) and
-// unassigned ones must return 0 here.
+// unassigned ones must return 0 here. Shifts, rotates and BEXT
+// are in slop_alu (alu_tb.cpp).
 
 #include <cstdint>
 #include <cstdio>
@@ -49,9 +50,8 @@ int main(int argc, char** argv) {
     for (uint64_t x : edges)
       for (uint64_t y : edges) cmp(op, x, y);
     for (int i = 0; i < 800; i++) cmp(op, rng(), rng());
-    // shift-amount sweeps for rotate/bit ops
-    if (op == 23 || op == 24 || op == 25 || op == 26 ||
-        (op >= 32 && op <= 35) || op == 7)
+    // every bit number for bclr, binv, bset
+    if (op == 32 || op == 34 || op == 35)
       for (int sh = 0; sh < 70; sh++) cmp(op, rng(), sh);
   }
 
