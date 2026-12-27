@@ -81,13 +81,21 @@ module slop_oops_chk (
   import "DPI-C" function void oops_summary();
 
   longint     cyc_q;
-  logic [63:0] d_addr_q, d_wdata_q;
-  logic [1:0]  d_op_q;
-  logic [7:0]  d_be_q;
-  logic        d_cach_q, d_walk_q;
+  typedef struct packed {
+    logic [63:0] addr, wdata;
+    logic [1:0]  op;
+    logic [7:0]  be;
+    logic        cach, walk;
+  } dreq_t;
+  dreq_t       d_req, d_req_q;
   logic [63:0] i_addr_q;
   logic        i_cach_q;
   longint      i_epoch_q;
+
+  // The request a response belongs to: the D$ answers a look-ahead hit
+  // (#110) in the cycle that accepts it, everything else later.
+  assign d_req = (dreq_valid && dreq_ready)
+      ? {dreq_addr, dreq_wdata, dreq_op, dreq_be, d_cacheable, !mem_issue} : d_req_q;
 
   bit trace_on;
   int unsigned traceu_left;  // +oopstraceu=N: first N user-mode (priv 0) trace lines
@@ -111,21 +119,14 @@ module slop_oops_chk (
       cyc_q <= 0;
     end else begin
       cyc_q <= cyc_q + 1;
-      if (dreq_valid && dreq_ready) begin
-        d_addr_q <= dreq_addr;
-        d_wdata_q <= dreq_wdata;
-        d_op_q <= dreq_op;
-        d_be_q <= dreq_be;
-        d_cach_q <= d_cacheable;
-        d_walk_q <= !mem_issue;
+      d_req_q <= d_req;
+      if (drsp_valid && d_req.cach) begin
+        if (d_req.op == 2'd0) oops_d_load(cyc_q, d_req.addr, drsp_rdata, int'(d_req.walk));
+        else if (d_req.op == 2'd1) oops_d_store(cyc_q, d_req.addr, d_req.wdata, int'(d_req.be),
+                                                 int'(d_req.walk));
       end
-      if (drsp_valid && d_cach_q) begin
-        if (d_op_q == 2'd0) oops_d_load(cyc_q, d_addr_q, drsp_rdata, int'(d_walk_q));
-        else if (d_op_q == 2'd1) oops_d_store(cyc_q, d_addr_q, d_wdata_q, int'(d_be_q),
-                                              int'(d_walk_q));
-      end
-      if (walk_rsp && ((d_addr_q != walk_addr) || ((d_op_q == 2'd1) != walk_we))) begin
-        oops_stale_walk(cyc_q, d_addr_q, int'(d_op_q == 2'd1), walk_addr, int'(walk_we),
+      if (walk_rsp && ((d_req.addr != walk_addr) || ((d_req.op == 2'd1) != walk_we))) begin
+        oops_stale_walk(cyc_q, d_req.addr, int'(d_req.op == 2'd1), walk_addr, int'(walk_we),
                         drsp_rdata, int'(mmu_is_data), mmu_va, int'(mmu_level),
                         int'(priv), fetch_va, mem_va);
       end
