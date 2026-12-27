@@ -552,29 +552,28 @@ vec-xinit: $(BUILD)/vec_tb_xinit
 	done
 
 ## ---- L1 cache unit tests ----------------------------------------------
-# Small geometry (4 sets x 2 ways x 32 B lines) so the random
-# streams hit every miss/evict/write-back path constantly; two
-# cacheable windows with I/O around them.
-CACHE_TB_G := -GSETS=4 -GWAYS=2 -GLINE_BYTES=32 \
+# Small geometry (4 sets of 32 B lines) so the random streams hit every
+# miss/evict/write-back path constantly, with 1, 2, 4 and 8 ways; two
+# cacheable windows with I/O around them. cache_tb_rule: cache, name of the
+# build, ways, defines. srammacro runs the _oreg and _fpga builds.
+CACHE_TB_G := -GSETS=4 -GLINE_BYTES=32 \
               "-GC0_BASE=64'h1000" "-GC0_SIZE=64'h2000" \
               "-GC1_BASE=64'h0080000000000000" "-GC1_SIZE=64'h0080000000000000"
-$(BUILD)/dcache_tb: $(ROOT)/tb/cpp/dcache_tb.cpp $(ROOT)/tb/cpp/mbus_model.h $(CACHE_RTL) | $(BUILD) $(OBJ)
-	$(VERILATOR) $(VFLAGS) $(OBJ)/dcache --top-module slop_dcache $(CACHE_TB_G) \
-	  -CFLAGS -I$(abspath $(ROOT)/tb/cpp) \
-	  -o $(abspath $(BUILD)/dcache_tb) $(CACHE_RTL) \
-	  $(abspath $(ROOT)/tb/cpp/dcache_tb.cpp)
+CACHE_TB_WAYS := 1 2 4 8
+define cache_tb_rule
+$(BUILD)/$(1)_tb$(2)_w$(3): $(ROOT)/tb/cpp/$(1)_tb.cpp $(ROOT)/tb/cpp/mbus_model.h $(CACHE_RTL) | $(BUILD) $(OBJ)
+	$(VERILATOR) $(VFLAGS) $(OBJ)/$(1)$(2)_w$(3) --top-module slop_$(1) $(CACHE_TB_G) -GWAYS=$(3) $(4) \
+	  -CFLAGS "-I$(abspath $(ROOT)/tb/cpp) -DWAYS=$(3)" \
+	  -o $(abspath $(BUILD))/$(1)_tb$(2)_w$(3) $(CACHE_RTL) \
+	  $(abspath $(ROOT)/tb/cpp/$(1)_tb.cpp)
+endef
+$(foreach c,icache dcache,$(foreach w,$(CACHE_TB_WAYS),\
+  $(eval $(call cache_tb_rule,$(c),,$(w),)) \
+  $(eval $(call cache_tb_rule,$(c),_oreg,$(w),+define+SLOP_SRAM_OREG)) \
+  $(eval $(call cache_tb_rule,$(c),_fpga,$(w),+define+SLOP_FPGA_TIMING))))
 
-dcache: $(BUILD)/dcache_tb
-	cd $(BUILD) && COV_FILE=cov_dcache.dat ./dcache_tb
-
-$(BUILD)/icache_tb: $(ROOT)/tb/cpp/icache_tb.cpp $(ROOT)/tb/cpp/mbus_model.h $(CACHE_RTL) | $(BUILD) $(OBJ)
-	$(VERILATOR) $(VFLAGS) $(OBJ)/icache --top-module slop_icache $(CACHE_TB_G) \
-	  -CFLAGS -I$(abspath $(ROOT)/tb/cpp) \
-	  -o $(abspath $(BUILD)/icache_tb) $(CACHE_RTL) \
-	  $(abspath $(ROOT)/tb/cpp/icache_tb.cpp)
-
-icache: $(BUILD)/icache_tb
-	cd $(BUILD) && COV_FILE=cov_icache.dat ./icache_tb
+icache dcache: %: $(foreach w,$(CACHE_TB_WAYS),$(BUILD)/%_tb_w$(w))
+	cd $(BUILD) && for w in $(CACHE_TB_WAYS); do COV_FILE=cov_$*_w$$w.dat ./$*_tb_w$$w || exit 1; done
 
 ## ---- Core harness + directed software ---------------------------------
 # core_tb cacheability: [0, 0x1000_0000) (directed tests at PA 0)
@@ -1166,6 +1165,7 @@ SRAM_DEF_vrforeg   := +define+SLOP_VRF_OREG
 SRAM_DEF_fpga      := +define+SLOP_VRF_OREG +define+SLOP_FPGA_TIMING
 # Cache geometry overrides (slop_cpu / slop_soc_top parameters).
 SRAM_GEO_sky130    := $(addprefix -G,$(SLOP_SOC_PARAMS_SKY130))
+SRAM_GEO_fakeram45 := $(addprefix -G,$(SLOP_SOC_PARAMS_NANGATE45))
 SRAM_MOD_fakeram45 := $(addprefix $(ROOT)/flow/designs/nangate45/slop_soc/sram/,\
   fakeram45_256x64_1r1w.v fakeram45_512x64.v fakeram45_64x44.v)
 SRAM_MOD_sky130 := $(addprefix $(ROOT)/flow/designs/sky130hd/slop_soc/sram/,\
@@ -1207,31 +1207,14 @@ $(BUILD)/soc_rtl_tb_%: $(ROOT)/tb/cpp/soc_rtl_tb.cpp $(ROOT)/tb/cpp/mbus_model.h
 # All directed-test binaries (used by vendor_model_check.sh).
 directed-bins: $(addprefix $(BUILD)/,$(addsuffix .bin,$(TESTS)))
 
-# I$/D$ unit tests (small geometry) with two-cycle array reads.
-$(BUILD)/%cache_tb_oreg: $(ROOT)/tb/cpp/%cache_tb.cpp $(ROOT)/tb/cpp/mbus_model.h $(CACHE_RTL) | $(BUILD) $(OBJ)
-	$(VERILATOR) $(VFLAGS) $(OBJ)/$*cache_oreg --top-module slop_$*cache $(CACHE_TB_G) \
-	  $(SRAM_DEF_oreg) -CFLAGS -I$(abspath $(ROOT)/tb/cpp) \
-	  -o $(abspath $@) $(CACHE_RTL) \
-	  $(abspath $(ROOT)/tb/cpp/$*cache_tb.cpp)
-
-# The same with the FPGA_TIMING structures (#53: idle-cycle array reads).
-$(BUILD)/%cache_tb_fpga: $(ROOT)/tb/cpp/%cache_tb.cpp $(ROOT)/tb/cpp/mbus_model.h $(CACHE_RTL) | $(BUILD) $(OBJ)
-	$(VERILATOR) $(VFLAGS) $(OBJ)/$*cache_fpga --top-module slop_$*cache $(CACHE_TB_G) \
-	  $(SRAM_DEF_fpga) -CFLAGS -I$(abspath $(ROOT)/tb/cpp) \
-	  -o $(abspath $@) $(CACHE_RTL) \
-	  $(abspath $(ROOT)/tb/cpp/$*cache_tb.cpp)
-
 srammacro: $(addprefix $(BUILD)/vec_tb_,$(SRAM_MACROS)) $(addprefix $(BUILD)/core_tb_,$(SRAM_MACROS)) \
            $(addprefix $(BUILD)/soc_rtl_tb_,$(SRAM_MACROS)) \
-           $(BUILD)/dcache_tb_oreg $(BUILD)/icache_tb_oreg \
-           $(BUILD)/dcache_tb_fpga $(BUILD)/icache_tb_fpga \
+           $(foreach c,icache dcache,$(foreach w,$(CACHE_TB_WAYS),$(BUILD)/$(c)_tb_oreg_w$(w) $(BUILD)/$(c)_tb_fpga_w$(w))) \
            $(addprefix $(BUILD)/,$(addsuffix .bin,$(TESTS))) $(SOCFW)/cpu_soc_test.bin
-	cd $(BUILD) && for c in dcache icache; do \
-	  COV_FILE=nocov_$${c}_oreg.dat ./$${c}_tb_oreg > srammacro.log 2>&1 || { cat srammacro.log; exit 1; }; \
-	  tail -1 srammacro.log | sed "s/$$/ [SRAM_OREG]/"; \
-	  COV_FILE=nocov_$${c}_fpga.dat ./$${c}_tb_fpga > srammacro.log 2>&1 || { cat srammacro.log; exit 1; }; \
-	  tail -1 srammacro.log | sed "s/$$/ [FPGA_TIMING]/"; \
-	done; \
+	cd $(BUILD) && for c in dcache icache; do for b in oreg fpga; do for w in $(CACHE_TB_WAYS); do \
+	  COV_FILE=nocov_$${c}_$$b.dat ./$${c}_tb_$${b}_w$$w > srammacro.log 2>&1 || { cat srammacro.log; exit 1; }; \
+	  tail -1 srammacro.log | sed "s/$$/ [$$b, $$w ways]/"; \
+	done; done; done; \
 	for m in $(SRAM_MACROS); do \
 	  ./vec_tb_$$m > srammacro.log 2>&1 || { cat srammacro.log; exit 1; }; \
 	  tail -1 srammacro.log | sed "s/$$/ [SRAM macro $$m]/"; \

@@ -18,12 +18,15 @@
 // SRAM_OREG the lookup waits one cycle in S_RD, so a hit answers
 // two cycles after acceptance instead of one.
 //
+// The lookup and the choice of the victim are built like the D$'s, see
+// "Many ways at a high clock" in slop_dcache.sv.
+//
 // Bus side: line refill = one read burst of LINE_BYTES/8 beats;
 // uncacheable fetches are single beats.
 `default_nettype none
 module slop_icache import slop_cache_pkg::*; #(
     parameter int unsigned SETS = 64,
-    parameter int unsigned WAYS = 2,
+    parameter int unsigned WAYS = 8,
     parameter int unsigned LINE_BYTES = 64,
     parameter logic [63:0] C0_BASE = 64'h0000_0000_8000_0000,
     parameter logic [63:0] C0_SIZE = 64'h0000_0000_8000_0000,
@@ -82,7 +85,8 @@ module slop_icache import slop_cache_pkg::*; #(
 
   logic [63:0] r_addr_q;
   logic [SETS-1:0] valid_q [WAYS];
-  logic [WAY_W-1:0] victim_q, rr_q;
+  logic [WAYS-1:0]  used_q [SETS];  // small RAMs without a reset
+  logic [WAY_W-1:0] victim_q;
   logic [BW-1:0]    cnt_q;
   logic             fill_kill_q;  // inval_i seen during this refill
   logic [63:0]      unc_rdata_q;  // registered uncached fetch data
@@ -127,37 +131,35 @@ module slop_icache import slop_cache_pkg::*; #(
     );
   end
 
-  logic [WAYS-1:0]  hit_vec;
-  logic             hit, any_invalid;
-  logic [WAY_W-1:0] hit_way, victim;
+  logic [WAYS-1:0]  lk_valid, lk_used, hit_vec, pick;
+  logic             hit, all_used;
+  logic [WAY_W-1:0] victim;
+  logic [63:0]      hit_rdata;
   always_comb begin
-    hit_way = '0;
-    victim = rr_q;
-    any_invalid = 1'b0;
+    lk_used = used_q[r_idx];
+    hit_rdata = '0;
     for (int w = 0; w < int'(WAYS); w++) begin
-      hit_vec[w] = valid_q[w][r_idx] && (tag_rdata[w] == f_tag(r_addr_q));
+      lk_valid[w] = valid_q[w][r_idx];
+      hit_vec[w] = lk_valid[w] && (tag_rdata[w] == f_tag(r_addr_q));
+      hit_rdata |= hit_vec[w] ? data_rdata[w] : 64'd0;
     end
-    for (int w = int'(WAYS) - 1; w >= 0; w--) begin
-      if (hit_vec[w]) hit_way = WAY_W'(w);
-      if (!valid_q[w][r_idx]) begin
-        victim = WAY_W'(w);
-        any_invalid = 1'b1;
-      end
-    end
+    // An empty way, else one not used lately, else way 0.
+    pick = (&lk_valid) ? ~lk_used : ~lk_valid;
+    victim = '0;
+    for (int w = int'(WAYS) - 1; w >= 0; w--) if (pick[w]) victim = WAY_W'(w);
   end
   assign hit = |hit_vec;
+  assign all_used = &(lk_valid & lk_used);
 
   logic req_cacheable;
   assign req_cacheable = pma_cacheable(req_addr_i, cache_en_i,
                                        C0_BASE, C0_SIZE, C1_BASE, C1_SIZE);
-  logic [63:0] hit_word;
-  assign hit_word = data_rdata[hit_way];
 
   assign rsp_valid_o = ((state_q == S_LOOKUP) && hit) ||
                        (state_q == S_UNC_DONE);
   // Registered uncached response: no bus input reaches the core
   // combinationally.
-  assign rsp_rdata_o = (state_q == S_UNC_DONE) ? unc_rdata_q : hit_word;
+  assign rsp_rdata_o = (state_q == S_UNC_DONE) ? unc_rdata_q : hit_rdata;
   assign rsp_wide_o = (state_q != S_UNC_DONE);
 
   always_comb begin
@@ -222,13 +224,18 @@ module slop_icache import slop_cache_pkg::*; #(
     endcase
   end
 
+  // Set by every hit, and the lookup after a refill is one.
+  always_ff @(posedge clk_i) begin
+    for (int w = 0; w < int'(WAYS); w++)
+      if ((state_q == S_LOOKUP) && (hit_vec[w] || (!hit && all_used))) used_q[r_idx][w] <= hit;
+  end
+
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       state_q <= S_IDLE;
       r_addr_q <= 64'd0;
       for (int w = 0; w < int'(WAYS); w++) valid_q[w] <= '0;
       victim_q <= '0;
-      rr_q <= '0;
       cnt_q <= '0;
       fill_kill_q <= 1'b0;
       unc_rdata_q <= 64'd0;
@@ -245,7 +252,6 @@ module slop_icache import slop_cache_pkg::*; #(
             state_q <= (req_valid_i && req_ready_o) ? S_RD_NEXT : S_IDLE;
           end else begin
             victim_q <= victim;
-            if (!any_invalid) rr_q <= (rr_q == WAY_W'(WAYS - 1)) ? '0 : rr_q + 1'b1;
             cnt_q <= '0;
             fill_kill_q <= 1'b0;
             state_q <= S_FILL_REQ;

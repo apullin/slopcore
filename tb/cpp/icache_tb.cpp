@@ -1,7 +1,7 @@
 // Unit testbench for slop_icache (L1 I$, read-only).
 //
-// Build geometry (sim/Makefile -G): 4 sets x 2 ways x 32-byte
-// lines; cacheable C0 = [0x1000, 0x3000), C1 = [2^55,
+// Build geometry (sim/Makefile): 4 sets of 32-byte lines and 1, 2, 4
+// or 8 ways (WAYS); cacheable C0 = [0x1000, 0x3000), C1 = [2^55,
 // 2^56); I/O fetches elsewhere are single beats.
 //
 // Random fetch streams (aligned 32-bit words, both halves of
@@ -18,8 +18,15 @@
 //   - one response per request, never in the accept cycle;
 //   - a hit accepts the next cacheable request in the cycle it
 //     answers, and never an uncached one;
+//   - a model of the tags (Tags, below) says before every lookup
+//     whether it hits and which line has to go for a miss. Every
+//     lookup is compared with it, so a wrong victim, a line that
+//     survives inval_i or reset in one of the ways, or a refill of
+//     a line that is there is found;
 //   - I/O fetches are single beats with the exact address and
-//     lanes, line refills are aligned full-line bursts.
+//     lanes, line refills are aligned full-line bursts of the line
+//     that was missing.
+// At the end it fails if a way never hit or never had to give up a line.
 #include "Vslop_icache.h"
 #include "verilated.h"
 #include "verilated_cov.h"
@@ -30,10 +37,11 @@
 #include <map>
 #include <memory>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace {
-constexpr int kLineBytes = 32;
+constexpr int kSets = 4, kWays = WAYS, kLineBytes = 32;
 constexpr uint64_t kC0Base = 0x1000, kC0Size = 0x2000;
 // C1 is the upper half of the 56-bit PA space so random lines
 // in it toggle every tag bit.
@@ -42,6 +50,31 @@ bool Cacheable(uint64_t a) {
   return (a >= kC0Base && a - kC0Base < kC0Size) ||
          (a >= kC1Base && a - kC1Base < kC1Size);
 }
+
+// Which lines the cache holds. An empty way is filled first, else the first
+// way that was not used since its bit was cleared. If there is none, all bits
+// of the set are cleared and way 0 is filled.
+struct Tags {
+  struct Line { bool valid = false, used = false; uint64_t addr = 0; };
+  Line line[kSets][kWays];
+  Line* Set(uint64_t a) { return line[a / kLineBytes % kSets]; }
+  int Find(uint64_t a) {  // the way, or -1
+    for (int w = 0; w < kWays; w++)
+      if (Set(a)[w].valid && Set(a)[w].addr == a / kLineBytes * kLineBytes) return w;
+    return -1;
+  }
+  int Victim(uint64_t a) {
+    Line* set = Set(a);
+    int w = 0;
+    while (w < kWays && set[w].valid) w++;
+    if (w < kWays) return w;
+    for (w = 0; w < kWays && set[w].used;) w++;
+    if (w < kWays) return w;
+    for (int i = 0; i < kWays; i++) set[i].used = false;
+    return 0;
+  }
+};
+
 int g_errors = 0;
 #define CHECK(c, ...)                                   \
   do {                                                  \
@@ -68,12 +101,17 @@ int main(int argc, char** argv) {
     uint64_t x = (a & ~7ull) * 0x9E3779B97F4A7C15ULL ^ (v * 0xC2B2AE3D27D4EB4FULL);
     return x ^ (x >> 29);
   };
+  // More lines for a set than there are ways.
   std::vector<uint64_t> lines_fixed;
-  for (int i = 0; i < 6; ++i) lines_fixed.push_back(kC0Base + uint64_t(i) * 4 * kLineBytes);
-  for (int i = 0; i < 4; ++i) lines_fixed.push_back(kC1Base + 0x20 + uint64_t(i) * 4 * kLineBytes);
+  for (int i = 0; i < 2 * kWays + 2; ++i) lines_fixed.push_back(kC0Base + uint64_t(i) * kSets * kLineBytes);
+  for (int i = 0; i < kWays + 2; ++i) lines_fixed.push_back(kC1Base + 0x20 + uint64_t(i) * kSets * kLineBytes);
   const std::vector<uint64_t> io_fixed = {0x0, 0x900, 0x3000, 0x80001000ULL, 0x10000000};
 
   long checks = 0, n_fetch = 0, n_inval = 0, n_kill = 0, n_io = 0, n_b2b = 0;
+  std::map<std::string, long> seen;
+  for (int w = 0; w < kWays; w++)
+    for (const char* what : {"hit", "victim"}) seen["way " + std::to_string(w) + ": " + what] = 0;
+  auto way = [&](int w, const char* what) -> long& { return seen["way " + std::to_string(w) + ": " + what]; };
   for (int phase = 0; phase < 10; ++phase) {
     MbusConfig cfg;
     cfg.seed = 900 + phase;
@@ -126,6 +164,9 @@ int main(int argc, char** argv) {
     bool have_req = false, pending = false;
     uint64_t req_addr = 0, inflight_addr = 0, inflight_ver = 0;
     int ops_left = 3000, idle = 0;
+    Tags tags, last;                 // in this cycle and in the one before
+    int fill_way = -1;               // of the refill under way, -1: none
+    bool killed = false;             // inval_i came during it
     long cyc = 0;
     while (ops_left > 0 || have_req || pending) {
       if (++cyc > 2000000) {
@@ -144,6 +185,7 @@ int main(int argc, char** argv) {
       } else if (idle > 0) {
         --idle;
       }
+      const Tags now_tags = tags;
       // Code modification + FENCE.I, sometimes mid-refill.
       bool inval = false;
       if (rnd(150) == 0) {
@@ -161,6 +203,25 @@ int main(int argc, char** argv) {
       dut->eval();
       if (inval && pending && !dut->rsp_valid_o) ++n_kill;
 
+      // The lookup of the last cycle missed: the victim is chosen from what
+      // was there then.
+      if (dut->miss_o) {
+        CHECK(pending && last.Find(inflight_addr) < 0, "phase %d missed 0x%llx, which is there",
+              phase, (unsigned long long)inflight_addr);
+        fill_way = last.Victim(inflight_addr);
+        if (last.Set(inflight_addr)[fill_way].valid) way(fill_way, "victim")++;
+        for (int w = 0; w < kWays; w++)
+          tags.Set(inflight_addr)[w].used = last.Set(inflight_addr)[w].used;
+        tags.Set(inflight_addr)[fill_way].valid = false;
+        killed = false;
+      }
+      if (fill_way >= 0) {
+        killed = killed || inval;
+        if (dut->bus_rsp_valid_i && dut->bus_rsp_last_i) {
+          if (!killed) tags.Set(inflight_addr)[fill_way] = {true, false, inflight_addr / kLineBytes * kLineBytes};
+          fill_way = -1;
+        }
+      }
       if (dut->rsp_valid_o) {
         CHECK(pending, "response with nothing outstanding");
         const uint64_t w_now = word_of(inflight_addr, version);
@@ -171,7 +232,14 @@ int main(int argc, char** argv) {
         const bool wide = cache_en && Cacheable(inflight_addr);
         CHECK(bool(dut->rsp_wide_o) == wide, "phase %d fetch 0x%llx wide %d want %d", phase,
               (unsigned long long)inflight_addr, int(dut->rsp_wide_o), int(wide));
-        if (wide) {  // the other word too, from one version
+        if (wide) {
+          const int w = tags.Find(inflight_addr);
+          CHECK(w >= 0, "phase %d hit 0x%llx, which is not there", phase, (unsigned long long)inflight_addr);
+          if (w >= 0) {
+            tags.Set(inflight_addr)[w].used = true;
+            way(w, "hit")++;
+          }
+          // The other word too, from one version.
           bool ok = false;
           for (uint64_t v = inflight_ver; v <= version; ++v) {
             ok = ok || got64 == word_of(inflight_addr, v);
@@ -219,10 +287,14 @@ int main(int argc, char** argv) {
       }
       const MbusModel::Req br = MbusSample(dut.get());
       if (br.fire && br.len != 0 &&
-          ((br.addr % kLineBytes) != 0 || br.len != kLineBytes / 8 - 1 ||
-           !cache_en || !Cacheable(br.addr))) {
+          (br.addr != inflight_addr / kLineBytes * kLineBytes || br.len != kLineBytes / 8 - 1 ||
+           fill_way < 0 || !cache_en || !Cacheable(br.addr))) {
         bad_beat = true;
       }
+      if (inval)
+        for (auto& set : tags.line)
+          for (Tags::Line& l : set) l.valid = false;
+      last = now_tags;
       dut->clk_i = 1;
       dut->eval();
       bus.Edge(br);
@@ -232,6 +304,7 @@ int main(int argc, char** argv) {
   std::printf("icache_tb: %ld checks, %ld fetches, %ld invals (%ld during a miss), %ld I/O, %ld back to back, %d errors\n",
               checks, n_fetch, n_inval, n_kill, n_io, n_b2b, g_errors);
   CHECK(n_b2b > 1000, "only %ld back-to-back requests", n_b2b);
+  for (const auto& [what, n] : seen) CHECK(n != 0, "never happened: %s", what.c_str());
   dut->final();
   if (const char* cov = std::getenv("COV_FILE")) context.coveragep()->write(cov);
   if (g_errors != 0) {

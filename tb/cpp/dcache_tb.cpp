@@ -1,8 +1,8 @@
 // Unit testbench for slop_dcache (L1 D$, write-back +
 // write-allocate) against a golden flat memory.
 //
-// Build geometry (sim/Makefile -G): 4 sets x 2 ways x 32-byte
-// lines, so a small address pool forces constant conflict
+// Build geometry (sim/Makefile): 4 sets of 32-byte lines and 1, 2, 4
+// or 8 ways (WAYS), so a small address pool forces constant conflict
 // misses, dirty evictions and clean-victim refills. Cacheable
 // windows: C0 = [0x1000, 0x3000), C1 = [2^55, 2^56) (all tag bits toggle);
 // the pool also holds I/O addresses outside both windows.
@@ -33,7 +33,8 @@
 //     equals the golden memory for every cacheable address.
 // The reset also falls in the middle of refills and write-backs.
 // At the end the testbench lists what happened while a line was in
-// the write-back buffer, and fails if one of the cases never did.
+// the write-back buffer and what each way did, and fails if one of the
+// cases never did.
 #include "Vslop_dcache.h"
 #include "verilated.h"
 #include "verilated_cov.h"
@@ -50,7 +51,7 @@
 #include <vector>
 
 namespace {
-constexpr int kSets = 4, kWays = 2, kLineBytes = 32;
+constexpr int kSets = 4, kWays = WAYS, kLineBytes = 32;
 constexpr uint64_t kC0Base = 0x1000, kC0Size = 0x2000;
 // C1 is the upper half of the 56-bit PA space so random lines
 // in it toggle every tag bit.
@@ -95,12 +96,12 @@ struct Txn {
   size_t sent = 0;             // request beats so far
 };
 
-// Which lines the cache holds: the first invalid way is filled, else the
-// next one in turn, for all sets together.
+// Which lines the cache holds. An empty way is filled first, else the first
+// way that was not used since its bit was cleared. If there is none, all bits
+// of the set are cleared and way 0 is filled.
 struct Tags {
-  struct Line { bool valid = false, dirty = false; uint64_t addr = 0; };
+  struct Line { bool valid = false, dirty = false, used = false; uint64_t addr = 0; int way = 0; };
   Line line[kSets][kWays];
-  int next = 0;
   Line* Find(uint64_t a) {
     for (Line& l : line[a / kLineBytes % kSets])
       if (l.valid && l.addr == a / kLineBytes * kLineBytes) return &l;
@@ -112,11 +113,14 @@ struct Tags {
     int w = 0;
     while (w < kWays && set[w].valid) w++;
     if (w == kWays) {
-      w = next;
-      next = (next + 1) % kWays;
+      for (w = 0; w < kWays && set[w].used;) w++;
+      if (w == kWays) {
+        for (int i = 0; i < kWays; i++) set[i].used = false;
+        w = 0;
+      }
     }
     const Line old = set[w];
-    set[w] = {true, false, a / kLineBytes * kLineBytes};
+    set[w] = {true, false, true, a / kLineBytes * kLineBytes, w};
     return old;
   }
 };
@@ -162,16 +166,24 @@ int main(int argc, char** argv) {
     for (const char* when : {"sent", "ack"}) seen[std::string(when) + ": " + what] = 0;
   for (const char* what : {"refill", "write-back", "acknowledgement"})
     seen[std::string("reset during ") + what] = 0;
+  auto way = [](int w) { return "way " + std::to_string(w) + ": "; };
+  for (int w = 0; w < kWays; w++)
+    for (const char* what : {"load hit", "store hit", "load of the word in the store buffer",
+                             "dirty victim", "clean victim", "written back by clean"})
+      seen[way(w) + what] = 0;
   seen["victim with a store in the store buffer"] = 0;
   seen["first word of the new line one cycle after the request"] = 0;
 
   // Address pool: lines that alias onto the 4 sets (stride 4*32)
-  // in both windows, plus I/O addresses.
-  std::vector<uint64_t> lines_fixed;
-  for (int i = 0; i < 6; ++i) lines_fixed.push_back(kC0Base + uint64_t(i) * 4 * kLineBytes);
-  for (int i = 0; i < 5; ++i) lines_fixed.push_back(kC0Base + 0x20 + uint64_t(i) * 4 * kLineBytes);
-  for (int i = 0; i < 4; ++i) lines_fixed.push_back(kC1Base + 0x40 + uint64_t(i) * 4 * kLineBytes);
+  // in both windows, more than there are ways, plus I/O addresses.
+  std::vector<uint64_t> lines_fixed, lines_few;
+  auto line_in = [](uint64_t base, int set, int i) { return base + (i * kSets + set) * kLineBytes; };
+  for (int i = 0; i < 2 * kWays + 2; ++i) lines_fixed.push_back(line_in(kC0Base, 0, i));
+  for (int i = 0; i < 2 * kWays + 1; ++i) lines_fixed.push_back(line_in(kC0Base, 1, i));
+  for (int i = 0; i < kWays + 2; ++i) lines_fixed.push_back(line_in(kC1Base, 2, i));
   lines_fixed.push_back(kC0Base + kC0Size - kLineBytes);  // last cacheable line
+  for (int i = 0; i < kWays + 1; ++i) lines_few.push_back(line_in(kC0Base, 0, i));
+  for (int i = 0; i < kWays; ++i) lines_few.push_back(line_in(kC0Base, 1, i));
   const std::vector<uint64_t> io_fixed = {0x0, 0x800, 0x3000, 0x10000000, 0x80001000ULL,
                                     0x7FFFFFF8ULL, 0x0C200004ULL};
   // High PA bits: tag/index extraction must ignore nothing it
@@ -198,9 +210,9 @@ int main(int argc, char** argv) {
     io.push_back((rng() & (kC1Base - 1) & ~uint64_t(7)) | 0x100000);
     io.push_back((rng() | (1ULL << 63)) & ~uint64_t(31));
     const bool cache_en = phase != 5;  // one phase with the strap off
-    // Later phases have five lines in two sets, so that most misses
+    // Later phases have few lines in two sets, so that most misses
     // meet a dirty line, often the one that was replaced just before.
-    if (phase >= 12) lines = {lines[0], lines[1], lines[2], lines[6], lines[7]};
+    if (phase >= 12) lines = lines_few;
 
     bool have_req = false, pending = false, have_next = false;
     Req next{};
@@ -216,6 +228,7 @@ int main(int argc, char** argv) {
     bool hit = false;                 // the request under way hits
     uint64_t store_addr = 0;          // of the last request, if it was a store
     uint64_t old_word = 0;            // what the store under way overwrote
+    uint64_t gone = 0;                // the last dirty victim
 
     // Reset: whatever only the cache held is lost.
     auto reset = [&] {
@@ -267,7 +280,7 @@ int main(int argc, char** argv) {
         Req& cur = next;
         const int r = int(rnd(100));
         const bool last = ops_left == 1;
-        if (last || r < 4) {
+        if (last || r < (phase < 12 ? 4 : 1)) {
           cur = {kOpClean, 0, 0, 0};
         } else if (r < 14) {
           cur.op = rnd(2) ? kOpStore : kOpLoad;
@@ -279,7 +292,10 @@ int main(int argc, char** argv) {
           // Half of the accesses stay on the previous one's line, so
           // buffered stores meet loads of the same and nearby words.
           static uint64_t line = lines[0];
-          if (rnd(2) || !Cacheable(line)) line = lines[rnd(lines.size())];
+          if (rnd(2) || !Cacheable(line)) {
+            line = lines[rnd(lines.size())];
+            if (phase >= 12 && gone != 0 && rnd(3) == 0) line = gone;
+          }
           cur.addr = line + 8 * rnd(kLineBytes / 8);
           const int sz = int(rnd(4));
           const int lane = int(rnd(8)) & ~((1 << sz) - 1);
@@ -335,7 +351,10 @@ int main(int argc, char** argv) {
           what = "clean";
           for (auto& set : tags.line)
             for (Tags::Line& l : set) {
-              if (l.valid && l.dirty) expect.push_back({true, false, l.addr, 0xFF, line_of(l.addr)});
+              if (l.valid && l.dirty) {
+                expect.push_back({true, false, l.addr, 0xFF, line_of(l.addr)});
+                seen[way(l.way) + "written back by clean"]++;
+              }
               l.dirty = false;
             }
         } else {
@@ -344,15 +363,21 @@ int main(int argc, char** argv) {
             ++n_io;
             what = store ? "device store" : "device load";
             expect.push_back({store, false, cur.addr, cur.be, {cur.wdata}});
-          } else if (tags.Find(cur.addr)) {
+          } else if (Tags::Line* l = tags.Find(cur.addr)) {
             hit = true;
+            l->used = true;
             what = store ? "store hit" : "load hit";
+            seen[way(l->way) + what]++;
+            if (!store && store_addr / 8 == cur.addr / 8 && store_addr != 0)
+              seen[way(l->way) + "load of the word in the store buffer"]++;
           } else {
             const uint64_t line = cur.addr / kLineBytes * kLineBytes;
             const bool again = !expect.empty() && expect[0].addr == line;
             expect.push_back({false, false, line, 0xFF, line_of(line)});
             const Tags::Line old = tags.Fill(cur.addr);
             const bool dirty = old.valid && old.dirty;
+            if (old.valid) seen[way(old.way) + (dirty ? "dirty victim" : "clean victim")]++;
+            if (dirty) gone = old.addr;
             if (dirty) expect.push_back({true, true, old.addr, 0xFF, line_of(old.addr)});
             if (dirty && store_addr / kLineBytes * kLineBytes == old.addr)
               seen["victim with a store in the store buffer"]++;
@@ -448,7 +473,7 @@ int main(int argc, char** argv) {
     }
   }
   for (const auto& [what, n] : seen) {
-    std::printf("  %-60s %ld\n", what.c_str(), n);
+    if (what.rfind("way", 0) != 0) std::printf("  %-60s %ld\n", what.c_str(), n);
     CHECK(n != 0, "never happened: %s", what.c_str());
   }
   std::printf("dcache_tb: %ld checks, %ld loads, %ld stores, %ld cleans, %ld I/O, "

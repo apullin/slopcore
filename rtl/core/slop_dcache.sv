@@ -57,13 +57,22 @@
 // (slop_sram_sp) with a read latency of LAT = 1 + SRAM_OREG
 // cycles: with SRAM_OREG the lookup and the clean tag read wait
 // one cycle (S_RD, S_CLEAN_RD) and the read stream into the
-// write-back buffer is two beats deep; valid/dirty bits and the
-// replacement pointer are flops. Victim: first invalid way, else a
-// round-robin pointer advanced on every miss.
+// write-back buffer is two beats deep.
+//
+// Many ways at a high clock (#176): what every way adds must not make
+// the way of a hit longer. So valid, dirty and used bits are looked up
+// with da_q, a register, while the tags are compared; the ways' data
+// meet in one AND-OR, gated by the compares themselves; and the store
+// buffer has a tag of its own and enters there like one more way.
+//
+// Victim: the first way that is empty, else the first one that was not
+// used since its bit was cleared, else way 0. A miss that finds all
+// bits of its set at 1 clears them. That is within 1% of the misses of
+// true LRU for one bit per line (docs/CORE.md "Which line has to go").
 `default_nettype none
 module slop_dcache import slop_cache_pkg::*; #(
     parameter int unsigned SETS = 64,
-    parameter int unsigned WAYS = 4,
+    parameter int unsigned WAYS = 8,
     parameter int unsigned LINE_BYTES = 64,
     parameter logic [63:0] C0_BASE = 64'h0000_0000_8000_0000,
     parameter logic [63:0] C0_SIZE = 64'h0000_0000_8000_0000,
@@ -152,14 +161,15 @@ module slop_dcache import slop_cache_pkg::*; #(
   logic [1:0]  r_op_q;
   logic [7:0]  r_be_q;
   logic [SETS-1:0] valid_q [WAYS];
-  logic [SETS-1:0] dirty_q [WAYS];
-  logic [WAY_W-1:0] victim_q, rr_q;
+  // One bit per line in small RAMs without a reset: dirty counts only with
+  // valid, and used only when all ways of the set have been filled.
+  logic [WAYS-1:0] dirty_q [SETS];
+  logic [WAYS-1:0] used_q [SETS];
+  logic [WAY_W-1:0] victim_q;
   logic [TAG_W-1:0] vtag_q;
   logic             vdirty_q;
   logic [BW:0]      cnt_q;         // beat: of the read stream, the refill, the write-back
   logic [TAG_W+IDX_W-1:0] buf_line_q;  // address of the line in the buffer
-  logic [IDX_W-1:0] sc_set_q;
-  logic [WAY_W-1:0] sc_way_q;
   logic [63:0]      linebuf_q [BEATS];
   logic [63:0]      unc_rdata_q;   // registered uncached read data
 
@@ -185,15 +195,16 @@ module slop_dcache import slop_cache_pkg::*; #(
                                        C0_BASE, C0_SIZE, C1_BASE, C1_SIZE);
 
   // ---- Look-ahead and lookup selection ----
-  // e_*_q: the arrays were read last cycle for this set and beat (a
-  // store's look-ahead reads the tags only).
+  // da_q: the set and beat that the arrays were last read for, or the set
+  // that CLEAN looks at. e_*_q: they were read last cycle as a look-ahead
+  // (for a store the tags only).
   logic            e_tag_q, e_data_q;
-  logic [DA_W-1:0] e_da_q, pre_da;
+  logic [DA_W-1:0] da_q, pre_da;
   logic            e_match, slow_req, pre_take, st_now;
   assign pre_da = DA_W'(pre_addr_i[11:3]);
   assign e_match = PRE && e_tag_q && req_fast_i && (req_op_i != DOP_CLEAN) &&
                    (e_data_q || (req_op_i == DOP_STORE)) &&
-                   (e_da_q == {f_idx(req_addr_i), f_beat(req_addr_i)});
+                   (da_q == {f_idx(req_addr_i), f_beat(req_addr_i)});
   // Idle with a request that has to read the arrays first.
   assign slow_req = (state_q == S_IDLE) && req_may_i && !e_match;
   // Cycles whose array ports are free for a look-ahead: the ones the
@@ -203,23 +214,26 @@ module slop_dcache import slop_cache_pkg::*; #(
                      (state_q == S_UNC_DONE));
 
   // The access whose tags are compared this cycle: the registered one
-  // in S_LOOKUP, the incoming one on a look-ahead match.
+  // in S_LOOKUP, the incoming one on a look-ahead match. Its set and beat
+  // are da_q in both cases.
   logic            lk_fast, lk_act;
-  logic [63:0]     lk_addr, lk_wdata;
+  logic [TAG_W-1:0] lk_tag;
+  logic [63:0]     lk_wdata;
   logic [1:0]      lk_op;
   logic [7:0]      lk_be;
   logic [IDX_W-1:0] lk_idx;
   assign lk_fast = (state_q == S_IDLE) && req_valid_i && e_match && req_cacheable;
   assign lk_act = (state_q == S_LOOKUP) || lk_fast;
-  assign lk_addr = (PRE && (state_q != S_LOOKUP)) ? req_addr_i : r_addr_q;
+  assign lk_tag = f_tag((PRE && (state_q != S_LOOKUP)) ? req_addr_i : r_addr_q);
   assign lk_op = (PRE && (state_q != S_LOOKUP)) ? req_op_i : r_op_q;
   assign lk_wdata = (PRE && (state_q != S_LOOKUP)) ? req_wdata_i : r_wdata_q;
   assign lk_be = (PRE && (state_q != S_LOOKUP)) ? req_be_i : r_be_q;
-  assign lk_idx = f_idx(lk_addr);
+  assign lk_idx = da_q[BW +: IDX_W];
 
   // ---- Store buffer ----
   logic             sb_valid_q, sb_drain, sb_push;
-  logic [WAY_W-1:0] sb_way_q;
+  logic [WAYS-1:0]  sb_way_q;      // one bit is set
+  logic [TAG_W-1:0] sb_tag_q;
   logic [DA_W-1:0]  sb_da_q;
   logic [63:0]      sb_data_q;
   logic [7:0]       sb_be_q;
@@ -228,7 +242,7 @@ module slop_dcache import slop_cache_pkg::*; #(
   // hit is known). A store that takes the two-cycle path empties the
   // buffer here too, so S_LOOKUP never finds it full (a_sb_over).
   assign st_now = (state_q == S_IDLE) && req_may_i && (req_op_i == DOP_STORE);
-  assign line_idx = (r_op_q == DOP_CLEAN) ? sc_set_q : r_idx;
+  assign line_idx = (r_op_q == DOP_CLEAN) ? lk_idx : r_idx;
 
   // ---- Arrays ----
   logic [WAYS-1:0]      tag_en, tag_we, data_en;
@@ -260,40 +274,48 @@ module slop_dcache import slop_cache_pkg::*; #(
   end
 
   // ---- Lookup ----
-  logic [WAYS-1:0]  hit_vec;
-  logic             hit;
-  logic [WAY_W-1:0] hit_way, victim;
-  logic             any_invalid;
+  logic [WAYS-1:0] lk_valid, lk_dirty, lk_used, hit_vec;
+  logic            hit;
   always_comb begin
-    hit_way = '0;
-    victim = rr_q;
-    any_invalid = 1'b0;
+    lk_dirty = dirty_q[lk_idx];
+    lk_used = used_q[lk_idx];
     for (int w = 0; w < int'(WAYS); w++) begin
-      hit_vec[w] = valid_q[w][lk_idx] && (tag_rdata[w] == f_tag(lk_addr));
-    end
-    for (int w = int'(WAYS) - 1; w >= 0; w--) begin
-      if (hit_vec[w]) hit_way = WAY_W'(w);
-      if (!valid_q[w][lk_idx]) begin
-        victim = WAY_W'(w);
-        any_invalid = 1'b1;
-      end
+      lk_valid[w] = valid_q[w][lk_idx];
+      hit_vec[w] = lk_valid[w] && (tag_rdata[w] == lk_tag);
     end
   end
   assign hit = |hit_vec;
   assign sb_push = PRE && lk_act && hit && (lk_op == DOP_STORE);
 
-  // Read data with the store buffer's lanes merged into its way.
-  logic [63:0] way_rdata [WAYS];
-  logic        sb_here;
-  assign sb_here = sb_valid_q && (sb_da_q == {lk_idx, f_beat(lk_addr)});
+  // Read data: the way that hits, but for the lanes that the store buffer
+  // holds of it. Lines are in the cache once, so an equal tag means that
+  // the hit is in the buffer's way.
+  logic [63:0] hit_rdata;
+  logic [7:0]  sb_lanes;           // buffered for this set and beat
+  assign sb_lanes = (sb_valid_q && (sb_da_q == da_q)) ? sb_be_q : 8'h00;
   always_comb begin
-    for (int w = 0; w < int'(WAYS); w++) begin
-      way_rdata[w] = data_rdata[w];
-      for (int b = 0; b < 8; b++) begin
-        if (sb_here && (sb_way_q == WAY_W'(w)) && sb_be_q[b])
-          way_rdata[w][b*8 +: 8] = sb_data_q[b*8 +: 8];
+    hit_rdata = '0;
+    for (int b = 0; b < 8; b++) begin
+      for (int w = 0; w < int'(WAYS); w++) begin
+        if (hit_vec[w] && !(sb_way_q[w] && sb_lanes[b]))
+          hit_rdata[b*8 +: 8] |= data_rdata[w][b*8 +: 8];
       end
+      if (sb_lanes[b] && (sb_tag_q == lk_tag)) hit_rdata[b*8 +: 8] |= sb_data_q[b*8 +: 8];
     end
+  end
+
+  // The victim of a miss, and the next line that CLEAN writes back.
+  logic [WAYS-1:0]  pick;
+  logic [WAY_W-1:0] victim;
+  logic             all_used, sc_dirty, sc_last;
+  assign all_used = &(lk_valid & lk_used);
+  assign sc_dirty = |(lk_valid & lk_dirty);
+  assign sc_last = (lk_idx == IDX_W'(SETS - 1));
+  always_comb begin
+    if (state_q == S_CLEAN) pick = lk_valid & lk_dirty;
+    else pick = (&lk_valid) ? ~lk_used : ~lk_valid;
+    victim = '0;
+    for (int w = int'(WAYS) - 1; w >= 0; w--) if (pick[w]) victim = WAY_W'(w);
   end
 
   // How a dirty victim gets into the buffer. A refill cannot be held back
@@ -304,18 +326,13 @@ module slop_dcache import slop_cache_pkg::*; #(
   //   else:      read the whole line first (S_WB_RD), then ask.
   logic   vdirty;
   state_e miss_next;
-  assign vdirty = valid_q[victim][lk_idx] && dirty_q[victim][lk_idx];
+  assign vdirty = lk_valid[victim] && lk_dirty[victim];
   assign miss_next = (vdirty && !SRAM_SWAP) ? S_WB_RD : S_FILL_REQ;
 
   // Nothing is on its way to memory (the rule in the header).
   logic buf_empty, beat_last;
   assign buf_empty = (buf_q == B_EMPTY);
   assign beat_last = (cnt_q == (BW + 1)'(BEATS - 1));
-
-  logic sc_last, sc_dirty;
-  assign sc_last = (sc_set_q == IDX_W'(SETS - 1)) &&
-                   (sc_way_q == WAY_W'(WAYS - 1));
-  assign sc_dirty = valid_q[sc_way_q][sc_set_q] && dirty_q[sc_way_q][sc_set_q];
 
   // ---- Datapath / outputs ----
   // Response (kept out of the request-side block below). It depends
@@ -325,8 +342,7 @@ module slop_dcache import slop_cache_pkg::*; #(
   assign rsp_valid_o = (lk_act && hit) ||
                        (state_q == S_UNC_DONE) ||
                        ((state_q == S_CLEAN) && buf_empty && !sc_dirty && sc_last);
-  assign rsp_rdata_o = (state_q == S_UNC_DONE) ? unc_rdata_q
-                                              : way_rdata[hit_way];
+  assign rsp_rdata_o = (state_q == S_UNC_DONE) ? unc_rdata_q : hit_rdata;
   always_comb begin
     req_ready_o = 1'b0;
     tag_en = '0;
@@ -366,9 +382,9 @@ module slop_dcache import slop_cache_pkg::*; #(
         end
       end
       S_LOOKUP: begin
-        if (!PRE && hit && (r_op_q == DOP_STORE)) begin
-          data_en[hit_way] = 1'b1;
-          data_we[hit_way] = r_be_q;
+        if (!PRE && (r_op_q == DOP_STORE)) begin
+          data_en = hit_vec;
+          for (int w = 0; w < int'(WAYS); w++) data_we[w] = r_be_q;
         end
         sb_drain = sb_valid_q && !(pre_valid_i && pre_load_i);
       end
@@ -405,8 +421,8 @@ module slop_dcache import slop_cache_pkg::*; #(
         bus_req_write_o = (r_op_q == DOP_STORE);
       end
       S_CLEAN: begin
-        tag_addr = sc_set_q;
-        if (sc_dirty) tag_en[sc_way_q] = 1'b1;
+        tag_addr = lk_idx;
+        if (sc_dirty) tag_en = '1;
         sb_drain = sb_valid_q;
       end
       default: ;  // S_UNC_RSP, S_UNC_DONE, S_CLEAN_TAG, S_RD, S_CLEAN_RD
@@ -434,9 +450,23 @@ module slop_dcache import slop_cache_pkg::*; #(
     if (PRE && sb_drain) begin
       data_addr = sb_da_q;
       data_wdata = sb_data_q;
-      data_en = '0;
-      data_en[sb_way_q] = 1'b1;
-      data_we[sb_way_q] = sb_be_q;
+      data_en = sb_way_q;
+      for (int w = 0; w < int'(WAYS); w++) data_we[w] = sb_be_q;
+    end
+  end
+
+  // Dirty: set by a store that hits; cleared for the new line of a miss
+  // and for the line that CLEAN writes back.
+  // Used: set by every hit, and the lookup after a refill is one.
+  logic lk_miss, wrote_back;
+  assign lk_miss = lk_act && !hit;
+  assign wrote_back = (state_q == S_CLEAN_TAG);
+  always_ff @(posedge clk_i) begin
+    for (int w = 0; w < int'(WAYS); w++) begin
+      if (lk_act && hit_vec[w] && (lk_op == DOP_STORE)) dirty_q[lk_idx][w] <= 1'b1;
+      else if ((lk_miss && (victim == WAY_W'(w))) || (wrote_back && (victim_q == WAY_W'(w))))
+        dirty_q[lk_idx][w] <= 1'b0;
+      if ((lk_act && hit_vec[w]) || (lk_miss && all_used)) used_q[lk_idx][w] <= hit;
     end
   end
 
@@ -447,52 +477,44 @@ module slop_dcache import slop_cache_pkg::*; #(
       r_wdata_q <= 64'd0;
       r_op_q <= DOP_LOAD;
       r_be_q <= 8'd0;
-      for (int w = 0; w < int'(WAYS); w++) begin
-        valid_q[w] <= '0;
-        dirty_q[w] <= '0;
-      end
+      for (int w = 0; w < int'(WAYS); w++) valid_q[w] <= '0;
       victim_q <= '0;
-      rr_q <= '0;
       vtag_q <= '0;
       vdirty_q <= 1'b0;
       cnt_q <= '0;
       buf_q <= B_EMPTY;
       buf_line_q <= '0;
-      sc_set_q <= '0;
-      sc_way_q <= '0;
       unc_rdata_q <= 64'd0;
       e_tag_q <= 1'b0;
       e_data_q <= 1'b0;
-      e_da_q <= '0;
+      da_q <= '0;
       sb_valid_q <= 1'b0;
       sb_way_q <= '0;
+      sb_tag_q <= '0;
       sb_da_q <= '0;
       sb_data_q <= 64'd0;
       sb_be_q <= 8'd0;
     end else begin
       e_tag_q <= pre_take;
       e_data_q <= pre_take && pre_load_i && !sb_drain;
-      e_da_q <= pre_da;
-      if (sb_push) begin
-        sb_valid_q <= 1'b1;
-        sb_way_q <= hit_way;
-        sb_da_q <= {lk_idx, f_beat(lk_addr)};
+      if (pre_take) da_q <= pre_da;
+      else if (state_q == S_IDLE) da_q <= {f_idx(req_addr_i), f_beat(req_addr_i)};
+      else if (state_q == S_REPLAY) da_q <= {r_idx, f_beat(r_addr_q)};
+      if (sb_push || sb_drain) sb_valid_q <= sb_push;
+      // Loaded whether or not it is a store that hits, so that the
+      // compares do not have to reach all of these registers.
+      if (!sb_valid_q || sb_drain) begin
+        sb_way_q <= hit_vec;
+        sb_tag_q <= lk_tag;
+        sb_da_q <= da_q;
         sb_data_q <= lk_wdata;
         sb_be_q <= lk_be;
-      end else if (sb_drain) begin
-        sb_valid_q <= 1'b0;
       end
-      // Lookup outcome (S_LOOKUP, or the accept cycle on a look-ahead
-      // match): a store hit dirties its line, a miss picks its victim.
-      if (lk_act) begin
-        if (hit) begin
-          if (lk_op == DOP_STORE) dirty_q[hit_way][lk_idx] <= 1'b1;
-        end else begin
-          victim_q <= victim;
-          vtag_q <= tag_rdata[victim];
-          vdirty_q <= vdirty;
-          if (!any_invalid) rr_q <= (rr_q == WAY_W'(WAYS - 1)) ? '0 : rr_q + 1'b1;
-        end
+      // The same for the victim: it counts only after a miss.
+      if ((state_q == S_IDLE) || (state_q == S_LOOKUP)) begin
+        victim_q <= victim;
+        vtag_q <= tag_rdata[victim];
+        vdirty_q <= vdirty;
       end
       // Write-back. Nobody else counts beats or waits for the bus
       // meanwhile, because they all wait for buf_empty.
@@ -518,12 +540,12 @@ module slop_dcache import slop_cache_pkg::*; #(
             r_op_q <= req_op_i;
             r_wdata_q <= req_wdata_i;
             r_be_q <= req_be_i;
-            sc_set_q <= '0;
-            sc_way_q <= '0;
           end
           if (req_valid_i) begin
-            if (req_op_i == DOP_CLEAN) state_q <= S_CLEAN;
-            else if (lk_fast) state_q <= hit ? S_IDLE : miss_next;
+            if (req_op_i == DOP_CLEAN) begin
+              state_q <= S_CLEAN;
+              da_q <= '0;
+            end else if (lk_fast) state_q <= hit ? S_IDLE : miss_next;
             else if (req_cacheable) state_q <= S_RD_NEXT;
             else state_q <= S_UNC_REQ;
           end
@@ -533,7 +555,6 @@ module slop_dcache import slop_cache_pkg::*; #(
           if (cnt_q == (BW + 1)'(BEATS + LAT - 1)) begin
             cnt_q <= '0;
             if (r_op_q == DOP_CLEAN) begin
-              dirty_q[victim_q][line_idx] <= 1'b0;
               buf_q <= B_SEND;
               buf_line_q <= {vtag_q, line_idx};
               state_q <= S_CLEAN;
@@ -554,7 +575,6 @@ module slop_dcache import slop_cache_pkg::*; #(
           if (bus_rsp_valid_i) begin
             if (beat_last) begin
               valid_q[victim_q][r_idx] <= 1'b1;
-              dirty_q[victim_q][r_idx] <= 1'b0;
               if (vdirty_q) buf_q <= B_SEND;
               buf_line_q <= {vtag_q, line_idx};
               cnt_q <= '0;
@@ -576,15 +596,12 @@ module slop_dcache import slop_cache_pkg::*; #(
         S_UNC_DONE: state_q <= S_IDLE;
         S_CLEAN: if (buf_empty) begin
           if (sc_dirty) begin
-            victim_q <= sc_way_q;
+            victim_q <= victim;
             state_q <= S_CLEAN_NEXT;
           end else if (sc_last) begin
             state_q <= S_IDLE;
-          end else if (sc_way_q == WAY_W'(WAYS - 1)) begin
-            sc_way_q <= '0;
-            sc_set_q <= sc_set_q + 1'b1;
           end else begin
-            sc_way_q <= sc_way_q + 1'b1;
+            da_q[BW +: IDX_W] <= lk_idx + 1'b1;
           end
         end
         S_CLEAN_RD: state_q <= S_CLEAN_TAG;
@@ -605,7 +622,7 @@ module slop_dcache import slop_cache_pkg::*; #(
   // must match the burst length this cache asked for.
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) miss_o <= 1'b0;
-    else miss_o <= lk_act && !hit;
+    else miss_o <= lk_miss;
   end
 
 `ifndef SYNTHESIS
@@ -645,7 +662,7 @@ module slop_dcache import slop_cache_pkg::*; #(
   /* verilator coverage_off */
   /* verilator lint_off UNUSEDSIGNAL */
   logic perf_miss;
-  assign perf_miss = lk_act && !hit;
+  assign perf_miss = lk_miss;
   /* verilator lint_on UNUSEDSIGNAL */
   /* verilator coverage_on */
 `endif
