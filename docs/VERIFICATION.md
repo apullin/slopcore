@@ -69,6 +69,7 @@ make -C sim formal LARGE=1           # also the sizes that take many minutes (CI
 | `slop_ooo_iq` | every instruction that goes in leaves once, started or removed by a flush; not before its operands are there; in each queue the oldest ready one first; whoever waits for what the queues name is ready exactly when the register is there. With and without the early wakeup |
 | `slop_ooo_rename` | every source gets the register of the last instruction before it that writes it, also after a wrong guess and a trap; a new register is used by nobody else; none is ever lost |
 | `slop_ooo_rob` | instructions retire in program order, each once, as soon as they are done and cannot fail, and none with or behind one that failed; one cycle after a failed one was the oldest, all that is left is removed; whoever is told that nothing older can fail can rely on it; a place is free only after the cycle in which its instruction retired |
+| `slop_ooo_sq` | a load gets each byte from the youngest older store that writes it, else from the cache, or it is told to wait, and that only if this store cannot help yet; every store is reported once, when it has its page and its data; it reaches the cache once, after it retired, in program order; a flush removes exactly the stores that have not retired |
 
 Three steps for each unit, and the run is green only if all of them are:
 
@@ -99,7 +100,7 @@ may be one the unit never reaches: then a fact is missing.
 
 What the proofs do not say: they hold for the sizes in `run.cpp` (the cache
 has 2 sets, 2 ways and 16-byte lines there; the predictor, the reorder
-buffer and the ALU queues have their real size, the FIFO up to 1,024
+buffer, the ALU queues and the store queue have their real size, the FIFO up to 1,024
 entries; the rename stage of the out-of-order core has its real size for two
 lanes with `LARGE=1`), and only simulation checks that the neighbours keep to
 the assumptions. The cache variant with registered SRAM outputs
@@ -751,8 +752,8 @@ promises are checked in every cycle of every simulation instead, and name
 the block that broke them. Each block of the core (#185,
 [OOO_DESIGN.md](OOO_DESIGN.md)) brings its own, as assertions in its own file;
 the last column says which ones also get a proof in `tb/formal`. The rename
-stage, the ALU queues and the reorder buffer have theirs already, the rest
-comes with each ticket.
+stage, the ALU queues, the reorder buffer and the store queue have theirs
+already, the rest comes with each ticket.
 
 | Promise | Where | Also proven |
 |---|---|---|
@@ -766,9 +767,9 @@ comes with each ticket.
 | An instruction in a queue leaves it once: started or removed, never both, never neither | each issue queue (#190) | yes; ALU queues done, `fv_ooo_iq.sv` |
 | Only instructions with all operands start, the oldest first where the queue says so | each issue queue (#190) | yes; ALU queues done |
 | An instruction that was removed announces no result: its register number may belong to another one by now, and the queues believe every announcement | load pipe, slow units (#190, #191) | no |
-| No queue takes an instruction when it is full | each queue (#188, #190, #191) | yes; ALU queues done: a new one never gets a place in use, if rename counts right |
-| A load gets each byte from the youngest older store that writes it, else from the cache | load pipe and store queue (#191) | yes, with few entries |
-| A store reaches the cache only after it retired, in program order | store queue (#191) | yes |
+| No queue takes an instruction when it is full | each queue (#188, #190, #191) | yes; ALU queues done: a new one never gets a place in use, if rename counts right. Store queue: no, rename counts its places |
+| A load gets each byte from the youngest older store that writes it, else from the cache | load pipe and store queue (#191) | yes; store queue done, `fv_ooo_sq.sv` |
+| A store reaches the cache only after it retired, in program order | store queue (#191) | done, `fv_ooo_sq.sv` |
 | A load that has to wait is ready again after 16 cycles at the latest, also when an event was missed | memory queue (#191) | no |
 | Only an instruction that nothing older can remove asks for a page, and only one at a time | load pipe (#191) | no |
 | No two lines of a set have the same 8 tag bits that pick the way | new data cache (#191) | yes |
