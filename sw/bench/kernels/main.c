@@ -26,7 +26,7 @@
 #endif
 #define R ((unsigned)KERNELS_ITERATIONS)
 
-/* ---- deterministic inputs: splitmix64 (kernels_model.py mirrors it) */
+/* ---- deterministic inputs: splitmix64 (kernels_model.cpp mirrors it) */
 typedef struct {
   uint64_t x;
 } rng_t;

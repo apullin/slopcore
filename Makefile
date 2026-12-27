@@ -90,6 +90,23 @@ regs: $(BUILD)/gen_regs ## Regenerate everything derived from regs/slop_csrs.rdl
 regs-check: $(BUILD)/gen_regs ## Fail if a generated CSR file is out of date
 	$(BUILD)/gen_regs . --check
 
+# Constants in git that a program computes. Two more checks: --check without a
+# file name must fail, not write a file of that name; and gen_kat, whose results
+# are not in git, must know the SHA-256 of the bytes 0 to 31.
+$(BUILD)/gen_aes_tower: scripts/gen_aes_tower.cpp
+$(BUILD)/kernels_model: sw/bench/kernels/kernels_model.cpp
+$(BUILD)/gen_kat: sw/bench/sha256chain/gen_kat.cpp
+$(BUILD)/gen_aes_tower $(BUILD)/kernels_model $(BUILD)/gen_kat:
+	@mkdir -p $(BUILD)
+	$(HOST_CXX) -std=c++17 -O1 -Wall -Wextra -Werror -o $@ $<
+
+.PHONY: constants-check
+constants-check: $(BUILD)/gen_aes_tower $(BUILD)/kernels_model $(BUILD)/gen_kat ## Fail if the RTL's AES S-box or a benchmark's expected results are wrong
+	$(BUILD)/gen_aes_tower --check rtl/core/slop_bext_pkg.sv
+	$(BUILD)/kernels_model --check sw/bench/kernels/kernels_kat.h
+	! $(BUILD)/kernels_model --check 2> /dev/null
+	$(BUILD)/gen_kat chain 1 | grep -F 'sha256[32] = {0x63, 0x0d, 0xcd, 0x29, 0x66, 0xc4, 0x33, 0x66,'
+
 core-test: ## In-house core C++ Verilator TBs + directed asm + coverage (issue #18)
 	$(MAKE) -C sim
 

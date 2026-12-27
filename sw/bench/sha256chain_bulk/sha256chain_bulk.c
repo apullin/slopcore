@@ -13,9 +13,9 @@
  * The buffer is bench_message() (a 32-bit LCG),
  * filled before the regions. Before the regions every implementation
  * passes the FIPS 180-4 known answers (sha256_kat.c); after
- * each region its digests are checked against Python hashlib
- * (gen_kat.py, generated at build time for this size). Any mismatch
- * fails the test. */
+ * each region its digests are checked against the host's
+ * (gen_kat.cpp, run at build time for this size). Any mismatch fails
+ * the test. */
 #include "slop.h"
 #include "sha256_bench.h"
 #include SHA256CHAIN_KAT_H
@@ -45,14 +45,14 @@ int main(void) {
   slop_perf_begin_id(0);
   sha256_c(buf, LEN, d);
   t = slop_perf_end_id(0);
-  bench_require(memcmp(d, kat_bulk_sha256, 32) == 0, "bulk: plain C != hashlib");
+  bench_require(memcmp(d, kat_bulk_sha256, 32) == 0, "bulk: plain C != gen_kat");
   result("sha256 plain C", t);
 
   /* 1: Zknh. */
   slop_perf_begin_id(1);
   sha256_zknh(buf, LEN, d);
   t = slop_perf_end_id(1);
-  bench_require(memcmp(d, kat_bulk_sha256, 32) == 0, "bulk: Zknh != hashlib");
+  bench_require(memcmp(d, kat_bulk_sha256, 32) == 0, "bulk: Zknh != gen_kat");
   result("sha256 Zknh", t);
 
   /* 2: RVV, 16 segments: SEG/64 data blocks per lane, then one padding
@@ -72,7 +72,7 @@ int main(void) {
       uint32_t h[8];
       sha256x16_lane(st16, j, h);
       sha256_words_to_bytes(h, d);
-      bench_require(memcmp(d, kat_bulk_lanes[j], 32) == 0, "bulk: RVV lane != hashlib");
+      bench_require(memcmp(d, kat_bulk_lanes[j], 32) == 0, "bulk: RVV lane != gen_kat");
     }
     result("sha256 RVV x16", t);
   }

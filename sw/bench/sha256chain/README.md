@@ -15,7 +15,7 @@ make -C sim perf BENCHES=sha256chain MEM=soc REPEAT=2              # determinism
 make -C sw/bench/sha256chain run                                   # one run on soc_rtl_tb
 ```
 
-The build needs `python3` (see *Validation*).
+The build needs a C++ compiler for the host (see *Validation*).
 
 ## Implementations
 
@@ -107,11 +107,12 @@ calls `slop_fail()`.
      vl = 5, the tail lanes must be left untouched. At vl = 3, the RVV
      chain must equal the plain-C chain.
 2. **Results, after each region.** Every final chain value or digest is
-   compared with Python `hashlib` (OpenSSL). That includes the 16 lane
-   values. The expected values come
-   from [`gen_kat.py`](gen_kat.py), which the Makefile runs at build
-   time for the image's *N* or buffer size (`$(OUT)/*_kat_<n>.h`), so
-   `ITER=` overrides are checked too.
+   compared with the expected one. That includes the 16 lane values.
+   The expected values come from [`gen_kat.cpp`](gen_kat.cpp), which the
+   Makefile runs on the host at build time for the image's *N* or buffer
+   size (`$(OUT)/*_kat_<n>.h`), so `ITER=` overrides are checked too. It
+   has its own SHA-256, written from FIPS 180-4, which shares no code or
+   table with the measured ones.
 3. **Harness `expect` lines.** The KAT line and
    `SHA256CHAIN CHECK OK hashes=<N>` (or
    `SHA256CHAIN_BULK CHECK OK kib=<K>`).

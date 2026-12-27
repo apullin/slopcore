@@ -1,8 +1,8 @@
 # SHA-256 hash chain benchmark (README.md). Built with the Slopcore SDK;
 # run by the performance harness: make -C sim perf BENCHES=sha256chain.
 # `make` here builds build/sha256chain.{elf,bin,dis}; `make run` runs it
-# on soc_rtl_tb. Needs python3 (gen_kat.py: the expected chain values
-# for this hash count, from hashlib).
+# on soc_rtl_tb. gen_kat.cpp runs on the host: it computes the expected
+# chain values for this hash count.
 PROG      := sha256chain
 SLOP_SDK := ../../sdk
 OUT       ?= build
@@ -24,7 +24,11 @@ EXTRA_CFLAGS += -DSHA256CHAIN_HASHES=$(BENCH_ITERATIONS) \
 
 include $(SLOP_SDK)/sdk.mk
 
-$(ELF): $(KAT_H) gen_kat.py
+$(ELF): $(KAT_H)
 
-$(KAT_H): gen_kat.py | $(OUT)
-	python3 -I gen_kat.py chain $(BENCH_ITERATIONS) > $@.tmp && mv $@.tmp $@
+HOST_CXX ?= c++
+$(OUT)/gen_kat: gen_kat.cpp | $(OUT)
+	$(HOST_CXX) -std=c++17 -O1 -Wall -Wextra -Werror -o $@ $<
+
+$(KAT_H): $(OUT)/gen_kat
+	$< chain $(BENCH_ITERATIONS) > $@.tmp && mv $@.tmp $@

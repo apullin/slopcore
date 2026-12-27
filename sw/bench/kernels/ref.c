@@ -4,7 +4,7 @@
  * vectorization nor loop-to-library-call conversion (Makefile), so the
  * reference never runs vector code or the code under test. main.c
  * checks each reference's output against a KAT computed on the host by
- * an independent model (kernels_model.py -> kernels_kat.h), then
+ * an independent model (kernels_model.cpp -> kernels_kat.h), then
  * compares the C and RVV outputs with the reference bit for bit.
  *
  * Every floating-point input is k/16 with 1 <= |k| <= 127, so every
