@@ -271,6 +271,12 @@ stores. In M2 it gets one of three answers, always after the same time:
   the same 8: a miss replaces the one that has. A second miss at once needs numbers on
   the [memory bus](CORE.md#second-level-cache). It brings 0.9%, real programs 11%, or 6
   to 7% with a second-level cache.
+- **Eight ways at a high clock,** learned from [today's D$](CORE.md#32-kib-at-the-same-clock):
+  comparing eight whole tags and joining the words with an AND-OR takes one level more
+  than four ways, as long as nothing waits for the number of the way. So the store
+  buffer or store queue is compared by its own tag, and valid, dirty and used bits are
+  looked up with a register. One used bit for each line misses within 1% as often as
+  true LRU.
 
 **Memory model.** With one hart, RVWMO asks for little:
 
