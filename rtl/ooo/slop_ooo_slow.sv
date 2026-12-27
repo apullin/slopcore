@@ -19,8 +19,8 @@
 //
 // There is one slot in every cycle. The first two kinds need theirs at a fixed
 // time, so nothing starts that would need the one of a carry-less multiply. A
-// divide says only when it is done, and then waits for a free one. For n and
-// for the divide that needs no steps (book_o after 3) see slop_muldiv_mc.
+// divide says only when it is done, and then waits for a free one. For n see
+// slop_muldiv_mc. A divide by zero or with an overflow has its book_o after 3.
 //
 // Everybody believes a book_o. So a flush empties the queue and the units, and
 // what was in them is never heard of again.
