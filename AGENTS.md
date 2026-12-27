@@ -29,6 +29,14 @@ and `docs/evidence/`.
   the default core and on the FPGA version: label the PR `full-regression`,
   or `gh workflow run full-regression.yml --ref <branch>`.
 
+## No new Python
+
+Python leaves this repository (#247). Do not add `.py` files, calls of
+Python, or tools that need it, such as SymbiYosys. Write new tools in C++,
+like `regs/gen_regs.cpp` and `tools/core-model`, or in a few lines of
+shell. CI fails a pull request that adds a `.py` file. Small changes to
+the files that are still there are fine until their ticket replaces them.
+
 ## Long-running commands
 
 Run anything that takes more than a minute or two (Verilator builds,

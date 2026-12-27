@@ -49,7 +49,7 @@ if grep -q 'Error \[elaboration\]' "$OUT/$TOP.v"; then
 fi
 
 LIB=/OpenROAD-flow-scripts/flow/platforms/nangate45/lib/NangateOpenCellLibrary_typical.lib
-PS=$(python3 -c "print(int(float('$PERIOD') * 1000))")
+PS=$(awk -v ns="$PERIOD" 'BEGIN { print int(ns * 1000) }')
 ABCD=""; [ "$ABC_DELAY" = 1 ] && ABCD="-D $PS"
 # parallel-prefix (Kogge-Stone) carry logic instead of Yosys's
 # default ripple \$lcu, as a production adder generator would give
