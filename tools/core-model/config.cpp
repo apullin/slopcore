@@ -26,7 +26,7 @@ std::map<std::string, Option> Options(Config* c) {
   std::map<std::string, Option> all = {
       {"indirect", {&p->indirect, 0}}, {"returns", {&p->returns, 1}},
       {"icache", {&m->icache, small}}, {"iways", {&m->iways, 1}},
-      {"dcache", {&m->dcache, small}}, {"dways", {&m->dways, 1}},
+      {"dcache", {&m->dcache, small}}, {"dways", {&m->dways, 1}}, {"used", {&m->used, 0}},
       {"lat", {&m->lat, 1}},           {"tlb", {&m->tlb, 0}},
       {"tlb2", {&m->tlb2, 0}},         {"fence", {&m->fence, 0}},
       {"l2", {&m->l2, 0}},             {"l2ways", {&m->l2ways, 1}},

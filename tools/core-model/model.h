@@ -15,6 +15,8 @@
 struct MemoryConfig {
   int icache = 8, iways = 2;   // KiB; out of order also 0: never misses
   int dcache = 16, dways = 4;
+  int used = 0;                // 1: they replace what was not used lately, like the RTL
+                               // since #176, 0: what a counter for all sets says
   int lat = 1;                 // cycles to the first word from memory
   int tlb = 32;                // entries, 0: every translation is free
   int tlb2 = 0;                // entries of a second level, 4 ways, 0: none

@@ -27,7 +27,7 @@ sizes() {  # sizes MODEL: configurations for `core-model run`
   # Today's size of one part.
   echo "+ $all icache=8 iways=2 + $all dcache=16 dways=4 + $all l2=0"
   echo "+ $all tlb=32 tlb2=0 fence=0 + $all $btb16 + $all pred=ahead:2048"
-  echo "+ $all icache=16,64 + $all dcache=8,64"
+  echo "+ $all used=1 + $all icache=16,64 + $all dcache=8,64"
   echo "+ $all l2=256,512 + $all l2lat=8 l2=2048,4096,8192 + $all l2lat=9,12"
   echo "+ $all tlb2=0,1024 tlb=32,64,128,256 + $all tlb2=256,512,4096 + $all fence=0,1"
   echo "+ $all btb=64,256,1024,16384 + $all btbways=1,4 + $all returns=4,16"

@@ -116,11 +116,56 @@ int Table(const std::vector<Trace>& traces, const std::vector<Config>& configs, 
   return 0;
 }
 
+// Did the RTL go on from where QEMU stopped (restore.S)? The same instructions
+// with the same addresses must follow in both traces until an interrupt comes,
+// which is at another time in each, or until something depends on the time.
+int CompareRestored(const std::string& rtl_path, const std::string& qemu_path) {
+  constexpr uint64_t kRestore = 0x8003c000, kRestoreEnd = 0x8003e000;
+  TraceFile rtl = OpenTrace(rtl_path), qemu = OpenTrace(qemu_path);
+  Record a, b;
+  const auto next_rtl = [&] {  // without restore.S
+    bool ok, trap = false;
+    while ((ok = Read(&rtl, &a)) && a.pc >= kRestore && a.pc < kRestoreEnd) trap |= a.info & kTrapRecord;
+    if (trap) a.info |= kTrapRecord;
+    return ok;
+  };
+  const auto next_qemu = [&] {
+    bool ok;
+    while ((ok = Read(&qemu, &b)) && b.info & kPageRecord) {}
+    return ok;
+  };
+  bool ok = Read(&rtl, &a);
+  while (ok && (a.pc < kRestore || a.pc >= kRestoreEnd)) ok = Read(&rtl, &a);  // the boot ROM
+  ok = ok && next_rtl() && next_qemu() && next_qemu();  // QEMU's first one only tells satp
+  uint64_t n = 0;
+  bool time = false;
+  while (ok && a.pc == b.pc && a.insn == b.insn) {
+    const Inst x = Decode(a.pc, a.insn);
+    const bool mem = x.cls == kLoad || x.cls == kStore || x.cls == kAmo;
+    if (mem && a.aux != b.aux) break;
+    time |= x.cls == kCsr && a.insn >> 20 == 0xc01;
+    n++;
+    ok = next_rtl() && next_qemu();
+  }
+  const bool interrupt = (a.info ^ b.info) & kTrapRecord;
+  std::printf("%s: %" PRIu64 " instructions are the same in the RTL and in QEMU, then %s\n",
+              rtl_path.c_str(), n,
+              !ok ? "a trace ends" : interrupt ? "one has an interrupt"
+              : time ? "they differ, after they read the time" : "THEY DIFFER");
+  if (ok && !interrupt)
+    std::printf("  RTL  pc %" PRIx64 " insn %x address %" PRIx64 "\n  QEMU pc %" PRIx64
+                " insn %x address %" PRIx64 "\n", a.pc, a.insn, a.aux, b.pc, b.insn, b.aux);
+  Close(&rtl);
+  Close(&qemu);
+  return n > 1000 && (!ok || interrupt || time) ? 0 : 1;
+}
+
 int Usage() {
   std::printf(
       "core-model run [csv] [gain] CONFIG [+ CONFIG]... : TRACE...  instructions per cycle\n"
       "core-model rtl [CONFIG] : TRACE...                          model (today) against RTL\n"
       "core-model check : TRACE...                                  self-check\n"
+      "core-model restored RTL_TRACE QEMU_TRACE                     does the RTL go on like QEMU?\n"
       "core-model cut REGION SKIP COUNT : TRACE > OUT               a part of a region\n"
       "core-model pack [names=A,B..] [skip=N] [count=N] < +slop_trace text > TRACE\n\n"
       "CONFIG: PRESET [key=value[,value]...]...  every combination is one line\n");
@@ -156,6 +201,9 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "pack: %" PRIu64 " instructions kept\n", kept);
     return kept ? 0 : 1;
   }
+
+  if (args[0] == "restored")
+    return args.size() == 3 ? CompareRestored(args[1], args[2]) : Usage();
 
   if (args[0] == "cut") {
     if (args.size() != 6 || args[4] != ":") return Usage();

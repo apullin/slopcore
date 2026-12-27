@@ -45,9 +45,9 @@ struct L1 {
   Cache tags;
 };
 
-L1 MakeL1(const std::string& name, int kib, int ways) {
-  return {{name + "." + std::to_string(kib) + "K." + std::to_string(ways) + "way"},
-          MakeCache(kib * 16 / ways, ways)};
+L1 MakeL1(const std::string& name, int kib, int ways, bool lately = false) {
+  return {{name + "." + std::to_string(kib) + "K." + std::to_string(ways) + "way" + (lately ? ".used" : "")},
+          MakeCache(kib * 16 / ways, ways, lately)};
 }
 
 bool Miss(L1* c, uint64_t line) {
@@ -173,6 +173,9 @@ Machine MakeMachine() {
       m.icaches.push_back(MakeL1("icache", kib, ways));
       m.dcaches.push_back(MakeL1("dcache", kib, ways));
     }
+  // With the replacement of the RTL since #176.
+  m.icaches.push_back(MakeL1("icache", 32, 8, true));
+  m.dcaches.push_back(MakeL1("dcache", 32, 8, true));
   // Behind today's L1 caches, and behind the larger ones planned in #176.
   for (int small : {1, 0}) {
     const std::string name = small ? "l2" : "l2behind32K";
@@ -314,7 +317,7 @@ struct Replay {
         if (t.emptied) t.tags = MakeCache(t.tags.sets, t.tags.ways);
     if ((x.insn & 0x707f) == 0x100f) {  // FENCE.I
       code_line = kNone;
-      for (L1& c : m->icaches) c.tags = MakeCache(c.tags.sets, c.tags.ways);
+      for (L1& c : m->icaches) c.tags = MakeCache(c.tags.sets, c.tags.ways, c.tags.lately);
       for (Hierarchy& h : m->hierarchies)
         h.icache.tags = MakeCache(h.icache.tags.sets, h.icache.tags.ways);
     }
