@@ -59,6 +59,8 @@ struct Proof {
                            // faster unless there is a large memory
   vector<Bug> bugs;
   vector<string> large = {};  // more configs, for many minutes: only with LARGE=1
+  bool apart = false;         // one question for each promise and fact, if a
+                              // single one for all of them takes too long
 };
 
 const vector<Proof> kProofs = {
@@ -483,6 +485,17 @@ Answer prove(const Step& s) {
   bool proven = count(base.asserts, 'a') > 0;
   string open;
   for (auto [q, state, name] : {std::tuple{&base, "s", "base"}, std::tuple{&step, "t", "step"}}) {
+    if (s.proof->apart) {
+      string left;
+      for (size_t i = 0; i < q->asserts.size(); i++) {
+        Smt one = *q;
+        one.ask("(not " + q->is("a " + to_string(i), state) + ")");
+        if (bitwuzla(s, one, name) != "unsat\n") left += " " + q->asserts[i];
+      }
+      if (!left.empty()) open += string(" ") + name + ":" + left;
+      proven &= left.empty();
+      continue;
+    }
     Smt all = *q, each = *q;
     all.ask("(not " + q->is("a", state) + ")");
     const string got = bitwuzla(s, all, name);
