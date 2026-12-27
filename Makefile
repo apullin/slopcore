@@ -35,9 +35,10 @@ CACHE_RTL := rtl/core/slop_sram_sp.sv \
              rtl/core/slop_bus_arb.sv rtl/core/slop_cpu.sv
 
 .PHONY: regs regs-check test lint core-test riscv-tests openroad compliance clean
-test: ## B/Zicond/scalar-crypto unit TBs, slop_host host test, core model (needs python3, verilator, cc)
+test: ## B/Zicond/scalar-crypto unit TBs, slop_host host test, Linux check, core model (needs verilator, cc)
 	$(MAKE) -C sim bext crypto_pipe bpred jpred
 	$(MAKE) -C fpga/host test
+	$(MAKE) -C tools/linux-check test
 	$(MAKE) -C tools/core-model check
 	@echo "ALL TESTS PASS"
 

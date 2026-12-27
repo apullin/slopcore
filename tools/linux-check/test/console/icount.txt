@@ -1,0 +1,93 @@
+qemu_slop_boot: creating build/debian/slop-disk.img from build/debian/slop-debian-13-riscv64.ext4
+
+OpenSBI v1.9
+Platform Name               : Slopcore RV64 SoC (QEMU virt reference)
+Boot HART ID                : 0
+[    0.000000] Linux version 6.12.114-slop (slop@slop-build) (riscv64-linux-gnu-gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, GNU ld (GNU Binutils for Ubuntu) 2.42) #1 SMP Sat Dec 26 01:06:57 UTC 2026
+[    0.000000] Kernel command line: console=ttyS0,115200 earlycon=sbi root=/dev/pmem0 rootfstype=ext4 ro rootwait no4lvl
+[    1.610629] EXT4-fs (pmem0): mounted filesystem 17cb6479-cbcb-4756-b6e5-f5ef2c34ef05 ro with ordered data mode. Quota mode: disabled.
+[    1.621372] Run /sbin/init as init process
+\e[0;1;39mWelcome to \e[0m\e[1mDebian GNU/Linux 13 (trixie)\e[0m\e[0;1;39m!\e[0m
+[   22.731298] EXT4-fs (pmem0): re-mounted 17cb6479-cbcb-4756-b6e5-f5ef2c34ef05 r/w.
+[   23.401909] systemd[1]: Starting systemd-random-seed.service - Load/Save OS Random Seed...
+         Starting \e[0;1;39msystemd-random-seed.service\e[0m - Load/Save OS Random Seed...
+[\e[0;32m  OK  \e[0m] Finished \e[0;1;39msystemd-random-seed.service\e[0m - Load/Save OS Random Seed.
+[\e[0;32m  OK  \e[0m] Reached target \e[0;1;39msysinit.target\e[0m - System Initialization.
+[\e[0;32m  OK  \e[0m] Reached target \e[0;1;39mbasic.target\e[0m - Basic System.
+         Starting \e[0;1;39mslop-boot-ok.service\e[0m - Sl…t-complete marker on the console...
+SLOP_LINUX_BOOT_OK Debian GNU/Linux 13 (trixie) up, login prompt next (kernel uptime 41.70 s)
+[\e[0;32m  OK  \e[0m] Finished \e[0;1;39mslop-boot-ok.service\e[0m - Sl…oot-complete marker on the console.
+[\e[0;32m  OK  \e[0m] Started \e[0;1;39mserial-getty@ttyS0.service\e[0m - Serial Getty on ttyS0.
+[\e[0;32m  OK  \e[0m] Reached target \e[0;1;39mgetty.target\e[0m - Login Prompts.
+[\e[0;32m  OK  \e[0m] Started \e[0;1;39msystemd-logind.service\e[0m - User Login Management.
+[\e[0;32m  OK  \e[0m] Reached target \e[0;1;39mmulti-user.target\e[0m - Multi-User System.
+\e[!p\e]104\a\e[?7h\e[6n\e[32766;32766H\e[6n\e[!p\e]104\a\e[?7h\e[6n\e[32766;32766H\e[6n
+Slopcore RV64 SoC - Debian GNU/Linux 13 slop ttyS0
+Log in as slop (password slop, sudo) or root (password slop).
+
+slop login: {{line slop}}
+Password: {{secret slop}}
+Linux slop 6.12.114-slop #1 SMP Sat Dec 26 01:06:57 UTC 2026 riscv64
+
+  Slopcore RV64 SoC (QEMU virt reference)
+  CPU     1 hart, rv64imafdc_zicntr_zicond_zicsr_zifencei_zihpm_zca_zcb_zcd_zba_zbb_zbc_zbkb_zbkc_zbkx_zbs_zknd_zkne_zknh_zve32f_zve32x_zve64d_zve64f_zve64x, sv39, timebase 10.0 MHz
+  Memory  node 0 (DDR4) 47.2 GiB  node 1 (HBM)  15.7 GiB 
+          default allocations use node 0; HBM: numactl --membind=1 <cmd>
+  Disk    /dev/pmem0 16.0 GiB (root, ext4); poweroff before saving it back
+
+Debian GNU/Linux on the Slopcore RV64 SoC. Guide: docs/LINUX.md in the
+Slopcore repository. Examples: ~/examples (make && make run).
+The programs included with Debian are free software; see
+/usr/share/doc/*/copyright. Debian comes with ABSOLUTELY NO WARRANTY.
+\e[?2004h\e]0;slop@slop: ~\a\e[01;32mslop@slop\e[00m:\e[01;34m~\e[00m$ {{line export PS1='SLOPPS> '; stty cols 160 rows 50}}
+\e[?2004l\e[?2004hSLOPPS> {{line cat /proc/uptime}}
+\e[?2004l593.07 543.95
+\e[?2004hSLOPPS> {{line systemd-analyze; systemd-analyze blame --no-pager | head -25}}
+\e[?2004lStartup finished in 2.059s (kernel) + 41.111s (userspace) = 43.171s 
+multi-user.target reached after 41.094s in userspace.
+24.124s dev-pmem0.device
+10.132s systemd-journald.service
+ 8.029s systemd-random-seed.service
+ 7.774s systemd-udev-trigger.service
+ 7.369s systemd-logind.service
+ 5.789s systemd-machine-id-commit.service
+ 5.375s systemd-udevd.service
+ 5.008s systemd-tmpfiles-setup-dev-early.service
+ 4.899s systemd-remount-fs.service
+ 4.716s dbus.service
+ 4.387s systemd-modules-load.service
+ 4.221s systemd-udev-load-credentials.service
+ 4.145s systemd-user-sessions.service
+ 3.630s dev-mqueue.mount
+ 3.555s run-lock.mount
+ 3.479s dev-hugepages.mount
+ 3.472s sys-kernel-debug.mount
+ 3.361s systemd-tmpfiles-setup-dev.service
+ 3.332s tmp.mount
+ 3.019s systemd-sysctl.service
+ 2.795s systemd-tmpfiles-setup.service
+ 2.621s systemd-journal-flush.service
+  999ms slop-boot-ok.service
+  801ms user-runtime-dir@1000.service
+\e[?2004hSLOPPS> {{line time (gcc -O2 -o /tmp/h examples/hello.c && /tmp/h)}}
+\e[?2004lHello from slop on riscv64 (Linux 6.12.114-slop)
+
+real	0m4.873s
+user	0m3.541s
+sys	0m1.283s
+\e[?2004hSLOPPS> {{line time python3 -c 'print(42)'}}
+\e[?2004l42
+
+real	0m2.206s
+user	0m0.798s
+sys	0m0.231s
+\e[?2004hSLOPPS> {{line sudo poweroff}}
+\e[?2004l[sudo] password for slop: {{secret slop}}
+         Stopping \e[0;1;39msession-c1.scope\e[0m - Session c1 of User slop...
+         Stopping \e[0;1;39msystemd-random-seed.service\e[0m - Load/Save OS Random Seed...
+\e[!p\e]104\a\e[?7h\e[6n\e[32766;32766H\e[6n[\e[0;32m  OK  \e[0m] Stopped \e[0;1;39msystemd-random-seed.service\e[0m - Load/Save OS Random Seed.
+[\e[0;32m  OK  \e[0m] Reached target \e[0;1;39mshutdown.target\e[0m - System Shutdown.
+[\e[0;32m  OK  \e[0m] Reached target \e[0;1;39mfinal.target\e[0m - Late Shutdown Services.
+[ 1139.962733] EXT4-fs (pmem0): re-mounted 17cb6479-cbcb-4756-b6e5-f5ef2c34ef05 ro.
+[ 1140.113462] systemd-shutdown[1]: Powering off.
+[ 1140.114037] reboot: Power down

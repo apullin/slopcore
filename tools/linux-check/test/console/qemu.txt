@@ -1,0 +1,261 @@
+qemu_slop_boot: creating build/debian/slop-disk.img from build/debian/slop-debian-13-riscv64.ext4
+
+OpenSBI v1.9
+Platform Name               : Slopcore RV64 SoC (QEMU virt reference)
+Boot HART ID                : 0
+[    0.000000] Linux version 6.12.114-slop (slop@slop-build) (riscv64-linux-gnu-gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, GNU ld (GNU Binutils for Ubuntu) 2.42) #1 SMP Sat Dec 26 01:06:57 UTC 2026
+[    0.000000] Kernel command line: console=ttyS0,115200 earlycon=sbi root=/dev/pmem0 rootfstype=ext4 ro rootwait no4lvl
+[    0.360555] EXT4-fs (pmem0): mounted filesystem 17cb6479-cbcb-4756-b6e5-f5ef2c34ef05 ro with ordered data mode. Quota mode: disabled.
+[    0.410631] Run /sbin/init as init process
+\e[0;1;39mWelcome to \e[0m\e[1mDebian GNU/Linux 13 (trixie)\e[0m\e[0;1;39m!\e[0m
+[    4.711122] EXT4-fs (pmem0): re-mounted 17cb6479-cbcb-4756-b6e5-f5ef2c34ef05 r/w.
+[    4.837536] systemd[1]: Starting systemd-random-seed.service - Load/Save OS Random Seed...
+         Starting \e[0;1;39msystemd-random-seed.service\e[0m - Load/Save OS Random Seed...
+[\e[0;32m  OK  \e[0m] Reached target \e[0;1;39msysinit.target\e[0m - System Initialization.
+[\e[0;32m  OK  \e[0m] Reached target \e[0;1;39mbasic.target\e[0m - Basic System.
+         Starting \e[0;1;39mslop-boot-ok.service\e[0m - Sl…t-complete marker on the console...
+SLOP_LINUX_BOOT_OK Debian GNU/Linux 13 (trixie) up, login prompt next (kernel uptime 9.48 s)
+[\e[0;32m  OK  \e[0m] Finished \e[0;1;39mslop-boot-ok.service\e[0m - Sl…oot-complete marker on the console.
+[\e[0;32m  OK  \e[0m] Started \e[0;1;39mserial-getty@ttyS0.service\e[0m - Serial Getty on ttyS0.
+[\e[0;32m  OK  \e[0m] Reached target \e[0;1;39mgetty.target\e[0m - Login Prompts.
+[    9.866947] random: crng init done
+[\e[0;32m  OK  \e[0m] Finished \e[0;1;39msystemd-random-seed.service\e[0m - Load/Save OS Random Seed.
+         Starting \e[0;1;39msystemd-machine-id-commit…\e[0mave Transient machine-id to Disk...
+[\e[0;32m  OK  \e[0m] Started \e[0;1;39msystemd-logind.service\e[0m - User Login Management.
+[\e[0;32m  OK  \e[0m] Started \e[0;1;39mdbus.service\e[0m - D-Bus System Message Bus.
+[\e[0;32m  OK  \e[0m] Reached target \e[0;1;39mmulti-user.target\e[0m - Multi-User System.
+[\e[0;32m  OK  \e[0m] Finished \e[0;1;39msystemd-machine-id-commit…\e[0m Save Transient machine-id to Disk.
+\e[!p\e]104\a\e[?7h\e[6n\e[32766;32766H\e[6n\e[!p\e]104\a\e[?7h\e[6n\e[32766;32766H\e[6n
+Slopcore RV64 SoC - Debian GNU/Linux 13 slop ttyS0
+Log in as slop (password slop, sudo) or root (password slop).
+
+slop login: {{line slop}}
+Password: {{secret slop}}
+Linux slop 6.12.114-slop #1 SMP Sat Dec 26 01:06:57 UTC 2026 riscv64
+
+  Slopcore RV64 SoC (QEMU virt reference)
+  CPU     1 hart, rv64imafdc_zicntr_zicond_zicsr_zifencei_zihpm_zca_zcb_zcd_zba_zbb_zbc_zbkb_zbkc_zbkx_zbs_zknd_zkne_zknh_zve32f_zve32x_zve64d_zve64f_zve64x, sv39, timebase 10.0 MHz
+  Memory  node 0 (DDR4) 47.2 GiB  node 1 (HBM)  15.7 GiB 
+          default allocations use node 0; HBM: numactl --membind=1 <cmd>
+  Disk    /dev/pmem0 16.0 GiB (root, ext4); poweroff before saving it back
+
+Debian GNU/Linux on the Slopcore RV64 SoC. Guide: docs/LINUX.md in the
+Slopcore repository. Examples: ~/examples (make && make run).
+The programs included with Debian are free software; see
+/usr/share/doc/*/copyright. Debian comes with ABSOLUTELY NO WARRANTY.
+\e[?2004h\e]0;slop@slop: ~\a\e[01;32mslop@slop\e[00m:\e[01;34m~\e[00m$ {{line export PS1='SLOPPS> '; stty cols 160 rows 50}}
+\e[?2004l\e[?2004hSLOPPS> {{line date -u +%s.%N}}
+\e[?2004l{{clock 0}}
+\e[?2004hSLOPPS> {{line uname -a; . /etc/os-release; echo "$PRETTY_NAME"; cat /etc/slop-release}}
+\e[?2004lLinux slop 6.12.114-slop #1 SMP Sat Dec 26 01:06:57 UTC 2026 riscv64 GNU/Linux
+Debian GNU/Linux 13 (trixie)
+SLOP_IMAGE=slop-debian-13-riscv64
+DEBIAN_SNAPSHOT=20261020T000000Z
+DEBIAN_MIRROR=http://snapshot.debian.org/archive/debian/20261020T000000Z
+KERNEL=6.12.114-slop
+BUILT=2026-12-26T01:11:08Z
+\e[?2004hSLOPPS> {{line cat /proc/cpuinfo; nproc; cat /proc/device-tree/model; echo}}
+\e[?2004lprocessor	: 0
+hart		: 0
+isa		: rv64imafdc_zicntr_zicond_zicsr_zifencei_zihpm_zca_zcb_zcd_zba_zbb_zbc_zbkb_zbkc_zbkx_zbs_zknd_zkne_zknh_zve32f_zve32x_zve64d_zve64f_zve64x
+mmu		: sv39
+uarch		: slop,core
+mvendorid	: 0x0
+marchid		: 0x0
+mimpid		: 0x0
+hart isa	: rv64imafdc_zicntr_zicond_zicsr_zifencei_zihpm_zca_zcb_zcd_zba_zbb_zbc_zbkb_zbkc_zbkx_zbs_zknd_zkne_zknh_zve32f_zve32x_zve64d_zve64f_zve64x
+
+1
+Slopcore RV64 SoC (QEMU virt reference)\0
+\e[?2004hSLOPPS> {{line systemctl is-system-running --wait; systemctl --failed --no-legend}}
+\e[?2004lrunning
+\e[?1h\e=\e[K\e[?1l\e>\e[?2004hSLOPPS> {{line findmnt -n /; df -h /; ls -l /dev/pmem0; cat /sys/block/pmem0/size}}
+\e[?2004l/ /dev/pmem0 ext4 rw,noatime,errors=remount-ro
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/root       7.8G  914M  6.5G  13% /
+brw-rw---- 1 root disk 259, 0 Dec 27 04:07 \e[0m\e[40;33;01m/dev/pmem0\e[0m
+33554432
+\e[?2004hSLOPPS> {{line free -h; free -m; cat /sys/devices/system/node/online}}
+\e[?2004l               total        used        free      shared  buff/cache   available
+Mem:            62Gi       531Mi        62Gi       164Ki        29Mi        62Gi
+Swap:             0B          0B          0B
+               total        used        free      shared  buff/cache   available
+Mem:           64416         530       64246           0          29       63885
+Swap:              0           0           0
+0-1
+\e[?2004hSLOPPS> {{line numactl --hardware}}
+\e[?2004lavailable: 2 nodes (0-1)
+node 0 cpus: 0
+node 0 size: 48305 MB
+node 0 free: 48200 MB
+node 1 cpus:
+node 1 size: 16110 MB
+node 1 free: 16046 MB
+node distances:
+node     0    1 
+   0:   10   20 
+   1:   20   10 
+\e[?2004hSLOPPS> {{line cd ~/examples && rm -f a.out && time (gcc hello.c && ./a.out)}}
+\e[?2004lHello from slop on riscv64 (Linux 6.12.114-slop)
+
+real	0m1.245s
+user	0m0.908s
+sys	0m0.327s
+\e[?2004hSLOPPS> {{line gcc --version | head -1; ld --version | head -1; ldd --version | head -1}}
+\e[?2004lgcc (Debian 14.2.0-19) 14.2.0
+GNU ld (GNU Binutils for Debian) 2.44
+ldd (Debian GLIBC 2.41-12+deb13u4) 2.41
+\e[?2004hSLOPPS> {{line make}}
+\e[?2004lcc -O2 -Wall    hello.c   -o hello
+cc -O2 -Wall    malloc_test.c   -o malloc_test
+cc -O2 -Wall    numa_hbm.c  -lnuma -o numa_hbm
+cc -O2 -Wall    memwhere.c  -lnuma -o memwhere
+cc -O2 -Wall -march=rv64gc_zve64d    rvv_vadd.c   -o rvv_vadd
+cc -O2 -Wall -O3 -march=rv64gc_zve64d_zvl512b    autovec.c   -o autovec
+\e[?2004hSLOPPS> {{line ./malloc_test 512}}
+\e[?2004l20000 blocks, 88.6 MiB allocated, written, verified, freed
+big block 512 MiB touched and verified
+MALLOC OK
+\e[?2004hSLOPPS> {{line ./numa_hbm 256}}
+\e[?2004lnode 0: 47.2 GiB total, 46.6 GiB free (DDR4, CPU node)
+node 1: 15.7 GiB total, 15.7 GiB free (HBM)
+node 0: 256 MiB, pages on node 0: all, write 212 MB/s, dependent load 265 ns (0)
+node 1: 256 MiB, pages on node 1: all, write 204 MB/s, dependent load 275 ns (0)
+NUMA OK (2 nodes)
+\e[?2004hSLOPPS> {{line ./memwhere 1024}}
+\e[?2004l1024 MiB malloc'd and touched: node 0: 1024 MiB
+\e[?2004hSLOPPS> {{line numactl --membind=1 ./memwhere 1024}}
+\e[?2004l1024 MiB malloc'd and touched: node 1: 1024 MiB
+\e[?2004hSLOPPS> {{line numactl --interleave=0,1 ./memwhere 1024}}
+\e[?2004l1024 MiB malloc'd and touched: node 0: 512 MiB node 1: 512 MiB
+\e[?2004hSLOPPS> {{line grep -E 'MemTotal|MemUsed' /sys/devices/system/node/node1/meminfo}}
+\e[?2004lNode 1 MemTotal:       16497608 kB
+Node 1 MemUsed:          430384 kB
+\e[?2004hSLOPPS> {{line ./rvv_vadd}}
+\e[?2004lhwprobe: zve32x 1 zve64x 1 zve64d 1 full-v 0
+VLEN = 512 bits
+daxpy 10007 elements: 0 mismatches; int64 sum 333982984552 (scalar 333982984552)
+RVV OK
+\e[?2004hSLOPPS> {{line ./autovec && echo "vector insns: $(objdump -d autovec | grep -cE '\sv(le64|se64|fmacc|fmadd|fadd)\.')"}}
+\e[?2004lautovec sum 58705920 (expect 58705920)
+vector insns: 7
+\e[?2004hSLOPPS> {{line sudo -k; sudo id}}
+\e[?2004l[sudo] password for slop: {{secret slop}}
+uid=0(root) gid=0(root) groups=0(root)
+\e[?2004hSLOPPS> {{line time python3 -c 'import platform, sys; print(platform.machine(), sys.version.split()[0])'}}
+\e[?2004lriscv64 3.13.5
+
+real	0m0.560s
+user	0m0.463s
+sys	0m0.094s
+\e[?2004hSLOPPS> {{line git --version; gdb --version | head -1; strace -V | head -1; vim --version | head -1; file /bin/bash; man -w printf}}
+\e[?2004lgit version 2.47.3
+GNU gdb (Debian 16.3-1) 16.3
+strace -- version 6.13
+VIM - Vi IMproved 9.1 (2024 Jan 02, compiled May 23 2025 00:48:59)
+/bin/bash: ELF 64-bit LSB pie executable, UCB RISC-V, RVC, double-float ABI, version 1 (SYSV), dynamically linked, interpreter /lib/ld-linux-riscv64-lp64d.so.1, BuildID[sha1]=6f5f4e9261a9ede16b7f310d130dc455950ea4da, for GNU/Linux 4.15.0, stripped
+/usr/share/man/man1/printf.1.gz
+\e[?2004hSLOPPS> {{line systemd-analyze; systemd-analyze blame --no-pager | head -15}}
+\e[?2004lStartup finished in 513ms (kernel) + 9.869s (userspace) = 10.382s 
+multi-user.target reached after 9.694s in userspace.
+6.014s dev-pmem0.device
+5.106s systemd-random-seed.service
+2.495s systemd-journald.service
+1.962s dbus.service
+1.946s systemd-udev-trigger.service
+1.780s systemd-logind.service
+1.680s systemd-tmpfiles-setup-dev-early.service
+1.669s systemd-remount-fs.service
+1.419s systemd-modules-load.service
+1.401s systemd-udev-load-credentials.service
+1.313s tmp.mount
+1.277s run-lock.mount
+1.253s sys-kernel-debug.mount
+1.238s dev-mqueue.mount
+1.194s dev-hugepages.mount
+\e[?2004hSLOPPS> {{line ndctl list -N 2>/dev/null; ls /dev/rtc0 && cat /sys/class/rtc/rtc0/name; date -u}}
+\e[?2004l[
+  {
+    "dev":"namespace0.0",
+    "mode":"raw",
+    "size":17179869184,
+    "sector_size":512,
+    "blockdev":"pmem0"
+  }
+]
+\e[0m\e[40;33;01m/dev/rtc0\e[0m
+goldfish_rtc 101000.rtc
+Sun Dec 27 04:07:59 UTC 2026
+\e[?2004hSLOPPS> {{line sleep 10}}
+\e[?2004l{{sleep 10}}\e[?2004hSLOPPS> {{line date -u +%s.%N}}
+\e[?2004l{{clock 0}}
+\e[?2004hSLOPPS> {{line echo slop-persist-1798344412 > ~/persist.txt && sync && cat ~/persist.txt}}
+\e[?2004lslop-persist-1798344412
+\e[?2004hSLOPPS> {{line sudo reboot}}
+\e[?2004l         Stopping \e[0;1;39msession-c1.scope\e[0m - Session c1 of User slop...
+         Stopping \e[0;1;39msystemd-random-seed.service\e[0m - Load/Save OS Random Seed...
+\e[!p\e]104\a\e[?7h\e[6n\e[32766;32766H\e[6n[\e[0;32m  OK  \e[0m] Stopped \e[0;1;39msystemd-random-seed.service\e[0m - Load/Save OS Random Seed.
+[\e[0;32m  OK  \e[0m] Reached target \e[0;1;39mshutdown.target\e[0m - System Shutdown.
+[\e[0;32m  OK  \e[0m] Reached target \e[0;1;39mfinal.target\e[0m - Late Shutdown Services.
+[   79.511462] EXT4-fs (pmem0): re-mounted 17cb6479-cbcb-4756-b6e5-f5ef2c34ef05 ro.
+[   79.549544] systemd-shutdown[1]: Rebooting.
+[   79.551036] reboot: Restarting system
+
+
+OpenSBI v1.9
+Platform Name               : Slopcore RV64 SoC (QEMU virt reference)
+Boot HART ID                : 0
+[    0.000000] Linux version 6.12.114-slop (slop@slop-build) (riscv64-linux-gnu-gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, GNU ld (GNU Binutils for Ubuntu) 2.42) #1 SMP Sat Dec 26 01:06:57 UTC 2026
+[    0.000000] Kernel command line: console=ttyS0,115200 earlycon=sbi root=/dev/pmem0 rootfstype=ext4 ro rootwait no4lvl
+[    0.368780] EXT4-fs (pmem0): mounted filesystem 17cb6479-cbcb-4756-b6e5-f5ef2c34ef05 ro with ordered data mode. Quota mode: disabled.
+[    0.420125] Run /sbin/init as init process
+\e[0;1;39mWelcome to \e[0m\e[1mDebian GNU/Linux 13 (trixie)\e[0m\e[0;1;39m!\e[0m
+[    6.713783] EXT4-fs (pmem0): re-mounted 17cb6479-cbcb-4756-b6e5-f5ef2c34ef05 r/w.
+[    6.870801] systemd[1]: Starting systemd-random-seed.service - Load/Save OS Random Seed...
+         Starting \e[0;1;39msystemd-random-seed.service\e[0m - Load/Save OS Random Seed...
+[\e[0;32m  OK  \e[0m] Reached target \e[0;1;39msysinit.target\e[0m - System Initialization.
+[\e[0;32m  OK  \e[0m] Reached target \e[0;1;39mbasic.target\e[0m - Basic System.
+         Starting \e[0;1;39mslop-boot-ok.service\e[0m - Sl…t-complete marker on the console...
+SLOP_LINUX_BOOT_OK Debian GNU/Linux 13 (trixie) up, login prompt next (kernel uptime 11.59 s)
+[\e[0;32m  OK  \e[0m] Finished \e[0;1;39mslop-boot-ok.service\e[0m - Sl…oot-complete marker on the console.
+[\e[0;32m  OK  \e[0m] Started \e[0;1;39mserial-getty@ttyS0.service\e[0m - Serial Getty on ttyS0.
+[\e[0;32m  OK  \e[0m] Reached target \e[0;1;39mgetty.target\e[0m - Login Prompts.
+[   11.919581] random: crng init done
+[\e[0;32m  OK  \e[0m] Finished \e[0;1;39msystemd-random-seed.service\e[0m - Load/Save OS Random Seed.
+[\e[0;32m  OK  \e[0m] Started \e[0;1;39msystemd-logind.service\e[0m - User Login Management.
+[\e[0;32m  OK  \e[0m] Started \e[0;1;39mdbus.service\e[0m - D-Bus System Message Bus.
+[\e[0;32m  OK  \e[0m] Reached target \e[0;1;39mmulti-user.target\e[0m - Multi-User System.
+\e[!p\e]104\a\e[?7h\e[6n\e[32766;32766H\e[6n\e[!p\e]104\a\e[?7h\e[6n\e[32766;32766H\e[6n
+Slopcore RV64 SoC - Debian GNU/Linux 13 slop ttyS0
+Log in as slop (password slop, sudo) or root (password slop).
+
+slop login: {{line root}}
+Password: {{secret slop}}
+Linux slop 6.12.114-slop #1 SMP Sat Dec 26 01:06:57 UTC 2026 riscv64
+
+  Slopcore RV64 SoC (QEMU virt reference)
+  CPU     1 hart, rv64imafdc_zicntr_zicond_zicsr_zifencei_zihpm_zca_zcb_zcd_zba_zbb_zbc_zbkb_zbkc_zbkx_zbs_zknd_zkne_zknh_zve32f_zve32x_zve64d_zve64f_zve64x, sv39, timebase 10.0 MHz
+  Memory  node 0 (DDR4) 47.2 GiB  node 1 (HBM)  15.7 GiB 
+          default allocations use node 0; HBM: numactl --membind=1 <cmd>
+  Disk    /dev/pmem0 16.0 GiB (root, ext4); poweroff before saving it back
+
+Debian GNU/Linux on the Slopcore RV64 SoC. Guide: docs/LINUX.md in the
+Slopcore repository. Examples: ~/examples (make && make run).
+The programs included with Debian are free software; see
+/usr/share/doc/*/copyright. Debian comes with ABSOLUTELY NO WARRANTY.
+\e[?2004hroot@slop:~# {{line export PS1='SLOPPS> '; stty cols 160 rows 50}}
+\e[?2004l\e[?2004hSLOPPS> {{line cat /home/slop/persist.txt}}
+\e[?2004lslop-persist-1798344412
+\e[?2004hSLOPPS> {{line journalctl --list-boots --no-pager | tail -3}}
+\e[?2004lIDX BOOT ID                          FIRST ENTRY                 LAST ENTRY
+ -1 a4b5c797487e44a8b357729fab432b57 Sun 2026-12-27 04:06:58 UTC Sun 2026-12-27 04:08:12 UTC
+  0 5271720d38c645d08e7f08f9c898bd4d Sun 2026-12-27 04:08:21 UTC Sun 2026-12-27 04:08:29 UTC
+\e[?2004hSLOPPS> {{line poweroff}}
+         Stopping \e[0;1;39msession-c1.scope\e[0m - Session c1 of User root...
+         Stopping \e[0;1;39msystemd-random-seed.service\e[0m - Load/Save OS Random Seed...
+\e[!p\e]104\a\e[?7h\e[6n\e[32766;32766H\e[6n[\e[0;32m  OK  \e[0m] Stopped \e[0;1;39msystemd-random-seed.service\e[0m - Load/Save OS Random Seed.
+[\e[0;32m  OK  \e[0m] Reached target \e[0;1;39mshutdown.target\e[0m - System Shutdown.
+[\e[0;32m  OK  \e[0m] Reached target \e[0;1;39mfinal.target\e[0m - Late Shutdown Services.
+[   18.562302] EXT4-fs (pmem0): re-mounted 17cb6479-cbcb-4756-b6e5-f5ef2c34ef05 ro.
+[   18.596381] systemd-shutdown[1]: Powering off.
+[   18.597558] reboot: Power down
