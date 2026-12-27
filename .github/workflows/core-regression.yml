@@ -3,7 +3,8 @@ name: In-house core regression
 # Issue #28: exercise the in-house core in CI.
 #   Pull requests: unit tests, every directed test program (interrupt
 #     sweeps thinned to six offsets), 60 random programs compared between
-#     three builds of the core, the SDK examples and a riscv-tests subset.
+#     three builds of the core, what the out-of-order core passes so far
+#     (make -C sim ooo-core), the SDK examples and a riscv-tests subset.
 #     Minutes.
 #   Every merge to main, weekly and by hand: the whole directed suite, with
 #     random memory timing and with the caches off, on both versions of the
@@ -142,6 +143,59 @@ jobs:
         with:
           name: random-programs-${{ github.sha }}
           path: build/random-programs/
+          if-no-files-found: warn
+          retention-days: 30
+
+  ooo-core:
+    name: Out-of-order core
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Check out Slopcore
+        uses: actions/checkout@v4
+
+      - name: Fetch pinned riscv-tests
+        uses: actions/checkout@v4
+        with:
+          repository: riscv-software-src/riscv-tests
+          ref: eeacd5507db7a0f50ca8c4f27aff220fcbb60bdf
+          path: third_party/riscv-tests-ci
+          submodules: recursive
+
+      - name: Install Verilator and RISC-V toolchain
+        timeout-minutes: 10
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y verilator ccache gcc-riscv64-unknown-elf build-essential
+
+      - name: Replace python3 by a script that fails
+        uses: ./.github/actions/no-python
+
+      - name: Cache compiled C++
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-ooo-core-${{ github.sha }}
+          restore-keys: |
+            ccache-ooo-core-
+            ccache-core-
+
+      # sim/ooo_tests.txt is the list of what this core passes. It only grows.
+      - name: Run what the core passes so far
+        shell: bash
+        run: |
+          set -o pipefail
+          make -C sim -j2 ooo-core JOBS=4 RISCV_TESTS_DIR="$PWD/third_party/riscv-tests-ci" 2>&1 | tee build-ci-ooo.log
+          grep -E "^(directed tests of|riscv-tests|random programs)" build-ci-ooo.log >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload what failed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ooo-core-${{ github.sha }}
+          path: |
+            build-ci-ooo.log
+            build/random-ooo/
           if-no-files-found: warn
           retention-days: 30
 
@@ -368,7 +422,7 @@ jobs:
   core-tbs:
     name: Verilator unit + directed core TBs
     if: always()
-    needs: [unit-tbs, directed, random-programs, sdk-examples, crypto-lib, l2-cache]
+    needs: [unit-tbs, directed, random-programs, ooo-core, sdk-examples, crypto-lib, l2-cache]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -377,12 +431,14 @@ jobs:
           UNIT: ${{ needs.unit-tbs.result }}
           DIRECTED: ${{ needs.directed.result }}
           RANDOM_PROGRAMS: ${{ needs.random-programs.result }}
+          OOO_CORE: ${{ needs.ooo-core.result }}
           EXAMPLES: ${{ needs.sdk-examples.result }}
           CRYPTO: ${{ needs.crypto-lib.result }}
           L2: ${{ needs.l2-cache.result }}
         run: |
-          echo "unit TBs: $UNIT, directed tests: $DIRECTED, random programs: $RANDOM_PROGRAMS, SDK examples: $EXAMPLES, crypto library: $CRYPTO, L2: $L2"
+          echo "unit TBs: $UNIT, directed tests: $DIRECTED, random programs: $RANDOM_PROGRAMS, out-of-order core: $OOO_CORE, SDK examples: $EXAMPLES, crypto library: $CRYPTO, L2: $L2"
           [ "$UNIT" = success ] && [ "$DIRECTED" = success ] && [ "$RANDOM_PROGRAMS" = success ] &&
+            [ "$OOO_CORE" = success ] &&
             [ "$EXAMPLES" = success ] && [ "$CRYPTO" = success ] && [ "$L2" = success ]
 
   riscv-tests-smoke:

@@ -1,0 +1,61 @@
+#!/bin/bash
+# The tests of ooo_tests.txt on the out-of-order core, JOBS at a time
+# (default: one per CPU). Those marked "same" run on today's core too, and both
+# must retire the same instructions with the same results (+slop_trace); only
+# the cycle numbers may differ.
+#
+# Usage: [JOBS=N] [CORE_TB=./core_tb_ooo] [REFERENCE=./core_tb] run_ooo.sh TAG [core_tb options...]
+#   e.g. run_ooo.sh rand --mem-lat 1:6 --mem-gap 2 --mem-ready 70
+# Prints the output of each run that fails; exit status 1 if there is any.
+set -euo pipefail
+TAG=$1; shift
+EXTRA="$*"
+HERE=$(cd "$(dirname "$0")" && pwd)
+cd "$HERE/../build/sim"
+export CORE_TB=${CORE_TB:-./core_tb_ooo} REFERENCE=${REFERENCE:-./core_tb} D=$PWD/ooo_$TAG
+rm -rf "$D"; mkdir -p "$D"
+cat > "$D/one" <<'END'
+#!/bin/bash
+# one N same|own PROGRAM ARGS...
+t=$D/$1 kind=$2; shift 2
+export COV_FILE=nocov_ooo.dat
+trace() {  # without the cycles
+  awk '{ $2 = ""; print }' "$1" > "$1.cut"
+}
+why=
+if [ $kind = own ]; then
+  "$CORE_TB" "$@" > $t.log 2>&1 && grep -q 'CORE TB PASS' $t.log || why="fails"
+else
+  "$REFERENCE" "$@" +slop_trace=$t.old > $t.log 2>&1 && grep -q 'CORE TB PASS' $t.log || why="fails on today's core"
+  "$CORE_TB" "$@" +slop_trace=$t.new > $t.log 2>&1 && grep -q 'CORE TB PASS' $t.log || why=${why:-fails}
+  trace $t.old; trace $t.new
+  # They stop at another place behind the end of the program.
+  n=$(($(wc -l < $t.old.cut))) m=$(($(wc -l < $t.new.cut)))
+  [ $((m - n)) -le 8 ] && [ $((n - m)) -le 8 ] || why=${why:-"retires more or less"}
+  [ $m -lt $n ] && n=$m
+  cmp -s <(head -$n $t.old.cut) <(head -$n $t.new.cut) ||
+    { why=${why:-"retires something else"}; diff $t.old.cut $t.new.cut | head -8 >> $t.log; }
+fi
+if [ -z "$why" ]; then
+  echo "PASS $1" >> "$D/results"; rm -f $t.*
+else
+  echo "FAIL $1" >> "$D/results"; printf '%s\n%s\n' "FAIL [$(basename "$D")] $*: $why" "$(tail -20 $t.log)"
+fi
+END
+chmod +x "$D/one"
+grep -v '^#' "$HERE/ooo_tests.txt" | while read -r line; do
+  case $line in
+    *-p-*)     read -r kind pattern most <<< "$line"
+               for program in $pattern; do echo "$kind $program $most"; done ;;
+    *%..*%/*) set -- $line; range=${line##* }; n=${range#*/}; range=${range%/*}; range=${range//%/}
+               cycles=$({ "$CORE_TB" "$2" "$3" $EXTRA 2>&1 || true; } | sed -n "s/.*(\([0-9]*\) cycles).*/\1/p")
+               for ((i = 0; i < n; i++)); do
+                 echo "${line% *} $(((cycles * ${range%..*} + cycles * (${range#*..} - ${range%..*}) * i / n) / 100))"
+               done ;;
+    *)         echo "$line" ;;
+  esac
+done | awk -v extra="$EXTRA" '{ print NR, $0, extra, "--mem-seed", NR }' > "$D/jobs"
+xargs -P "${JOBS:-$(getconf _NPROCESSORS_ONLN)}" -L 1 "$D/one" < "$D/jobs"
+total=$(wc -l < "$D/jobs") pass=$(grep -c '^PASS' "$D/results" || true)
+echo "directed tests of the out-of-order core [$TAG]: $pass of $((total)) runs pass"
+[ "$pass" -eq "$total" ]

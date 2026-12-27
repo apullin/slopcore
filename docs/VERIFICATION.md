@@ -717,6 +717,33 @@ Findings:
 - CI: the workflow has not run on GitHub yet (`workflow_dispatch` needs
   it on the default branch); its steps were replayed on sigil-verify.
 
+## The tests of the out-of-order core
+
+`+define+SLOP_OOO` builds the out-of-order core (#185) in the place of today's, with the
+same ports and the same retire trace. It cannot do FP arithmetic and vector
+instructions yet; a simulation stops at the first one.
+
+```sh
+make -C sim ooo-core          # all that it passes so far: CI runs this for every pull request
+```
+
+- **[`sim/ooo_tests.txt`](../sim/ooo_tests.txt)** lists the riscv-tests and directed
+  programs, and only grows. [`run_ooo.sh`](../sim/run_ooo.sh) runs each of them on both
+  cores: they must retire the same instructions with the same results, only at other
+  times. The first difference is the bug. A few programs read the clock or are
+  interrupted from outside; those only have to pass.
+- **Interrupts after a number of cycles** hit today's core and this one at different
+  places. So the list says in which part of a program they have to come, in per cent of
+  the cycles that it takes without one.
+- **Random programs** ([below](#our-own-random-programs)) with `fv=0`, which leaves out
+  FP arithmetic and vectors.
+- **How much runs side by side** is a switch: `+slop_slower=` and the bits of `slower_t`
+  ([`slop_ooo_pkg.sv`](../rtl/ooo/slop_ooo_pkg.sv)) in hex. `7f`, the default: every
+  instruction alone, loads and stores at the head. `1f`: loads and stores go through
+  memory queue and store queue. `00`: everything that the window can take.
+  `+slop_slower_random` draws new bits in every cycle. The programs must pass with all of
+  these; if one fails, setting bits finds the class that is to blame.
+
 ## Our own random programs
 
 [`tools/random-programs`](../tools/random-programs/main.cpp) writes random
@@ -818,8 +845,9 @@ queue have theirs already, the rest comes with each ticket.
 | A load that has to wait is ready again after 16 cycles at the latest, also when an event was missed | memory queue (#191) | done, `fv_ooo_mem.sv` |
 | Only an instruction that nothing older can remove asks for a page, and only one at a time | load pipe (#191) | done, `fv_ooo_mem.sv` |
 | No two lines of a set have the same 8 tag bits that pick the way | new data cache (#191) | yes |
-| A device sees an access only from an instruction that nothing older can remove any more, exactly once, in program order. Fetch and the page walks for fetch obey the same rule | uncached port to the bus (#191) | no |
-| CSRs, `fflags`, `instret`, the LR reservation and the D bits of page tables change only for instructions that retire. A bits may also change for a page walk of fetch | each writer (#192) | no |
+| A device sees an access only from an instruction that nothing older can remove any more, exactly once, in program order. Fetch and the page walks for fetch obey the same rule | head: done, `slop_ooo_head.sv` (#188). Fetch: done, `ireq_spec_o`. A page walk for fetch does not wait yet, as in today's core (#191) | no |
+| CSRs, `fflags`, `instret`, the LR reservation and the D bits of page tables change only for instructions that retire. A bits may also change for a page walk of fetch | CSRs, `instret`, reservation: done, `slop_ooo_head.sv`. D bits: done, `slop_ooo_core.sv`. `fflags` comes with the FPU (#192) | no |
+| The result of the head stays until the load pipe has read it, also when a slow unit took its cycle | head: done, `slop_ooo_head.sv` (#188) | no |
 | Something retires at least every 100,000 cycles. WFI does not sleep | reorder buffer (#188) | no |
 
 A new block is ready when bugs planted in it are found: by its proof, by its
