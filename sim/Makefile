@@ -700,13 +700,18 @@ FPGA_FW := $(addprefix $(SOCFW)/,fpga_smoke_test.bin cpu_soc_test.bin)
 # fpgatop-rvtests / fpgatop-hello are separate. `all` (core-test) runs
 # the SDK examples on soc_rtl_tb (~35 s) and hello + timer_irq through
 # the FPGA top (a few seconds).
-fpgatop-quick: $(BUILD)/fpga_top_tb$(L2X) $(BUILD)/fpga_top_tb_w512$(L2X) $(FPGA_FW)
-	cd $(BUILD) && for tb in fpga_top_tb$(L2X) fpga_top_tb_w512$(L2X); do \
-	  ./$$tb 50000000 $(FPGA_AXI_ARGS) --reset-mid 3000000 --rerun 1 \
-	    --load 0x80000000=$(SOCFW)/fpga_smoke_test.bin \
-	    --uart-in $(abspath $(ROOT)/sw/fpga-tests/fpga_smoke_uart_in.txt) \
-	    --exit-string "FPGA SMOKE PASS" || exit 1; \
-	done
+# Separate targets, so that make -j runs them side by side.
+.PHONY: fpgatop-smoke fpgatop-smoke-w512 fpgatop-engine
+FPGA_SMOKE = 50000000 $(FPGA_AXI_ARGS) --reset-mid 3000000 --rerun 1 \
+	  --load 0x80000000=$(SOCFW)/fpga_smoke_test.bin \
+	  --uart-in $(abspath $(ROOT)/sw/fpga-tests/fpga_smoke_uart_in.txt) \
+	  --exit-string "FPGA SMOKE PASS"
+fpgatop-quick: fpgatop-smoke fpgatop-smoke-w512 fpgatop-engine
+fpgatop-smoke: $(BUILD)/fpga_top_tb$(L2X) $(FPGA_FW)
+	cd $(BUILD) && ./fpga_top_tb$(L2X) $(FPGA_SMOKE)
+fpgatop-smoke-w512: $(BUILD)/fpga_top_tb_w512$(L2X) $(FPGA_FW)
+	cd $(BUILD) && ./fpga_top_tb_w512$(L2X) $(FPGA_SMOKE)
+fpgatop-engine: $(BUILD)/fpga_top_tb$(L2X) $(FPGA_FW)
 	cd $(BUILD) && ./fpga_top_tb$(L2X) 50000000 $(FPGA_AXI_ARGS) --engine-test \
 	  --load 0x80000000=$(SOCFW)/cpu_soc_test.bin --exit-string "SOC CPU PASS"
 
