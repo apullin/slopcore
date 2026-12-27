@@ -146,13 +146,14 @@ module slop_crypto_pipe import slop_bext_pkg::*; #(
     chk_mv = 1'b0;
     chk_wv = 1'b0;
   end
+  // A reset drops the instructions, like a trap.
+  always @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) {chk_mv, chk_wv} <= '0;
+    else if (kill_i) {chk_mv, chk_wv} <= '0;
+    else if (en_i) {chk_mv, chk_wv} <= {req_i, chk_mv};
+  end
   always @(posedge clk_i) begin
-    if (kill_i) begin
-      chk_mv <= 1'b0;
-      chk_wv <= 1'b0;
-    end else if (en_i) begin
-      chk_mv <= req_i;
-      chk_wv <= chk_mv;
+    if (en_i) begin
       chk_lo <= lo_o;
       chk_mop <= op_i;     chk_ma <= a_i;     chk_mb <= b_i;
       chk_wop <= chk_mop;  chk_wa <= chk_ma;  chk_wb <= chk_mb;
