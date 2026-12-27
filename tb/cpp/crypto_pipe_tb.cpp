@@ -3,8 +3,10 @@
 // behind EX says which instruction is in MEM and in WB; in every cycle
 // lo_o must be the result of the one in MEM and hi_o of the one in WB
 // (for the operations that are ready there), so the latency is checked
-// too. Instructions enter back to back, with idle cycles and with the
-// pipeline stopped; unused inputs are random.
+// too. A carry-less multiply must keep the pipeline (busy_o) for exactly
+// CLMUL_STEPS cycles and then have its result, whatever the operands.
+// Instructions enter back to back, with idle cycles, with the pipeline
+// stopped, and around traps (kill_i); unused inputs are random.
 
 #include <cstdint>
 #include <cstdio>
@@ -21,6 +23,7 @@ struct Insn {
   bool valid = false;
   int op = 0;
   uint64_t a = 0, b = 0;
+  bool dead = false;               // a trap removed it: any result will do
 };
 
 static Vslop_crypto_pipe* dut;
@@ -28,6 +31,10 @@ static VerilatedContext* ctx;
 static std::mt19937_64 rng(0xC4197051ULL);
 static long checks = 0, fails = 0;
 static Insn in_mem, in_wb;         // the instructions after EX
+static const int CLMUL_STEPS = 4;
+static int steps = 0;              // cycles the multiply in MEM still needs
+
+static bool is_clmul(int op) { return op >= 29 && op <= 31; }
 
 static void fail(const char* what, const Insn& i, uint64_t got, uint64_t want) {
   if (fails++ < 15)
@@ -36,11 +43,14 @@ static void fail(const char* what, const Insn& i, uint64_t got, uint64_t want) {
                 (unsigned long long)got, (unsigned long long)want);
 }
 
-// One clock cycle with ex in EX (or nothing: random inputs).
-static void cycle(const Insn& ex, bool en) {
+// One clock cycle with ex in EX (or nothing: random inputs). go: nothing
+// but the unit stops the pipeline. Says whether ex moved on.
+static bool cycle(const Insn& ex, bool go, bool kill = false) {
   Insn i = ex;
   if (!i.valid) i = {false, (int)(rng() % 64), rng(), rng()};
+  const bool en = go && steps == 0;
   dut->en_i = en;
+  dut->kill_i = kill;
   dut->req_i = i.valid;
   dut->op_i = i.op;
   dut->a_i = i.a;
@@ -53,31 +63,43 @@ static void cycle(const Insn& ex, bool en) {
   dut->clk_i = 0;
   dut->eval();
   ctx->timeInc(1);
+  if (steps) steps--;
   if (en) {
     in_wb = in_mem;
     in_mem = i;
+    if (i.valid && is_clmul(i.op)) steps = CLMUL_STEPS;
   }
+  if (kill) {
+    in_wb.dead = in_mem.dead = true;
+    steps = 0;
+  }
+  checks++;
+  if (dut->busy_o != (steps != 0)) fail("busy_o", in_mem, dut->busy_o, steps != 0);
   // The outputs only move for an instruction that has its result there.
   if (in_mem.valid && !gold::in_wb(in_mem.op)) {
     const uint64_t want = gold::eval(in_mem.op, in_mem.a, in_mem.b);
-    checks++;
-    if (dut->lo_o != want) fail("lo_o", in_mem, dut->lo_o, want);
+    checks += !steps && !in_mem.dead;
+    if (!steps && !in_mem.dead && dut->lo_o != want) fail("lo_o", in_mem, dut->lo_o, want);
   } else if (checks && dut->lo_o != lo) {
     fail("lo_o moved", in_mem, dut->lo_o, lo);
   }
   if (in_wb.valid && gold::in_wb(in_wb.op)) {
     const uint64_t want = gold::eval(in_wb.op, in_wb.a, in_wb.b);
-    checks++;
-    if (dut->hi_o != want) fail("hi_o", in_wb, dut->hi_o, want);
+    checks += !in_wb.dead;
+    if (!in_wb.dead && dut->hi_o != want) fail("hi_o", in_wb, dut->hi_o, want);
   } else if (checks && dut->hi_o != hi) {
     fail("hi_o moved", in_wb, dut->hi_o, hi);
   }
+  return en;
 }
 
 static void issue(int op, uint64_t a, uint64_t b) {
   // AES64KS1I has a round number of 0 to 10; the others are reserved.
   if (op == 49) b = (b & 15) % 11;
-  cycle({true, op, a, b}, true);
+  while (!cycle({true, op, a, b}, true)) {}
+}
+static void idle(int n) {
+  while (n > 0) n -= cycle({}, true);
 }
 
 int main(int argc, char** argv) {
@@ -96,7 +118,10 @@ int main(int argc, char** argv) {
     0x00FF00FF00FF00FFULL, 0x0123456789ABCDEFULL, 0xFEDCBA9876543210ULL,
     0x00000000FFFFFFFFULL, 0xFFFFFFFF00000000ULL, 0x0000000080000000ULL,
     0x0706050403020100ULL, 0x0800F87F07FF1007ULL, 3, 63, 64};
-  cycle({}, true);
+  dut->rst_ni = 0;
+  dut->eval();
+  dut->rst_ni = 1;
+  idle(3);
   for (int op : ops) {
     for (uint64_t x : edges)
       for (uint64_t y : edges) issue(op, x, y);
@@ -119,10 +144,23 @@ int main(int argc, char** argv) {
       issue(p, rng(), rng());
       issue(q, rng(), rng());
       issue(p, rng(), rng());
-      cycle({}, true);
+      idle(1);
       issue(q, rng(), rng());
     }
-  // Random mix with idle cycles and stops.
+  // A trap in every cycle after p entered, with q in EX (removed as
+  // well) or not. Then another q, at once or a cycle later.
+  for (int p : ops)
+    for (int q : ops)
+      for (int n = 0; n < 32; n++) {
+        const Insn x{true, q, rng(), q == 49 ? 3 : rng()};
+        issue(p, rng(), rng());
+        for (int i = 0; i < (n >> 2); i++) cycle({}, true);
+        cycle((n & 1) ? x : Insn{}, true, true);
+        if (n & 2) cycle({}, true);
+        issue(q, rng(), rng());
+        idle(2);
+      }
+  // Random mix with idle cycles, stops and traps.
   for (int phase = 0; phase < 8; phase++) {
     const unsigned p_idle = (phase & 1) ? 50 : 10, p_stop = (phase & 2) ? 40 : 5;
     const bool sparse = phase & 4;       // operands with few bits set
@@ -130,7 +168,7 @@ int main(int argc, char** argv) {
       Insn x{rng() % 100 >= p_idle, ops[rng() % ops.size()], rng(), rng()};
       if (sparse) { x.a &= rng() & rng() & rng(); x.b &= rng() & rng(); }
       if (x.op == 49) x.b = (x.b & ~15ULL) | ((x.b & 15) % 11);
-      cycle(x, rng() % 100 >= p_stop);
+      while (!cycle(x, rng() % 100 >= p_stop, rng() % 100 < 2) && rng() % 16) {}
     }
   }
 

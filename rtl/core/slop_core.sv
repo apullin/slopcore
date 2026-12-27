@@ -193,6 +193,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
   assign pc_q = boot_q ? boot_pc_i : pc_r;
   logic        stall, lu_stall, csr_stall;  // ID waits: load-use, CSR write
   logic        mul_stall, cry_stall;        // ... or the result of a multiply, a crypto op
+  logic        cry_busy;    // a carry-less multiply needs another cycle in MEM
   logic        flush;
   logic [63:0] redirect_pc;
   logic        freeze;
@@ -1618,11 +1619,14 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
   // Crypto, byte lookup and bit counting, at the same two points.
   slop_crypto_pipe u_crypto (
       .clk_i     (clk_i),
+      .rst_ni    (rst_ni),
       .en_i      (!freeze && !mem_stall),
+      .kill_i    (trap_take),
       .req_i     (idex_cry),
       .op_i      (idex_ctrl_q.bext_op[5:0]),
       .a_i       (ex_rs1),
       .b_i       (idex_ctrl_q.alu_src_imm ? idex_imm_q : ex_rs2),
+      .busy_o    (cry_busy),
       .lo_o      (cry_lo),
       .hi_o      (cry_hi)
   );
@@ -2219,8 +2223,9 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
   assign icache_inval_o = mem_fencei && mem_rsp;
 
   // MEM stalls on a translation miss, on its own port access
-  // until the final response, and while a vector LS sequences.
-  assign mem_stall = (data_xlate && !mmu_d_ok && !mmu_d_fault) ||
+  // until the final response, while a vector LS sequences, and for
+  // the steps of a carry-less multiply.
+  assign mem_stall = cry_busy || (data_xlate && !mmu_d_ok && !mmu_d_fault) ||
                      (mem_needs_port && !vls_is && !mem_port_done) ||
                      (vls_is && !vls_done && !vls_fault);
 
@@ -2635,7 +2640,7 @@ module slop_core import slop_pkg::*, slop_cache_pkg::*; #(
     ev[8] = retire0 && memwb_ev_q[5];                            // vector
     ev[9] = retire1;                                             // second lane
     ev[10] = fetch_stall;
-    ev[11] = mem_stall;
+    ev[11] = mem_stall && !cry_busy;
     ev[12] = ev_move && lu_stall && !ex_hold;
     ev[13] = muldiv_req && !muldiv_done;
     ev[14] = fpu_req && !fpu_done;

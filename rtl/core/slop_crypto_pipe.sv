@@ -5,23 +5,27 @@
 // ready at one of two points (bop_wb tells which):
 //
 //   EX   operands arranged and sampled at the end                  (en_i)
-//   MEM  lo_o = SHA, XPERM, CLZ, CTZ, CPOP, and the carry-less
-//        multiply (slop_clmul)                                     (en_i)
+//   MEM  lo_o = SHA, XPERM, CLZ, CTZ, CPOP; the carry-less multiply
+//        (slop_clmul) after four more cycles, with busy_o high     (en_i)
 //   WB   hi_o = AES (slop_aes)
 //
-// A new instruction can enter every cycle, and none takes longer for
-// some operands than for others. en_i is the pipeline-register enable.
+// A new instruction can enter in every other cycle, and none takes
+// longer for some operands than for others. en_i is the enable of the
+// pipeline registers; it must be low while busy_o is high.
 // Validity, squashes and the destination are the pipeline's business:
 // the unit computes on whatever passes by, except that each part keeps
 // its registers still when no instruction of its own does.
 `default_nettype none
 module slop_crypto_pipe import slop_bext_pkg::*; (
     input  wire         clk_i,
+    input  wire         rst_ni,
     input  wire         en_i,
+    input  wire         kill_i,       // a trap empties the pipeline
     input  wire         req_i,        // one of the unit's instructions is in EX
     input  wire  [5:0]  op_i,         // BOP_*, bop_pipe(op_i) if req_i
     input  wire  [63:0] a_i,
     input  wire  [63:0] b_i,
+    output wire         busy_o,       // a CLMUL* needs another cycle in MEM
     output logic [63:0] lo_o,         // in MEM
     output wire  [63:0] hi_o          // in WB
 );
@@ -32,7 +36,6 @@ module slop_crypto_pipe import slop_bext_pkg::*; (
   assign req_xperm = req_i && ((op_i == BOP_XPERM4) || (op_i == BOP_XPERM8));
   assign req_lo = req_i && !bop_wb(op_i);
 
-  logic [63:0] clmul;
   slop_aes u_aes (
       .clk_i    (clk_i),
       .en_i     (en_i),
@@ -42,19 +45,12 @@ module slop_crypto_pipe import slop_bext_pkg::*; (
       .b_i      (b_i),
       .result_o (hi_o)
   );
-  slop_clmul u_clmul (
-      .clk_i    (clk_i),
-      .en_i     (en_i),
-      .req_i    (req_clmul),
-      .op_i     (op_i),
-      .a_i      (a_i),
-      .b_i      (b_i),
-      .result_o (clmul)
-  );
 
   // Counting looks for the top set bit: CTZ reverses the operand. The W
   // forms move the word to the top, for CLZW and CTZW with ones below
   // it, so that a zero word counts as 32.
+  // CLMULR is a CLMUL of reversed operands with a reversed result, and
+  // CLMULH the same one bit further (slop_clmul).
   // XPERM looks up 16 nibbles. XPERM8 asks for the two nibbles of a
   // byte, and for zero (z) if the index is above 7.
   logic [63:0] a_rev, x_d, n_d;
@@ -63,7 +59,8 @@ module slop_crypto_pipe import slop_bext_pkg::*; (
     for (int i = 0; i < 64; i++) a_rev[i] = a_i[63-i];
     unique case (op_i)
       BOP_CLZW:  x_d = {a_i[31:0], ~32'd0};
-      BOP_CTZ:   x_d = a_rev;
+      BOP_CTZ, BOP_CLMULR: x_d = a_rev;
+      BOP_CLMULH: x_d = a_rev << 1;
       BOP_CTZW:  x_d = {a_rev[63:32], ~32'd0};
       BOP_CPOPW: x_d = {a_i[31:0], 32'd0};
       default:   x_d = a_i;
@@ -71,6 +68,8 @@ module slop_crypto_pipe import slop_bext_pkg::*; (
     for (int i = 0; i < 8; i++) begin
       n_d[i*8 +: 8] = b_i[i*8 +: 8];
       z_d[i] = 1'b0;
+      if ((op_i == BOP_CLMULH) || (op_i == BOP_CLMULR))
+        for (int j = 0; j < 8; j++) n_d[i*8 + j] = b_i[63 - i*8 - j];
       if (op_i == BOP_XPERM8) begin
         n_d[i*8 +: 8] = {b_i[i*8 +: 3], 1'b1, b_i[i*8 +: 3], 1'b0};
         z_d[i] = |b_i[i*8 + 3 +: 5];
@@ -84,14 +83,30 @@ module slop_crypto_pipe import slop_bext_pkg::*; (
   // No reset: a result is only used after its instruction went through.
   always_ff @(posedge clk_i) begin
     if (en_i) begin
-      if (req_lo) m_op_q <= op_i;
-      if (req_lo && !req_clmul) m_x_q <= x_d;
-      if (req_xperm) begin
+      if (req_lo) begin
+        m_op_q <= op_i;
+        m_x_q <= x_d;
+      end
+      if (req_xperm || req_clmul) begin
         m_n_q <= n_d;
         m_z_q <= z_d;
       end
     end
   end
+
+  logic [63:0] clmul;
+  slop_clmul u_clmul (
+      .clk_i       (clk_i),
+      .rst_ni      (rst_ni),
+      .start_i     (en_i && req_clmul),
+      .start_rev_i (op_i != BOP_CLMUL),
+      .kill_i      (kill_i),
+      .rev_i       (m_op_q != BOP_CLMUL),
+      .x_i         (m_x_q),
+      .y_i         (m_n_q),
+      .busy_o      (busy_o),
+      .result_o    (clmul)
+  );
 
   logic [63:0]      xperm;
   logic [3:0][15:0] col;              // bit j of all 16 nibbles
@@ -130,7 +145,10 @@ module slop_crypto_pipe import slop_bext_pkg::*; (
     chk_wv = 1'b0;
   end
   always @(posedge clk_i) begin
-    if (en_i) begin
+    if (kill_i) begin
+      chk_mv <= 1'b0;
+      chk_wv <= 1'b0;
+    end else if (en_i) begin
       chk_mv <= req_i;
       chk_wv <= chk_mv;
       chk_lo <= lo_o;
@@ -140,6 +158,7 @@ module slop_crypto_pipe import slop_bext_pkg::*; (
     if (chk_wv && (chk_got != chk_ref))
       $error("slop_crypto_pipe: op=%0d a=%h b=%h: got %h, ref %h",
              chk_wop, chk_wa, chk_wb, chk_got, chk_ref);
+    if (en_i && busy_o) $error("slop_crypto_pipe: the pipeline moved during a CLMUL*");
     if (req_i && !bop_pipe(op_i))
       $error("slop_crypto_pipe: op=%0d is not one of its instructions", op_i);
   end
