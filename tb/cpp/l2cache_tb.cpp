@@ -186,7 +186,7 @@ int main(int argc, char** argv) {
   // The transaction in progress on the memory side.
   Txn txn{};
   int txn_beat = 0;
-  bool txn_open = false;
+  bool txn_open = false, was_flushed = false;
   uint64_t mem_txns = 0;
   int bubble_pct = 0;
 
@@ -235,11 +235,14 @@ int main(int argc, char** argv) {
     if (dut->flushed_o) {
       CHECK(!dut->s_req_ready_o && !m.valid, "flushed, but not closed");
       CHECK(!active && expect.empty(), "flushed with a request in progress");
+    }
+    if (dut->flushed_o && !was_flushed) {
       for (const auto& w : ref.ways) CHECK(!w.valid || !w.dirty, "flushed, 0x%llx never written back", U(w.line));
       compare("flushed");
       CHECK(dut->wbacks_o == ref.wbacks, "wbacks_o %llu, expected %llu", U(dut->wbacks_o), U(ref.wbacks));
       ref.Clear();
     }
+    was_flushed = dut->flushed_o;
 
     // First beat of a request: what must happen now? Switched off, it is
     // on offer to memory before anybody takes it.
@@ -374,8 +377,9 @@ int main(int argc, char** argv) {
 
   // Reset at any moment, together with the memory side, as rst_ni of
   // slop_fpga_top does. Dirty lines are lost; the arrays may be damaged.
-  const auto tag_random = tag_mem;
-  const auto data_random = data_mem;
+  // Copies on the heap: 8 MiB do not fit on the stack.
+  const std::vector tag_random(&tag_mem[0], &tag_mem[0] + kSets);
+  const std::vector data_random(&data_mem[0], &data_mem[0] + kLines);
   auto reset = [&]() {
     dut->rst_ni = 0;
     dut->eval();
@@ -399,7 +403,7 @@ int main(int argc, char** argv) {
     golden = memory;
     ref = RefCache{};
     expect.clear();
-    offered = active = txn_open = false;
+    offered = active = txn_open = was_flushed = false;
     ++n_reset;
   };
   auto flush = [&]() {
