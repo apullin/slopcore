@@ -20,6 +20,7 @@ then the logic levels below are the only hint.
 - [Slow units](#slow-units)
 - [Memory queue and load pipe](#memory-queue-and-load-pipe)
 - [Decode](#decode)
+- [Head and data port](#head-and-data-port)
 - [Run it](#run-it)
 - [What is left out](#what-is-left-out)
 
@@ -43,6 +44,8 @@ LUT levels / LUTs, from `make -C sim ooo-levels`:
 | Slow units, the queue with today's units | queue of 3 | **10** / 6,677 | | | |
 | Memory queue and load pipe | 8 places, 64 pages | 6 / 1,840 | | | |
 | Decode | two groups of two decoded instructions wait | 7 / 2,618 | | | |
+| Head | 4 places | 7 / 3,210 | | | |
+| Data port, in front of today's D$ | | 3 / 410 | | | |
 
 LUTs used as RAM are included. The circuits in the rows with "before" are gone; commit
 e0c63a6 has them. The command gives only the values for two lanes. For three and four
@@ -323,6 +326,31 @@ What keeps it fast:
 About 1,200 of the LUTs are the two decoders, which today's core has as well.
 Rename says in the same cycle what it takes. Decode and rename joined, without
 registers between them, have 7 levels, too (measured once by hand).
+
+## Head and data port
+
+[`slop_ooo_head.sv`](../rtl/ooo/slop_ooo_head.sv) (#188, #192) runs what must not be
+undone, one instruction at a time and in program order: CSRs, xRET, traps, interrupts,
+fences, atomics, devices, and loads and stores that the load pipe cannot do. An
+instruction reads its operands, is checked, reaches memory if it has to, and hands its
+result to the load pipe. That takes 6 cycles or more, and nobody waits for them but the
+instructions that need the result.
+
+- What changes how others find their memory (privilege, `satp`, `mstatus`, PMP, the TLB)
+  changes in the cycle of the flush, in which fetch starts somewhere else. So no
+  instruction meets half of a change, and a trap needs no special case.
+- An interrupt is an instruction of its own that rename puts in. The head asks again when
+  it is the oldest one. So an interrupt can come in any cycle, also in one in which the
+  program switches it off.
+- 1,951 of its bits are registers, most of them the four places of its queue. They could
+  go into LUT RAM. It adds an address of 64 bits, and has the arithmetic of the atomics
+  and the shifter for its loads, as MEM of today's core.
+
+[`slop_ooo_dport.sv`](../rtl/ooo/slop_ooo_dport.sv) (#191) decides who uses the one port
+of today's D$: head, loads, stores that have committed, page walker.
+
+Both have no testbench of their own. The whole core tests them, with
+[programs](VERIFICATION.md#the-tests-of-the-out-of-order-core), and so do their assertions.
 
 ## Run it
 

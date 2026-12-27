@@ -249,6 +249,10 @@ stores. In M2 it gets one of three answers, always after the same time:
   is certain. So there is never more than one question, no flush comes before its
   answer, and the walker sets A and D bits at once, as today. In the first release a
   missing line waits in the same way (`LINES_EARLY`).
+- **The D bit** changes in program order for a program that reads its own page table:
+  the privileged architecture asks for that. So a store asks when all older stores are
+  in the D$. If the walk then writes an entry, a younger load may have read the old one
+  already: the head does the store again, behind a flush.
 - **A store** leaves its offset in M1 and its page in M2. Its data follow in program
   order. It commits with both, and only then is it written to the D$, in order, in
   cycles without a load. Its place is free one cycle after the write.
@@ -286,7 +290,7 @@ stores. In M2 it gets one of three answers, always after the same time:
 | two loads of one address in order | nobody else writes between them |
 | load after an AMO or SC to the same address | the load enters the window when the head is done |
 | FENCE | only "store, then load" needs work: such a FENCE runs at the head and waits until older stores are written, and rename holds younger loads back. The others do nothing |
-| LR/SC | never on a wrong path. The reservation works as today |
+| LR/SC | never on a wrong path. The reservation works as today: a store from the store queue ends it, too, when it goes to the D$ |
 | address, data and control dependences | no value is guessed |
 
 ## Commit
@@ -346,7 +350,8 @@ holds the wires between them and today's modules.
 
 | Today's module | In the new core |
 |---|---|
-| `slop_decoder`, `slop_rvc`, `slop_fpu`, `slop_vregfile`, `slop_crypto_pipe`, `slop_muldiv_mc`, `slop_icache`, `slop_bus_arb`, `slop_vlegal`, `slop_vls`, `slop_amo` | unchanged. FPU and vector unit are never killed |
+| `slop_decoder`, `slop_rvc`, `slop_fpu`, `slop_vregfile`, `slop_crypto_pipe`, `slop_muldiv_mc`, `slop_icache`, `slop_bus_arb`, `slop_vlegal`, `slop_vls` | unchanged. FPU and vector unit are never killed |
+| `slop_amo` | sees the stores that go from the store queue to the D$, for the reservation |
 | `slop_csr` with `slop_pmp` | two events per cycle; brings out "the whole page is allowed" for data, which it computes and drops today |
 | `slop_mmu`, `slop_dcache` | answers `page_ask_t` with `page_t`, and a walk for fetch waits before it reads uncached memory; the command that only looks |
 | `slop_bpred`, `slop_jpred`, `slop_fetch` | 16 numbers (8 and 4 today), learn at commit |
@@ -375,7 +380,9 @@ those that only the test puts around a block.
 | Decode, with three groups that wait. About 1,200 of it are the two decoders, which today's core has as well | 2,618 | 1,716 | 7 |
 | Rename for x and f, and all places. Registers: 672 of them are the two `uop_t` | 811 + 280 | 800 | 6 |
 | Today's multiplier, divider, crypto unit with the slow queue. The queue alone, about 1,250 (e), belongs to the next line | 6,677 | 1,411 | 10 |
-| Slow and head queue, commit, head, rest of load pipe and front end (e) | about 2,900 | | |
+| Head, with its queue | 3,210 | 1,951 | 7 |
+| Who uses the port of the D$ | 410 | 37 | 3 |
+| Slow queue, rest of load pipe and front end (e) | about 1,500 | | |
 | Parts of today's pipeline that go away (e) | about -5,500 | | |
 
 **The core grows from 53,139 LUTs to about 64,000 (e, 60,000 to 68,000),** LUTs used as
@@ -417,6 +424,9 @@ step 13. The new core gets its own list of tests in CI, and that list only grows
 | 13 | Default core, F2 image, Debian | #194 | `slop_cpu.sv`, docs | everything, nightly runs clean for a week | 8 | |
 | 14 | Second miss; third lane | #178, #195 | parameters, bus | everything | 9, 13, #160 | |
 
+- **Now:** steps 1 and 2 are done, and of step 3 integer code, traps, atomics, loads and
+  stores. `+define+SLOP_OOO` builds the core. FP loads and stores work, too. FP
+  arithmetic is still missing, then the vector unit, then Linux.
 - Up to eight people can work in step 1. Steps 3 to 8 share the core file and go one
   after another. Nobody else needs the files of the second-level cache (#160).
 - With every instruction alone the core does 0.13x the work per cycle (m, short
@@ -425,9 +435,11 @@ step 13. The new core gets its own list of tests in CI, and that list only grows
 - **Verification (#193) runs along.** Both cores run the same programs and must give
   the same retire trace. One switch per class, and one at random, sends instructions to
   the head or makes them run alone, so a failing program soon shows the guilty class.
+  In a simulation that is `+slop_slower=<slower_t in hex>` or `+slop_slower_random`
+  ([VERIFICATION.md](VERIFICATION.md#the-tests-of-the-out-of-order-core)).
   *Redo*, *later*, full queues and forgotten events are forced at random. One bug is
   planted per rule. Tests that raise an interrupt after a number of cycles fit today's
-  core only: they have to count from an event in the program.
+  core only. For the new one the cycles are given in per cent of the program.
 
 ## Risks
 
