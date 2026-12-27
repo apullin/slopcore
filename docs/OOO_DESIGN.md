@@ -75,7 +75,7 @@ CoreMark are named where they differ much.
 | 1 | A new core file with the ports of `slop_core.sv`; `+define+SLOP_OOO` picks it in `slop_cpu.sv`. Logic that both cores need has files of its own (#274) | Today's pipeline stops as a whole (`mem_stall`, `ex_hold`), and that wire rules out a fast clock. No tested logic exists twice | Changing `slop_core.sv` step by step: more work per cycle, but no better clock |
 | 2 | The reorder buffer holds status (done, open, failed, `rd`, PC), no results and no exceptions | Results are in the registers; a redo finds the exception again | A record of the exception: one more thing that can belong to the wrong instruction |
 | 3 | No copies of the register map (snapshots): the window is emptied when the wrong branch commits | Costs 0.8%, real programs 0.6%, FP kernels 5.5%. Saves about 1,250 LUTs and a second kind of flush in every queue | 8 snapshots |
-| 4 | Two ALU queues of 6 with one pick each | Costs 0.8%, CoreMark 2.1%. 1,477 LUTs and 5 levels instead of 3,802 and 7 | One queue of 12 that picks two |
+| 4 | Two ALU queues of 6 with one pick each | Costs 0.8%, CoreMark 2.1%. 2,207 LUTs and 5 levels instead of 3,802 and 7 | One queue of 12 that picks two |
 | 5 | One result port for loads and everything slow | Costs nothing, CoreMark 0.5%. Saves a write port and a wake port | Results through ALU 1: -0.9%, CoreMark -2.0% |
 | 6 | Loads first wake their users when the hit is certain (5 cycles). The early wakeup (3 cycles) is a step of its own | It brings 8%, CoreMark 16%, real programs 2%, but it is the only guess inside the window | Both at once |
 | 7 | Only an instruction that can no longer be removed asks the MMU for a page | Costs 0.1%, real programs 0.7%. No page walk for a wrong path, the D bit is exact, the MMU stays as it is | Walks for everybody that only read, and the head sets the A and D bits |
@@ -339,7 +339,7 @@ holds the wires between them and today's modules.
 | `slop_mul_pipe` | more registers inside (#154). `slop_vec`, which expects the product after two cycles, learns the number |
 | `slop_alu`, `slop_bext`, `slop_regfile`, `slop_fpregfile` | replaced |
 
-**The circuits of #187** change in step 1, and their proofs (#269) with them. Queue: two
+**The circuits of #187** change in step 1, and their proofs (#269) with them. Queue (done): two
 of 6 with one pick each, no branch bits, one outside result per cycle. Rename: two maps
 and a ring instead of map, free list and snapshots, and a smaller one for f registers.
 Store queue: search by offset, the youngest overlap decides. Registers and ALUs: bank
@@ -352,7 +352,7 @@ LUTs as Yosys counts them for the F2's FPGA. "Study" circuits only measure size.
 | Part | LUTs + as RAM | Registers | Levels |
 |---|---:|---:|---:|
 | Two ALUs, branches, bypass, registers (study) | 4,762 + 1,440 | 755 | 8 |
-| ALU queues with the early wakeup (study) | 1,477 | 1,058 | 5 |
+| ALU queues, with constants; with the early wakeup | 2,207 + 184; 2,605 + 184 | 1,226; 1,552 | 5; 6 |
 | Load pipe, small TLB, store search (study) | 1,020 + 120 | 963 | 7 |
 | Reorder buffer | 1,350 + 96 | 211 | 6 |
 | Rename for x and f (study) | 834 + 280 | 164 | 6 |
@@ -360,7 +360,7 @@ LUTs as Yosys counts them for the F2's FPGA. "Study" circuits only measure size.
 | Slow and head queue, commit, head, rest of load pipe and front end (e) | about 2,900 | | |
 | Parts of today's pipeline that go away (e) | about -5,500 | | |
 
-**The core grows from 53,139 LUTs to about 61,000 (e, 57,000 to 65,000),** LUTs used as
+**The core grows from 53,139 LUTs to about 62,000 (e, 58,000 to 66,000),** LUTs used as
 RAM not counted. Vector unit, FPU, CSRs and MMU stay and are 34,000 of them (m).
 
 | Longest path | Levels | Way out if it does not fit |
@@ -370,7 +370,7 @@ RAM not counted. Vector unit, FPU, CSRs and MMU stay and are 34,000 of them (m).
 | M2: from the hit to all queues, steps 6 to 9 | about 7 (e) | the early wakeup takes this path away |
 | Search in the store queue | 7 | one more stage in front of it |
 | Reorder buffer: who may leave | 6 | |
-| Pick, clear, ready | 5 | |
+| Pick, clear, ready | 5; 6 with the early wakeup | |
 | FPU, vector unit, CSRs, MMU as they are | up to 31 | registers around them, or half the clock (#158): step 12 |
 
 ## Build order
