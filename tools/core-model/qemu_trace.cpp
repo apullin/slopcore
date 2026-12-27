@@ -3,22 +3,30 @@
 // kernel and the firmware, with the address of its load or store. For QEMU 10
 // or newer, run by tools/core-model/record_qemu.sh:
 //
-//   -plugin libqemu_trace.so,out=DIR[,count=N,window=NAME:PROGRAM:START...]
+//   -plugin libqemu_trace.so,out=DIR[,count=N[,memory=BYTES,disk=FILE],
+//     window=NAME:PROGRAM:START...]
 //
 // A program says that it begins with the instruction `slti x0, x0, PROGRAM`,
 // which does nothing (RISC-V leaves it free for such uses). PROGRAM 0 is what
 // runs from the reset on. Every window becomes a trace DIR/NAME.trc.gz: the N
 // instructions that follow the first START ones of its program. The windows
 // must come in the order in which they are reached. After the last one QEMU
-// ends. DIR/instructions.txt says how many instructions each program had, a bit
-// too many: a block of code that a trap interrupts counts as a whole.
+// ends. With memory=BYTES and disk=FILE there is also DIR/NAME.pages, with which
+// the RTL can go on from there (restore.S): the registers, that much memory from
+// kRam on, and what the window reads from the disk behind it, as records of a
+// physical address and 4 KiB. DIR/instructions.txt says how many instructions
+// each program had, a bit too many: a block of code that a trap interrupts
+// counts as a whole.
 #include <glib.h>
+#include <unistd.h>
 
 #include <cinttypes>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <map>
+#include <set>
+#include <sstream>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -33,7 +41,16 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 
 namespace {
 
-constexpr uint64_t kPageMask = 4095, kRam = 0x80000000;
+constexpr uint64_t kPageMask = 4095, kRam = 0x80000000, kDisk = 0xc80000000;
+// For restore.S: where the registers go, in which order, and what lies before.
+constexpr uint64_t kRestore = 0x8003c000, kState = 0x8003e000;
+constexpr char kStateOrder[] =
+    "time mtvec medeleg mideleg mie mip mscratch mcounteren menvcfg pc stvec sscratch sepc "
+    "scause stval satp scounteren senvcfg fcsr pmpaddr0 pmpaddr1 pmpaddr2 pmpaddr3 pmpaddr4 "
+    "pmpaddr5 pmpaddr6 pmpaddr7 pmpaddr8 pmpaddr9 pmpaddr10 pmpaddr11 pmpaddr12 pmpaddr13 "
+    "pmpaddr14 pmpaddr15 pmpcfg0 pmpcfg2 ft0 ft1 ft2 ft3 ft4 ft5 ft6 ft7 fs0 fs1 fa0 fa1 fa2 "
+    "fa3 fa4 fa5 fa6 fa7 fs2 fs3 fs4 fs5 fs6 fs7 fs8 fs9 fs10 fs11 ft8 ft9 ft10 ft11 "
+    "mstatus";
 
 // One instruction in a block of translated code. QEMU uses the same block at
 // every virtual address its page is mapped to, so only its place in the block
@@ -53,6 +70,8 @@ struct Recorder {
   std::string dir;
   std::deque<Window> windows;  // not recorded yet
   uint64_t count = 0;          // instructions of a window
+  uint64_t memory = 0;         // bytes to save, 0: no .pages
+  std::string disk;
   std::map<std::tuple<uint64_t, uint64_t, uint32_t>, Code> codes;
 
   std::vector<uint64_t> executed = {0};  // instructions of each program
@@ -69,7 +88,11 @@ struct Recorder {
   std::unordered_map<uint64_t, uint64_t> pages;  // written page records
 
   qemu_plugin_register *x[32], *pc, *priv, *satp, *stvec, *mtvec, *sepc, *mepc;
+  std::map<std::string, qemu_plugin_register*> by_name;
   uintptr_t ram = 0;  // where QEMU keeps the guest's address kRam
+  FILE* saved = nullptr;  // NAME.pages
+  FILE* disk_file = nullptr;
+  std::set<uint64_t> disk_pages;  // in NAME.pages, as they were at first
 };
 // Never destroyed: QEMU calls End() after the destructors of this library.
 Recorder& s = *new Recorder;
@@ -90,6 +113,35 @@ uint64_t Get(qemu_plugin_register* reg) {
 
 void Write(const Record& r) { std::fwrite(&r, sizeof r, 1, s.out); }
 
+void SavePage(uint64_t pa, const void* bytes) {
+  std::fwrite(&pa, sizeof pa, 1, s.saved);
+  std::fwrite(bytes, kPageMask + 1, 1, s.saved);
+}
+
+// The registers and all memory that is not zero.
+void SaveState(const std::string& path) {
+  s.saved = std::fopen(path.c_str(), "wb");
+  if (!s.disk_file) s.disk_file = std::fopen(s.disk.c_str(), "rb");
+  if (!s.saved || !s.disk_file) Fail("cannot write " + path + " or read " + s.disk);
+  static const char zero[kPageMask + 1] = {};
+  for (uint64_t at = 0; at < s.memory; at += sizeof zero) {
+    const void* page = reinterpret_cast<const void*>(s.ram + at);
+    if (!std::memcmp(page, zero, sizeof zero)) continue;
+    if (kRam + at >= kRestore && kRam + at <= kState) Fail("the memory for restore.S is in use");
+    SavePage(kRam + at, page);
+  }
+  uint64_t state[(kPageMask + 1) / 8] = {};
+  size_t n = 0;
+  std::istringstream order(kStateOrder);
+  for (std::string name; order >> name; n++) {
+    if (!s.by_name[name]) Fail("QEMU has no register " + name);
+    state[n] = Get(s.by_name[name]);
+    if (name == "mstatus") state[n] = (state[n] & ~UINT64_C(0x1800)) | s.privilege << 11;
+  }
+  for (int i = 1; i < 32; i++) state[n++] = Get(s.x[i]);
+  SavePage(kState, state);
+}
+
 // Says where a page is, the first time and whenever that changes.
 void Page(uint64_t va, uint64_t pa) {
   va &= ~kPageMask;
@@ -99,6 +151,11 @@ void Page(uint64_t va, uint64_t pa) {
   if (known == pa) return;
   known = pa;
   Write({tagged, pa, 0, kPageRecord});
+  if (!s.saved || pa < kDisk || !s.disk_pages.insert(pa).second) return;
+  char page[kPageMask + 1];
+  if (pread(fileno(s.disk_file), page, sizeof page, off_t(pa - kDisk)) != sizeof page)
+    Fail("cannot read " + s.disk);
+  SavePage(pa, page);
 }
 
 void Open(const Window& w) {
@@ -110,16 +167,20 @@ void Open(const Window& w) {
   s.last = nullptr;
   s.trapped = false;
   s.pages.clear();
+  s.disk_pages.clear();
   s.privilege = Get(s.priv);
   // The model learns the address space from writes to satp.
   const uint64_t satp = Get(s.satp);
   s.asid = satp >> 44 & 0xffff;
   if (satp) Write({s.block_pc - 4, satp, 0x18029073, 1u << 24});  // csrw satp, t0
+  if (s.memory) SaveState(s.dir + "/" + w.name + ".pages");
 }
 
 void Close() {
   if (pclose(s.out) != 0) Fail("gzip failed");
   s.out = nullptr;
+  if (s.saved && std::fclose(s.saved) != 0) Fail("cannot write the memory");
+  s.saved = nullptr;
 }
 
 // The instruction before the one at `pc` has ended: writes it, unless it is
@@ -172,8 +233,9 @@ void Access(unsigned hart, qemu_plugin_meminfo_t info, uint64_t va, void*) {
 void Block(unsigned hart, void* instructions) {
   if (hart != 0) return;
   uint64_t& executed = s.executed[s.program];
+  // The RTL can only go on outside the firmware, which uses mstatus.MPP.
   const bool start = !s.out && !s.windows.empty() && s.windows.front().program == s.program &&
-                     s.windows.front().start <= executed;
+                     s.windows.front().start <= executed && (!s.memory || Get(s.priv) != 3);
   if (s.out || start) s.block_pc = Get(s.pc);
   if (start) {
     Open(s.windows.front());
@@ -219,18 +281,17 @@ void Translate(qemu_plugin_id_t, qemu_plugin_tb* tb) {
 void Start(qemu_plugin_id_t, unsigned hart) {
   if (hart != 0) return;
   GArray* list = qemu_plugin_get_registers();
-  std::map<std::string, qemu_plugin_register*> by_name;
   for (unsigned i = 0; i < list->len; i++) {
     const auto& r = g_array_index(list, qemu_plugin_reg_descriptor, i);
     if (i < 32) s.x[i] = r.handle;  // the first ones are x0 to x31
-    by_name[r.name] = r.handle;
+    s.by_name[r.name] = r.handle;
   }
   g_array_free(list, true);
   const std::pair<const char*, qemu_plugin_register**> wanted[] = {
       {"pc", &s.pc},       {"priv", &s.priv}, {"satp", &s.satp}, {"stvec", &s.stvec},
       {"mtvec", &s.mtvec}, {"sepc", &s.sepc}, {"mepc", &s.mepc}};
   for (const auto& w : wanted)
-    if (!(*w.second = by_name[w.first])) Fail(std::string("QEMU has no register ") + w.first);
+    if (!(*w.second = s.by_name[w.first])) Fail(std::string("QEMU has no register ") + w.first);
 }
 
 void End(qemu_plugin_id_t, void*) {
@@ -255,6 +316,10 @@ extern "C" QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const
       s.dir = value;
     } else if (key == "count") {
       s.count = std::strtoull(value.c_str(), nullptr, 10);
+    } else if (key == "memory") {
+      s.memory = std::strtoull(value.c_str(), nullptr, 10);
+    } else if (key == "disk") {
+      s.disk = value;
     } else if (key == "window") {
       const size_t a = value.find(':'), b = value.rfind(':');
       if (a == b) Fail("bad " + arg);

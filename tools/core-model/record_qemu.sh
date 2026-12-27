@@ -6,6 +6,8 @@
 #   tools/core-model/record_qemu.sh check   is the recorder right? Runs programs
 #                                           that record.sh has recorded in the RTL
 #   tools/core-model/record_qemu.sh         records the real programs
+#   tools/core-model/record_qemu.sh memory  the same for replay_rtl.sh: one window
+#                                           of each, and the memory at its start
 #
 # The traces are build/core-model/real/PROGRAM-N.trc.gz. COUNT=N sets the
 # instructions of each, WINDOWS=N how many there are of each program.
@@ -20,12 +22,14 @@ cd "$(dirname "$0")/../.."
 OUT=build/core-model
 REAL=${REAL:-$OUT/real}
 RELEASE=https://github.com/bubblebabyboi/slopcore/releases/download/slop-linux-f2-2026-12-26
+DTS=sw/linux/dts/slop-qemu.dts
 DEBIAN=http://snapshot.debian.org/archive/debian/20261020T000000Z/pool/main
 PROGRAMS=(boot gcc python gzip ssh)  # the numbers that guest.sh gives them
 # What runs and is measured: a quarter more than 10 million, because the model
 # only warms up in the first quarter.
 COUNT=${COUNT:-13333334}
 WINDOWS=${WINDOWS:-9}
+SAVE=
 
 # The extensions of the core (sw/linux/dts/slop.dtsi) and no other. Like the
 # core, this processor sets the A and D bits of page tables itself.
@@ -120,8 +124,6 @@ disk() {
   local file deb
   fetch $RELEASE/fw_jump.bin d98908b4ce2187b3a7e26b27f78747b03eb9bd2ee457e4e974d05a49649cacbf
   fetch $RELEASE/Image 2c716086d2d280d70d0dde05903fc00b0238ad40fb05ad4d32c73cf5692a2fad
-  # The device tree of the release still has the hypervisor extension.
-  dtc -q -O dtb -p 4096 -o $OUT/download/slop-qemu.dtb sw/linux/dts/slop-qemu.dts
   file=slop-debian-13-riscv64.ext4.zst
   fetch $RELEASE/$file 5b06b971093808e89d4141acc086ddf785db673e9b582483261a24c36cfec8d3
   zstd -dqf --sparse $OUT/download/$file -o "$REAL/run.img"
@@ -183,7 +185,9 @@ windows() {
 }
 
 real() {
-  mkdir -p "$REAL/count"
+  mkdir -p "$REAL/count" $OUT/download
+  # The device tree of the release still has the hypervisor extension.
+  dtc -q -O dtb -p 4096 -i sw/linux/dts -o $OUT/download/slop-qemu.dtb "$DTS"
   disk
   # Once to count the instructions, once to record.
   rm -f "$REAL/run.img"
@@ -191,14 +195,31 @@ real() {
   grep 'REAL PROGRAMS' "$REAL/count.log"
   cat "$REAL/count/instructions.txt"
   rm -f "$REAL/run.img"
-  boot -plugin "$OUT/libqemu_trace.so,out=$REAL,count=$COUNT$(windows "$REAL/count/instructions.txt")" \
+  boot -plugin "$OUT/libqemu_trace.so,out=$REAL,count=$COUNT$SAVE$(windows "$REAL/count/instructions.txt")" \
     > "$REAL/record.log"
   rm -f "$REAL/run.img"
+}
+
+# With little memory, because all of it is saved, and with the clock of the F2, so
+# that the kernel sets its timer for the RTL.
+memory() {
+  REAL=$OUT/rtl WINDOWS=1 DTS=$OUT/rtl/memory.dts
+  SAVE=,memory=$((2 << 30)),disk=$REAL/run.img
+  mkdir -p "$REAL"
+  cat > "$DTS" <<END
+/include/ "slop-qemu.dts"
+/ {
+	chosen { bootargs = "$(sed -n 's/.*bootargs = "\(.*\)";/\1/p' sw/linux/dts/slop-f2.dts) mem=2G"; };
+	cpus { timebase-frequency = <62500000>; };
+};
+END
+  real
 }
 
 plugin
 case ${1:-real} in
   check) check ;;
   real) real ;;
-  *) echo "record_qemu.sh: check or nothing" >&2; exit 2 ;;
+  memory) memory ;;
+  *) echo "record_qemu.sh: check, memory or nothing" >&2; exit 2 ;;
 esac
