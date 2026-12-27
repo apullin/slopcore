@@ -327,7 +327,7 @@ module slop_fetch import slop_pkg::*, slop_cache_pkg::*; #(
 
   // Next PC
   logic if_room;         // IF can hand over an instruction
-  assign if_room = (DUAL && !fault_o) ? room1_i : room2_i;
+  assign if_room = fault_o ? room2_i : room1_i;
   always_comb begin
     if (flush_i)                           pc_d = flush_pc_i;
     else if (!if_room || stall_o || straddle_enter)
