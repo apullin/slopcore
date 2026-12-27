@@ -1,0 +1,22 @@
+name: Try (temporary)
+"on":
+  push:
+    branches: [ooo-checks-try]
+permissions:
+  contents: read
+jobs:
+  formal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: as in a pull request, units: "", large: ""}
+          - {name: iq large, units: "ooo_iq", large: "1"}
+          - {name: rename large, units: "ooo_rename", large: "1"}
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: scripts/install_formal.sh
+      - run: time make -C sim formal JOBS=4 PROOFS="${{ matrix.units }}" LARGE=${{ matrix.large }}
