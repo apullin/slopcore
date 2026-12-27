@@ -77,6 +77,8 @@ lint: ## Verilator lint on all synthesizable RTL
 	verilator --lint-only -Wall -Wno-DECLFILENAME -Irtl/core --top-module slop_fpga_ocl "-GRAM_SIZE=64'h1400000000" "-GHBM_PRESENT=1'b1" $(CORE_RTL) $(CACHE_RTL) $(RTL) $(FPGA_OCL_RTL)
 	verilator --lint-only -Wall -Wno-DECLFILENAME --top-module slop_axi_memeng -GAXI_DATA_W=64 rtl/fpga/slop_axi_memeng.sv
 	verilator --lint-only -Wall -Wno-DECLFILENAME --top-module slop_axi_decerr rtl/fpga/slop_axi_decerr.sv
+	@# The circuits of the planned out-of-order core, in every size (sim/Makefile).
+	$(MAKE) -C sim ooo-lint
 
 # Programs that write files of this repository: the CSR description
 # (docs/CSRS.md) and the SRAM macros of the chip flows (docs/SOC_AREA.md).
