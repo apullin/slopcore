@@ -26,7 +26,9 @@ def synthesize(top, params, files):
             subprocess.run(["sv2v", "-DSYNTHESIS", *files], stdout=f, check=True)
         sets = "".join(f"chparam -set {p.replace('=', ' ')} {top}; " for p in params)
         # A dear wire (in ps) makes ABC save levels first and LUTs second.
+        # flow3 tries the logic as it is written and two ways to rebuild it.
         sets += "scratchpad -set synth_xilinx.abc9.W 3000; "
+        sets += "scratchpad -copy abc9.script.flow3 abc9.script; "
         run = subprocess.run(
             ["yosys", "-q", "-p", f"read_verilog {v}; {sets}synth_xilinx -family xcup -flatten "
              f"-noiopad -noclkbuf -top {top}; write_json {net}"], capture_output=True, text=True)

@@ -127,20 +127,21 @@ module slop_ooo_sq #(
   logic         lap_d;
   always_comb begin
     fresh = '0;
-    fresh_lap = '0;
-    tail_d = tail_q;
+    fresh_lap = {N{tail_lap_q}};
+    tail_d = '0;
     lap_d = tail_lap_q;
-    for (int n = 1; n <= LANES; n++)
-      if (add_i[n])
-        for (int i = 0; i < N; i++)
-          if (tail_q[i])
-            for (int k = 0; k < n; k++) begin
-              fresh[(i+k)%N] = 1'b1;
-              fresh_lap[(i+k)%N] = tail_lap_q ^ (i + k >= N);
-              tail_d = '0;
-              tail_d[(i+n)%N] = 1'b1;
-              lap_d = tail_lap_q ^ (i + n >= N);
-            end
+    for (int i = 0; i < N; i++) begin
+      // Place i is the next one if the next one was n places before it and n come in.
+      for (int n = 0; n <= LANES; n++) begin
+        tail_d[i] |= add_i[n] && tail_q[(i+N-n)%N];
+        lap_d ^= add_i[n] && tail_q[i] && (i + n >= N);
+      end
+      // It is filled if the next one was k places before it and more than k come in.
+      for (int k = 0; k < LANES; k++) begin
+        fresh[i] |= |(add_i >> (k + 1)) && tail_q[(i+N-k)%N];
+        fresh_lap[i] ^= tail_q[(i+N-k)%N] && (k > i);
+      end
+    end
     if (flush_i) begin
       fresh = '0;
       lap_d = flush_at_i[IW];

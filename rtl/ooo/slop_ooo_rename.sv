@@ -59,7 +59,7 @@ module slop_ooo_rename #(
   } place_t;
   typedef logic [31:0][TAG_W-1:0] map_t;   // [0] is always 0
   typedef struct packed {
-    logic [LANES-1:0]            writes;
+    logic [LANES-1:0]            writes;    // never two to the same register
     logic [LANES-1:0][4:0]       dst;
     logic [LANES-1:0][TAG_W-1:0] to;
   } group_t;
@@ -69,6 +69,14 @@ module slop_ooo_rename #(
     place_t place;
   } snapshot_t;
 
+  // Of the first n lanes, those whose result no later one replaces.
+  function automatic logic [LANES-1:0] last(input logic [LANES-1:0] writes,
+                                            input logic [LANES-1:0][4:0] dst, input int n);
+    for (int l = 0; l < LANES; l++) begin
+      last[l] = writes[l] && (l < n);
+      for (int m = l + 1; m < n; m++) if (writes[m] && (dst[m] == dst[l])) last[l] = 1'b0;
+    end
+  endfunction
   // The place after n more numbers, n one-hot.
   function automatic place_t advance(input place_t p, input logic [LANES:0] n);
     advance = p;
@@ -107,7 +115,8 @@ module slop_ooo_rename #(
   logic [LANES-1:0][TAG_W-1:0] next;             // of each bank
   logic [LANES-1:0]            com_en;           // what goes back into each bank
   logic [LANES-1:0][TAG_W-1:0] com_free;
-  group_t                      group;
+  logic [LANES-1:0]            writes;           // lanes that need a new register
+  logic [LANES-1:0][TAG_W-1:0] to;
   for (genvar b = 0; b < LANES; b++) begin : g_free
     (* ram_style = "distributed" *) logic [TAG_W-1:0] ram_q [0:15];
     logic [3:0]       waddr;
@@ -119,9 +128,8 @@ module slop_ooo_rename #(
   end
   always_comb
     for (int l = 0; l < LANES; l++) begin
-      group.writes[l] = in_valid_i[l] && (in_dst_i[l] != 5'd0);
-      group.dst[l]    = in_dst_i[l];
-      group.to[l]     = next[bank_of(take_q.bank, ones(group.writes, l))];
+      writes[l] = in_valid_i[l] && (in_dst_i[l] != 5'd0);
+      to[l]     = next[bank_of(take_q.bank, ones(writes, l))];
     end
 
   // ---- Sources: from the map or from an earlier lane ----
@@ -131,7 +139,7 @@ module slop_ooo_rename #(
       for (int s = 0; s < 2; s++) begin
         src[l][s] = map_q[in_src_i[l][s]];
         for (int m = 0; m < l; m++)
-          if (group.writes[m] && (group.dst[m] == in_src_i[l][s])) src[l][s] = group.to[m];
+          if (writes[m] && (in_dst_i[m] == in_src_i[l][s])) src[l][s] = to[m];
       end
 
   // ---- Branches: the first one of a group gets a bit of one half (even
@@ -176,12 +184,12 @@ module slop_ooo_rename #(
     logic [HW-1:0] waddr, raddr;
     always_comb begin
       snap.map = map_q;
-      snap.group = group;
+      snap.group = '{writes: '0, dst: in_dst_i, to: to};
       snap.place = take_q;
       for (int l = 0; l < LANES; l++)
         if (whose[h][l]) begin
-          for (int m = l + 1; m < LANES; m++) snap.group.writes[m] = 1'b0;
-          snap.place = advance(take_q, ones(group.writes, l + 1));
+          snap.group.writes = last(writes, in_dst_i, l + 1);
+          snap.place = advance(take_q, ones(writes, l + 1));
         end
       waddr = '0;
       raddr = '0;
@@ -202,11 +210,21 @@ module slop_ooo_rename #(
   // ---- Next map ----
   always_comb begin
     group_t g;
-    g = (flush_i != '0) ? back.group : group;
+    g = (flush_i != '0) ? back.group
+                        : '{writes: last(writes, in_dst_i, LANES), dst: in_dst_i, to: to};
     map_d = trap_i ? done_q : (flush_i != '0) ? back.map : map_q;
-    for (int r = 1; r < 32; r++)
+    for (int r = 1; r < 32; r++) begin
+      logic             written;
+      logic [TAG_W-1:0] by;
+      written = 1'b0;
+      by = '0;
       for (int l = 0; l < LANES; l++)
-        if (g.writes[l] && (g.dst[l] == 5'(r)) && !trap_i) map_d[r] = g.to[l];
+        if (g.writes[l] && (g.dst[l] == 5'(r)) && !trap_i) begin
+          written = 1'b1;
+          by |= g.to[l];
+        end
+      if (written) map_d[r] = by;
+    end
     map_d[0] = '0;
   end
 
@@ -234,7 +252,7 @@ module slop_ooo_rename #(
   place_t take_d, trap_place;
   logic   room_d;
   always_comb begin
-    take_d = advance(take_q, ones(group.writes, LANES));
+    take_d = advance(take_q, ones(writes, LANES));
     // Room: each bank and each half of the branch bits has one left. What
     // is given back in this cycle counts one cycle later. After a flush no
     // group comes for some cycles, so the first of them may say no.
@@ -282,7 +300,7 @@ module slop_ooo_rename #(
     out_src_o    <= src;
     out_mask_o   <= mask;
     out_branch_o <= own;
-    for (int l = 0; l < LANES; l++) out_dst_o[l] <= group.to[l] & {TAG_W{group.writes[l]}};
+    for (int l = 0; l < LANES; l++) out_dst_o[l] <= to[l] & {TAG_W{writes[l]}};
     for (int b = 0; b < BRANCHES; b++) begin
       older_q[b] <= older_q[b] & ~resolve_i;
       for (int l = 0; l < LANES; l++) if (own[l][b]) older_q[b] <= mask[l];

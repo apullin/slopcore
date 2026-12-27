@@ -92,21 +92,20 @@ module slop_ooo_iq #(
   logic [N-1:0]            grant;
   logic [LANES-1:0][N-1:0] sel;
   for (genvar i = 0; i < N; i++) begin : g_pick
-    logic [LANES:0]    others;
+    logic [LANES:0]    others, start;    // [p]: p or more older ones
     logic [BR_PICKS:0] branches;
+    logic              ready;
     slop_ooo_count #(.N(N), .MOST(LANES)) u_others (
-        .v_i(ready_q & older_q[i]), .is_o(others));
+        .v_i(ready_q & older_q[i]), .at_least_o(others));
     slop_ooo_count #(.N(N), .MOST(BR_PICKS)) u_branches (
-        .v_i(ready_br_q & older_q[i]), .is_o(branches));
+        .v_i(ready_br_q & older_q[i]), .at_least_o(branches));
     always_comb begin
-      grant[i] = 1'b0;
-      for (int k = 0; k < LANES; k++) begin
-        sel[k][i] = 1'b0;
-        for (int b = 0; (b <= BR_PICKS) && (b <= k); b++)
-          sel[k][i] |= others[k-b] && branches[b] &&
-                       (ready_q[i] || (ready_br_q[i] && (b != BR_PICKS)));
-        grant[i] |= sel[k][i];
-      end
+      start = others;
+      for (int b = 1; b <= BR_PICKS; b++)
+        for (int p = b; p <= LANES; p++) start[p] |= branches[b] && others[p-b];
+      ready = ready_q[i] || (ready_br_q[i] && !branches[BR_PICKS]);
+      grant[i] = ready && !start[LANES];
+      for (int k = 0; k < LANES; k++) sel[k][i] = ready && start[k] && !start[k+1];
     end
   end
 
@@ -124,9 +123,9 @@ module slop_ooo_iq #(
       if (l < 2) begin : g_first
         assign place[l][i] = !valid_q[i] && !(|nearer) && ins_valid_i[l];
       end else begin : g_second
-        logic [2:0] is;
-        slop_ooo_count #(.N(N), .MOST(2)) u_nearer (.v_i(nearer), .is_o(is));
-        assign place[l][i] = !valid_q[i] && (is == 3'b010) && ins_valid_i[l];
+        logic [2:0] near;            // [k]: k or more of them
+        slop_ooo_count #(.N(N), .MOST(2)) u_nearer (.v_i(nearer), .at_least_o(near));
+        assign place[l][i] = !valid_q[i] && (near == 3'b011) && ins_valid_i[l];
       end
     end
   end
@@ -190,26 +189,25 @@ module slop_ooo_iq #(
   end
 
   // ---- Room for a full group in the next cycle ----
-  // Free places less the ones filled now, plus those of the ones that
-  // start. What a flush frees counts one cycle later.
+  // The places that are free now and those of the ones that start must be
+  // enough for the group that comes in now and another one. What a flush
+  // frees counts one cycle later. All of them: [k] for k or more.
   logic [2*LANES:0]  free;
   logic [LANES:0]    others, coming, start;
   logic [BR_PICKS:0] branches;
-  logic [LANES:0]    enough;    // [p]: room if p of them start
-  slop_ooo_count #(.N(N), .MOST(2*LANES)) u_free (.v_i(~valid_q), .is_o(free));
-  slop_ooo_count #(.N(LANES), .MOST(LANES)) u_coming (.v_i(ins_valid_i), .is_o(coming));
-  slop_ooo_count #(.N(N), .MOST(LANES)) u_others (.v_i(ready_q), .is_o(others));
-  slop_ooo_count #(.N(N), .MOST(BR_PICKS)) u_branches (.v_i(ready_br_q), .is_o(branches));
+  logic              room;
+  slop_ooo_count #(.N(N), .MOST(2*LANES)) u_free (.v_i(~valid_q), .at_least_o(free));
+  slop_ooo_count #(.N(LANES), .MOST(LANES)) u_coming (.v_i(ins_valid_i), .at_least_o(coming));
+  slop_ooo_count #(.N(N), .MOST(LANES)) u_others (.v_i(ready_q), .at_least_o(others));
+  slop_ooo_count #(.N(N), .MOST(BR_PICKS)) u_branches (.v_i(ready_br_q), .at_least_o(branches));
   always_comb begin
-    enough = '0;
-    for (int p = 0; p <= LANES; p++)
-      for (int f = 0; f <= 2 * LANES; f++)
-        for (int c = 0; c <= LANES; c++)
-          if (f - c + p >= LANES) enough[p] |= free[f] && coming[c];
-    start = '0;
-    for (int o = 0; o <= LANES; o++)
-      for (int b = 0; b <= BR_PICKS; b++)
-        start[(o + b > LANES) ? LANES : o + b] |= others[o] && branches[b];
+    start = others;
+    for (int b = 1; b <= BR_PICKS; b++)
+      for (int p = b; p <= LANES; p++) start[p] |= branches[b] && others[p-b];
+    room = 1'b0;
+    for (int c = 0; c <= LANES; c++)
+      for (int p = 0; p <= LANES; p++)
+        room |= ((c == LANES) || !coming[(c+1)%(LANES+1)]) && start[p] && free[LANES+c-p];
   end
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
@@ -223,7 +221,7 @@ module slop_ooo_iq #(
       valid_q    <= valid_d;
       ready_q    <= ready_d[0];
       ready_br_q <= ready_d[1];
-      room_o     <= |(start & enough);
+      room_o     <= room;
       for (int r = 1; r < 2**TAG_W; r++) begin
         if (woken(TAG_W'(r), wake_dst_i)) busy_q[r] <= 1'b0;
         for (int l = 0; l < LANES; l++)
