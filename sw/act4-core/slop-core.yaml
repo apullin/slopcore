@@ -83,9 +83,9 @@ implemented_extensions:
   # H via slop_csr.sv (HS/VS CSR banks, two-level traps),
   # slop_mmu.sv (Sv39 + Sv39x4 two-stage translation), and
   # HLV/HSV/HLVX/HFENCE in the decoder/core. GEILEN=0. The
-  # pinned ACT tree ships no H suite yet, so H evidence comes
-  # from the first-party CSR/MMU TBs, hyp_directed.S, and the
-  # Linux KVM smoke (issue #22).
+  # core fails the 2 tests of the ACT H suite, so H evidence
+  # comes from the first-party CSR/MMU TBs, hyp_directed.S,
+  # and the Linux KVM smoke (issue #22).
   - { name: H, version: "= 1.0.0" }
 
   # cycle/time/instret all readable; time mirrors cycle
