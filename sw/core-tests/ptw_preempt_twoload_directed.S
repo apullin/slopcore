@@ -162,9 +162,9 @@ enter:
     lw t3, 0(t1)
     ld t3, 0(s8)
     csrc mstatus, t2
-    // Evict page_e's line (set 32): 8 conflict loads.
+    // Evict page_e's line (set 32): 24 conflict loads.
     li t1, EVICT0
-    li t3, 8
+    li t3, 24
 4:  ld t2, 0(t1)
     li t2, 0x1000
     add t1, t1, t2

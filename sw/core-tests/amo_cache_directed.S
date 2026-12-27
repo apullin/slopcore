@@ -64,7 +64,7 @@ _start:
     lw t5, 4(t1)
     bne t5, t3, fail
 
-    // 3: LR, evict the reserved line (8 aliasing stores), SC
+    // 3: LR, evict the reserved line (24 aliasing stores), SC
     //    still succeeds (reservation is by PA, not by line).
     li t0, 3
     la t1, scratch
@@ -72,7 +72,7 @@ _start:
     sd t2, 0(t1)
     lr.d t3, (t1)
     bne t3, t2, fail
-    li t4, 8
+    li t4, 24
     mv t5, t1
 4:  li t6, D_WAY_BYTES
     add t5, t5, t6

@@ -111,35 +111,52 @@ _start:
     loads 2, 4
     loads 3, 0
 
-    // 2: eviction with the store still buffered. Eight lines of one
-    // set (4 KiB apart) in a 4-way cache, each stored then followed at
-    // once by a miss on the next.
+    // 2: eviction with the store still buffered. Each round loads 8 of 16
+    // lines of one set (4 KiB apart), stores to the oldest of them and loads
+    // the next line at once. With 8 ways that load replaces the line of the
+    // store in one round out of four (all ways used: way 0 goes).
     li t0, 0x7001
     la s4, big
     li s5, 0x1000
-    li a4, 64                    // 8 lines x 8 rounds
-    mv a5, x0
-1:  andi a6, a5, 7
-    mul a6, a6, s5
-    add a6, a6, s4
-    addi a0, a5, 100
-    sd a0, 0(a6)                 // hit or miss, then buffered
-    sw a5, 12(a6)
-    xor a7, a6, s5               // the neighbour line, same set
+    mv a5, x0                    // round
+    mv a4, x0                    // next line
+1:  li a6, 8
+2:  andi a7, a4, 15
+    mul a7, a7, s5
+    add a7, a7, s4
     ld a1, 0(a7)
-    ld a2, 0(a6)
+    addi a4, a4, 1
+    addi a6, a6, -1
+    bnez a6, 2b
+    addi a3, a4, -8
+    andi a3, a3, 15
+    mul a3, a3, s5
+    add a3, a3, s4
+    andi a7, a4, 15
+    mul a7, a7, s5
+    add a7, a7, s4
+    addi a4, a4, 1
+    addi a0, a5, 100
+    sd a0, 0(a3)
+    sw a5, 12(a3)                // buffered
+    ld a1, 0(a7)
+    ld a2, 0(a3)
     bne a2, a0, fail
-    lw a2, 12(a6)
+    lw a2, 12(a3)
     bne a2, a5, fail
     addi a5, a5, 1
-    blt a5, a4, 1b
-    li t0, 0x7002                // what the last round left behind
-    li a5, 56
-1:  andi a6, a5, 7
-    mul a6, a6, s5
-    add a6, a6, s4
+    li a2, 32
+    blt a5, a2, 1b
+    li t0, 0x7002                // round n stored to line 9 n: what the last
+    li a5, 16                    // 16 rounds left behind
+    li a4, 32
+1:  slli a3, a5, 3
+    add a3, a3, a5
+    andi a3, a3, 15
+    mul a3, a3, s5
+    add a3, a3, s4
     addi a0, a5, 100
-    ld a2, 0(a6)
+    ld a2, 0(a3)
     bne a2, a0, fail
     addi a5, a5, 1
     blt a5, a4, 1b
@@ -238,4 +255,4 @@ patch:
     .align 6
 buf: .zero 1024
     .align 12
-big: .zero 0x8000
+big: .zero 0x10000

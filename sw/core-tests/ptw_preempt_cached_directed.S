@@ -31,7 +31,7 @@
 .equ PT_L0A,  0x102000
 .equ PT_L1D,  0x103000
 .equ PT_L0D,  0x104000
-.equ EVICT0,  0x110000       // 4 lines in the same D$ set as the tables
+.equ EVICT0,  0x110000       // 24 lines in the same D$ set as the tables
 .equ VA_A,    0x200000       // code: VA_A + i*4K -> code_pages + i*4K
 .equ VA_D,    0x40000000     // data page (root[1])
 .equ MAGIC,   0x5a5a1234
@@ -157,10 +157,10 @@ enter:
     lw t3, 0(t1)
     csrc mstatus, t2
     bnez s7, 3f
-    // Evict the page-table lines (all in D$ set 0): 2 x 4 conflict
-    // loads, so page B's walk reads miss in the D$.
+    // Evict the page-table lines (all in D$ set 0): 24 conflict
+    // loads, three times the ways, so page B's walk reads miss in the D$.
     li t1, EVICT0
-    li t3, 8
+    li t3, 24
 4:  ld t2, 0(t1)
     li t2, 0x1000
     add t1, t1, t2
